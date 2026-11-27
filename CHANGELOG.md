@@ -873,6 +873,17 @@ yet, but a good starting point.
   itself: only a statement that modifies the database goes through the Raft. A `PRAGMA` that sets a
   value, transaction control, `ATTACH`, `DETACH` and multiple statements are rejected with a
   `400 Bad Request`. Read connections are opened read-only, so a write never bypassed the Raft.
+- A distributed lock could have two holders. Each node promoted the next waiter on its own once a
+  holder's lease ran out by its own clock, and a client on an embedded node took the `Locked`
+  answer of its local node as the grant. A follower that lagged behind the log, or was cut off from
+  the leader, did not see the holder's heartbeats, handed the lock to its own waiter while the
+  leader still had the original holder, and kept that diverged state after it caught up. Lock
+  state now changes only by applying the Raft log: the leader expires a dead holder by writing its
+  release through Raft, and a waiter always claims the lock through Raft before it gets it. A lock
+  that was waited for costs one more Raft write now.
+- A `lock()` call that was cancelled while it waited for its turn killed the lock handler of that
+  node, after which every lock call on it failed or hung. A receiver that went away is ignored now;
+  a grant it did not see expires with its lease.
 
 ## v0.16.0
 
