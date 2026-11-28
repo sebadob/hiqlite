@@ -562,8 +562,7 @@ impl Client {
         S: Into<Cow<'static, str>>,
     {
         if let Some(state) = &self.inner.state {
-            // `query_as` grows its result freely, like it does with a `Vec::new` today.
-            query::query_as(state, stmt, params, 0).await
+            query::query_as(state, stmt, params, query::QUERY_HINT_DEFAULT).await
         } else {
             Err(Error::Config(
                 "`query_as()` only works for local clients, you need to use \
@@ -577,9 +576,10 @@ impl Client {
     /// result `Vec` with.
     ///
     /// The mapping, the return type and the errors are exactly those of `query_as()`; the only
-    /// difference is the reservation. A `size_hint` of `0` grows the result freely, like
-    /// `query_as()` does today, a known row count of the result pre-allocates it in one piece on
-    /// the thread that runs the query, and any value in between saves the reallocations up to it.
+    /// difference is the reservation. A `size_hint` of `0` grows the result freely, unlike the
+    /// default `query_as()` starts with, a known row count of the result pre-allocates it in one
+    /// piece on the thread that runs the query, and any value in between saves the reallocations
+    /// up to it.
     ///
     /// ```rust, ignore
     /// let res: Vec<Entity> = client

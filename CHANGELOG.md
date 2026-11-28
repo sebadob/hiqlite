@@ -377,7 +377,8 @@ a `size_hint`, the row count you expect. The read thread that runs the query bui
 - `0` grows the result freely, a known row count pre-allocates it in one piece, and any value in
   between saves the reallocations up to it
 - a result bigger than the hint is never capped by it: from there the `Vec` grows exactly like the
-  parent call's does, one reallocation per doubling
+  parent call's does, one reallocation per doubling, which is also how all four parents start
+  today - with the default capacity of 4
 - all three are local-client calls, a remote client answers `Error::Config`, like
   `Client::query_as()` already does; the hint belongs to the read actors of a node, and the rows of
   a remote query are built on that node's side
