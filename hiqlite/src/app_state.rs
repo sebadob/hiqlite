@@ -1,4 +1,4 @@
-use crate::NodeId;
+use crate::{NodeId, NodeMarker, NodeMarkers};
 use chrono::Utc;
 use serde::Deserialize;
 use std::fmt::Debug;
@@ -87,10 +87,20 @@ pub(crate) struct AppState {
     pub health_check_delay: Duration,
     /// See `NodeConfig::shutdown_delay`.
     pub shutdown_delay: Duration,
-    pub learner_only: bool,
-    /// The node ids that are configured to never start an election on their own. The leader uses
-    /// this list to pick a handover target that is actually able to become one.
-    pub election_disable: Vec<NodeId>,
+    /// The node line markers of the whole cluster list, keyed by node id. See `NodeConfig::markers`.
+    pub markers: NodeMarkers,
+}
+
+impl AppState {
+    /// This node's own node line marker, `None` when its line carries none.
+    pub(crate) fn marker(&self) -> Option<NodeMarker> {
+        self.markers.get(self.id)
+    }
+
+    /// True when this node's own id is marked `learner_only`: it joins as a learner and stays one.
+    pub(crate) fn is_learner_only(&self) -> bool {
+        self.marker() == Some(NodeMarker::LearnerOnly)
+    }
 }
 
 #[cfg(any(feature = "backup", feature = "dashboard"))]

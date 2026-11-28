@@ -2,7 +2,7 @@
 
 ## UNRELEASED
 
-`openraft` was updated from 0.9 to 0.10.
+`openraft` was updated from 0.9 to 0.10 which made quite a few optimizations possible.
 
 Persisted data is unchanged: the WAL logs and WAL metadata, the SQLite state machine's metadata and
 the snapshot files load as they are. Both directions are pinned by tests, so an existing data dir
@@ -87,6 +87,40 @@ whose provider follows the one you pick.
 
 `aws_lc_rs` prefers the post-quantum hybrid group X25519MLKEM768 in TLS 1.3 key exchange. `ring` has
 no post-quantum group and negotiates X25519.
+
+#### `learner_only` Is a Node Line Marker
+
+`learner_only` is not a config key anymore. It is the second marker a node line can carry, next to
+`election_disable`:
+
+```toml
+[hiqlite]
+nodes = [
+  "1 localhost:8100 localhost:8200 [election_disable] [learner_only]",
+]
+```
+
+The `learner_only` key, `NodeConfig::learner_only` and `HQL_LEARNER_ONLY` are gone. A `NodeConfig`
+carries the markers of the whole node list in its `markers`, a `NodeMarkers` set keyed by node id,
+and the node line parsers fill it.
+
+A config file that still sets the old key is an unknown key, and startup refuses it, on purpose. The
+`HQL_LEARNER_ONLY` env var is not read anymore and is simply ignored. A learner is a property of one
+entry in the node list, and the marker now travels in that list, on every node, so every node's copy
+of the list says the same thing about that node.
+
+A node line that names both markers resolves to `learner_only`. It is the more restrictive one, and
+a Learner never nominates itself, never votes and can never lead, so `election_disable` would only
+repeat for it what a Learner already is.
+
+Source breaking for code that parses node lists itself: `Node::parse_line` answers the markers of
+its line as a `Vec<NodeMarker>`, `Node::parse_lines` answers a `NodeMarkers` set, and
+`Node::parse_from_env_with_flags` is `Node::parse_from_env_with_markers`. The node line parser
+panics on an unknown marker and on a third value on one line, as it always did on anything it
+cannot understand.
+
+`hiqlite::NodeMarker` is new and public, and `GET /cluster/election` answers it as `marker` - see
+the endpoint section below.
 
 #### WAL Header v2 and the Startup Replay Gate
 
@@ -698,13 +732,14 @@ one, together with the memory state machine.
 
 ##### `/cluster/election`
 
-- `GET`: answers the server state, leader, voter flag, and the effective `enable_elect` of every
+- `GET`: answers the server state, leader, voter flag, the effective `enable_elect`, and the
+  `marker` of that node's own node line (`"election_disable"`, `"learner_only"` or `null`) of every
   group
 - `PUT`: with `{ "enable_elect": true|false }` changes it for all groups of that node in one call
 - `POST`: makes the node campaign for the leadership of all its groups. openraft runs its Pre-Vote
   round first, so the term is untouched when the node cannot win, and a node whose own elections are
   disabled is refused by its own gate. A learner is refused on `POST`, it can never win an election.
-  A runtime change is in-memory only: a restart applies the marker of the node line again, and every
+  A runtime change is in-memory only: a restart applies the node line's marker again, and every
   change is logged.
 
 The matching `Client` helpers are `cluster_election_state()`, `set_node_election(node_id, enable)`

@@ -3,7 +3,7 @@ use crate::app_state::{AppState, RaftType};
 use crate::network::{
     AppStateExt, Error, WireMembership, fmt_ok, fmt_ok_serde, get_payload, validate_secret,
 };
-use crate::{Node, helpers};
+use crate::{Node, NodeMarker, helpers};
 use axum::body;
 use axum::body::Body;
 use axum::extract::Path;
@@ -543,9 +543,9 @@ pub struct NodeElection {
     /// The effective runtime value: `false` means this node never starts an election on its own
     /// for this group. It still grants votes and it still accepts a leadership transfer.
     pub enable_elect: bool,
-    /// The marker of this node's own node line. A runtime change of `enable_elect` is not
-    /// persisted, so a restart applies this value again.
-    pub election_disable: bool,
+    /// The marker of this node's own node line, `None` when it carries none. A runtime change of
+    /// `enable_elect` is not persisted, so a restart applies the marker of the node line again.
+    pub marker: Option<NodeMarker>,
 }
 
 /// The election state of every Raft group this node runs.
@@ -584,7 +584,7 @@ fn node_election(state: &Arc<AppState>, raft_type: &RaftType) -> Result<NodeElec
         leader: view.leader_id,
         is_voter: view.membership.voter_ids().any(|id| id == state.id),
         enable_elect: helpers::is_elect_enabled(state, raft_type),
-        election_disable: state.election_disable.contains(&state.id),
+        marker: state.marker(),
     })
 }
 

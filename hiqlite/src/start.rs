@@ -148,8 +148,7 @@ where
         tx_client_stream: tx_client_stream.clone(),
         health_check_delay: node_config.health_check_delay,
         shutdown_delay: node_config.shutdown_delay,
-        learner_only: node_config.learner_only,
-        election_disable: node_config.election_disable.clone(),
+        markers: node_config.markers.clone(),
         #[cfg(feature = "s3")]
         s3_config: node_config.s3_config.clone(),
     });

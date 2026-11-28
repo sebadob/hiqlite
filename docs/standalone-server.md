@@ -376,8 +376,8 @@ cluster. If a pod is stuck, stop the rollout and fix that pod before continuing.
 
 ### Restarting a node that lost its volume
 
-Do not start it as a voter next to a healthy cluster. Start that pod once with
-`HQL_LEARNER_ONLY=true`, confirm it is caught up, promote it, then remove the env var.
+Do not start it as a voter next to a healthy cluster. Mark its node line with `learner_only`,
+start that pod once, confirm it is caught up, promote it, then remove the marker again.
 See `topology.md` and `disaster-recovery.md`.
 
 ### Version upgrades

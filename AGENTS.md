@@ -77,8 +77,11 @@ one. A pile of allows is a pile of lint-blind spots.
       machine
     - `hiqlite/src/server/` dedicated server binary; low priority, crate is usually embedded directly
     - `hiqlite/src/store/state_machine/` Raft state machine for DB + Cache
-    - `hiqlite/src/config.rs` + `hiqlite/src/config_toml.rs` node lines, the `election_disable`
-      marker, and the startup validation of both
+    - `hiqlite/src/node_marker.rs` the `NodeMarker` of a node line and the `NodeMarkers` map of a
+      whole node list
+    - `hiqlite/src/config.rs` + `hiqlite/src/config_toml.rs` node lines, the `election_disable` and
+      `learner_only` markers, how the parsers resolve them into `NodeMarkers`, and the startup
+      validation of both
     - `hiqlite/src/helpers.rs` the election gate, the election triggers, and the handover target
       order used by a graceful shutdown
     - `hiqlite/src/start.rs` the router nest with all `/cluster` routes

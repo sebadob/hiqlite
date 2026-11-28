@@ -1,6 +1,6 @@
 use crate::{Cache, log};
 use hiqlite::macros::{TryFromRow, params};
-use hiqlite::{Client, Error, Node, NodeConfig, NodeMembers, start_node_with_cache};
+use hiqlite::{Client, Error, Node, NodeConfig, NodeMarker, NodeMembers, start_node_with_cache};
 use std::time::Duration;
 use tokio::{fs, task, time};
 
@@ -225,8 +225,8 @@ fn nodes() -> Vec<Node> {
 async fn config(node_id: u64, combo: crate::start::TlsCombo) -> NodeConfig {
     let mut config =
         crate::start::build_config_with_nodes(node_id, nodes(), TEST_DATA_DIR, combo).await;
-    // the leaner node: it joins as a Learner and never votes in an election
-    config.learner_only = node_id == 3;
+    // every node lists the same marker: node 3 joins as a Learner and never votes in an election
+    config.markers = crate::start::markers(&[(3, NodeMarker::LearnerOnly)]);
     config
 }
 

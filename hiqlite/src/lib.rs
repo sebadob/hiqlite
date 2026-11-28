@@ -60,21 +60,16 @@ compile_error!("TLS needs exactly one of `ring` or `aws_lc_rs`");
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-#[cfg(any(feature = "sqlite", feature = "cache"))]
-pub use hiqlite_wal::LogSync;
-#[cfg(any(feature = "sqlite", feature = "cache"))]
-pub use openraft::SnapshotPolicy;
-#[cfg(any(feature = "sqlite", feature = "cache"))]
-pub use openraft::raft::ReadPolicy;
-#[cfg(any(feature = "sqlite", feature = "cache"))]
-use serde::{Deserialize, Serialize};
-#[cfg(any(feature = "sqlite", feature = "cache"))]
-use std::fmt::{Debug, Display};
 use std::num::NonZeroUsize;
 use std::thread;
 
 #[cfg(feature = "sqlite")]
 use crate::store::state_machine::sqlite::state_machine::Response;
+#[cfg(any(feature = "sqlite", feature = "cache"))]
+use serde::{Deserialize, Serialize};
+#[cfg(any(feature = "sqlite", feature = "cache"))]
+use std::fmt::{Debug, Display};
+
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 pub use crate::{client::Client, error::Error};
 #[cfg(feature = "backup")]
@@ -90,6 +85,13 @@ pub use config::{
 pub use network::management::{ElectionState, MembersState, NodeElection, NodeMembers};
 #[cfg(feature = "sqlite")]
 pub use query::cust_types::VecText;
+
+#[cfg(any(feature = "sqlite", feature = "cache"))]
+pub use hiqlite_wal::LogSync;
+#[cfg(any(feature = "sqlite", feature = "cache"))]
+pub use openraft::SnapshotPolicy;
+#[cfg(any(feature = "sqlite", feature = "cache"))]
+pub use openraft::raft::ReadPolicy;
 
 #[cfg(feature = "sqlite")]
 pub use crate::query::rows::{
@@ -149,6 +151,10 @@ mod helpers;
 mod init;
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 mod network;
+#[cfg(any(feature = "sqlite", feature = "cache"))]
+mod node_marker;
+#[cfg(any(feature = "sqlite", feature = "cache"))]
+pub use node_marker::{NodeMarker, NodeMarkers};
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 mod start;
 #[cfg(any(feature = "sqlite", feature = "cache"))]

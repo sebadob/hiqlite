@@ -38,17 +38,16 @@ vars override it; `--node-id` overrides the node id so one file serves every nod
 
 - `node_id` - this node's id. Must appear in `nodes`.
 - `nodes` - the full cluster list, every node, same order everywhere.
-  Format: `id addr_raft addr_api [election_disable]`. An unknown flag in a node line is a fatal
-  config error, on purpose.
+  Format: `id addr_raft addr_api [election_disable] [learner_only]`. A line that names both
+  markers resolves to `learner_only`, and an unknown marker is a fatal config error, on purpose.
 - `node_id_from` - `"k8s"` derives the node id from the pod name, so a StatefulSet needs one shared
   config. See `standalone-server.md`.
 - `listen_addr_api`, `listen_addr_raft` - what the node binds. Defaults to all interfaces.
-- `learner_only` - start as a learner: replicates and serves reads, no vote. Promote it when it is
-  caught up. See `topology.md`.
 - `init_require_peers` - a node 1 without any Raft state never forms a new cluster alone, not even
   when no other node is reachable. Start all nodes together with it. See `getting-started.md`.
-- `election_disable` comes from the node line, not from its own key: a node marked in the list
-  never nominates itself. See `topology.md`.
+- `election_disable` and `learner_only` - the markers of a node line, not keys of their own. The
+  first marks a node that never nominates itself, the second a node that joins as a learner and
+  stays one, and `learner_only` wins a line naming both. See `topology.md`.
 
 ## Secrets
 

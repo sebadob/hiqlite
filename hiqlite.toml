@@ -28,7 +28,7 @@ node_id = 1
 # default: ["1 localhost:8100 localhost:8200"]
 # overwritten by: HQL_NODES
 nodes = [
-  "1 localhost:18100 localhost:18200",
+  "1 localhost:8100 localhost:8200",
   #    "2 localhost:8101 localhost:8201",
   #    "3 localhost:8102 localhost:8202",
 ]
@@ -304,13 +304,6 @@ secret_api = "SuperSecureSecret1337"
 # default: 9500
 # overwritten by: HQL_SHUTDOWN_DELAY_MILLIS
 #shutdown_delay_millis = 9500
-
-# Set a newly joining node to stay a learner during startup reconciliation.
-# This is useful for read-only replicas that should not become voting
-# Raft members automatically. This does not demote an existing voter.
-# default: false
-# overwritten by: HQL_LEARNER_ONLY
-#learner_only = false
 
 # A node 1 without any Raft state asks the other nodes before it forms a
 # new cluster. If none of them is reachable for 10 seconds, it forms the
