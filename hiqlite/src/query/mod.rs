@@ -26,7 +26,7 @@ pub mod stream;
 
 /// Capacity for the rows of a query where we don't know the result size upfront. A query with a
 /// single row never grows past it, a big result pays one reallocation per doubling.
-pub(crate) const ROWS_HINT: usize = 4;
+pub(crate) const QUERY_HINT_DEFAULT: usize = 4;
 
 pub(crate) async fn query_consistent_local<S>(
     raft: &Raft<TypeConfigSqlite, StateMachineSqlite>,
@@ -40,14 +40,24 @@ where
     S: Into<Cow<'static, str>>,
 {
     let _ = raft.ensure_linearizable(read_policy).await?;
-    query_owned_local(log_statements, read_actors, stmt, params).await
+    query_owned_local(
+        log_statements,
+        read_actors,
+        stmt,
+        params,
+        QUERY_HINT_DEFAULT,
+    )
+    .await
 }
 
+/// Run a query on a read actor and hand back its owned rows, with `hint` as the capacity the
+/// actor builds its result with.
 pub(crate) async fn query_owned_local<S>(
     log_statements: bool,
     read_actors: &ReadPool,
     sql: S,
     params: Params,
+    hint: usize,
 ) -> Result<RowsOwned, Error>
 where
     S: Into<Cow<'static, str>>,
@@ -60,7 +70,7 @@ where
     query_on_actor(
         read_actors,
         sql,
-        ROWS_HINT,
+        hint,
         move |conn, size_hint, sql| query_owned_local_on_conn(conn, sql, params, size_hint),
         ActorFailure::into_error,
     )
@@ -204,6 +214,7 @@ pub(crate) async fn query_as<T, S>(
     state: &Arc<AppState>,
     sql: S,
     params: Params,
+    hint: usize,
 ) -> Result<Vec<T>, Error>
 where
     T: DeserializeOwned + Send + 'static,
@@ -214,11 +225,10 @@ where
         info!("query_as:\n{sql}\n{params:?}");
     }
 
-    // `query_as` grows its result freely, like it does with a `Vec::new` today.
     query_on_actor(
         &state.raft_db.read_actors,
         sql,
-        0,
+        hint,
         move |conn, size_hint, sql| query_as_on_conn(conn, sql, params, size_hint),
         ActorFailure::into_error,
     )
@@ -235,7 +245,8 @@ where
     T: DeserializeOwned + Send + 'static,
     S: Into<Cow<'static, str>>,
 {
-    let mut rows: Vec<T> = query_as(state, sql, params).await?;
+    // `*_one` variants expect a single row, so their result is built with that capacity.
+    let mut rows: Vec<T> = query_as(state, sql, params, 1).await?;
     if rows.is_empty() {
         Err(Error::QueryReturnedNoRows("no rows returned".into()))
     } else if rows.len() > 1 {
@@ -257,7 +268,9 @@ where
     T: DeserializeOwned + Send + 'static,
     S: Into<Cow<'static, str>>,
 {
-    let mut rows: Vec<T> = query_as(state, sql, params).await?;
+    // `*_optional` variants expect at most a single row, so their result is built with that
+    // capacity.
+    let mut rows: Vec<T> = query_as(state, sql, params, 1).await?;
     if rows.is_empty() {
         Ok(None)
     } else {

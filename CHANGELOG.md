@@ -364,7 +364,23 @@ A leader change that must happen is a graceful one. `Client::transfer_leadership
 node holding the seat to hand it over, `Client::elect_node(node_id)` is the probe a healthy cluster
 may refuse, and a graceful shutdown hands the seat over on its own.
 
-#### Streaming Queries
+#### Result Size Hints and Streaming Queries
+
+The collect calls that map `query_map()`, `query_try_map()` and `query_raw()` have a `_hint`
+sibling, and their non-collecting streaming shapes are new as well.
+
+`Client::query_map_hint()`, `Client::query_as_hint()` and `Client::query_raw_hint()` are the local
+`Client::query_map()`, `Client::query_as()` and `Client::query_raw()` calls with one argument more:
+a `size_hint`, the row count you expect. The read thread that runs the query builds its result
+`Vec` with exactly that capacity.
+
+- `0` grows the result freely, a known row count pre-allocates it in one piece, and any value in
+  between saves the reallocations up to it
+- a result bigger than the hint is never capped by it: from there the `Vec` grows exactly like the
+  parent call's does, one reallocation per doubling
+- all three are local-client calls, a remote client answers `Error::Config`, like
+  `Client::query_as()` already does; the hint belongs to the read actors of a node, and the rows of
+  a remote query are built on that node's side
 
 `Client::query_map_stream()`, `Client::query_try_map_stream()` and `Client::query_raw_stream()` are
 the non-collecting shapes of `query_map()`, `query_try_map()` and `query_raw()`: they hand back a
@@ -388,12 +404,14 @@ of a single row at a time, and an API response can start writing while the query
 - a statement that cannot be built, and a param that cannot be bound, fail the call itself, exactly
   like they fail `query_map()`, and a query that fails while you consume it is the `Err` of
   `next()`, so a truncated result can never read as a complete one
-- all three are local-client calls, a remote client answers `Error::Config`, and there is no
+- all six methods are local-client calls, a remote client answers `Error::Config`, and there is no
   streaming consistent query on purpose: one pauses Raft replication, and that pause has to end as
   fast as the query that needs it
 - `examples/query-streaming` is the whole thing on a real axum API: a single node with 2.000 seeded
   rows, endpoints whose JSON lines you can watch arrive with `curl -N`, and a page on `/` that reads
   the very same body in JavaScript and fills a table row by row
+
+Every parent call is unchanged, and every method added here is additive.
 
 #### Row Name Lookup Performance
 

@@ -37,7 +37,7 @@ use openraft::raft::ReadPolicy;
 use crate::{
     migration::Migration,
     query::{
-        query_consistent_local, query_owned_local,
+        QUERY_HINT_DEFAULT, query_consistent_local, query_owned_local,
         rows::{RowsOwned, RowsOwnedChecked},
     },
     store::state_machine::sqlite::state_machine::{Query, QueryWrite},
@@ -1080,6 +1080,7 @@ async fn handle_socket_concurrent(
                         &state.raft_db.read_actors,
                         sql,
                         params,
+                        QUERY_HINT_DEFAULT,
                     )
                     .await;
 

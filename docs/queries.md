@@ -180,6 +180,10 @@ Every read has the same three shapes: many, one, optional.
 - `Client::query_raw`, `Client::query_raw_one` - `Row` handles, `get` and `try_get` by column name.
 - `Client::query_consistent`, `Client::query_consistent_map` - the read runs on the leader and
   confirms the current state. Pay a round trip for it, only where a stale read is wrong.
+- `Client::query_map_hint`, `Client::query_as_hint`, `Client::query_raw_hint` - their `_hint`
+  siblings for local clients. The extra `size_hint` argument is the row count you expect: the read
+  thread builds its result `Vec` with that capacity. `0` grows freely, a known row count
+  pre-allocates in one piece, and a result bigger than the hint is not capped by it.
 
 A local read is as fast as your local SQLite is. A consistent read is a network call.
 

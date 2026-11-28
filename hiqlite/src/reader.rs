@@ -170,9 +170,9 @@ impl Saturation {
 
 /// One query on a read actor's own connection.
 pub struct QueryRequest {
-    /// The rows the caller expects, as the capacity its result is built with: `ROWS_HINT` when the
-    /// result size is not known upfront, `1` for the `*_one` variants, `0` for a stream and for a
-    /// query that grows its result freely.
+    /// The rows the caller expects, as the capacity its result is built with: the
+    /// `QUERY_HINT_DEFAULT` when the result size is not known upfront, `1` for the `*_one`
+    /// variants, `0` for a stream and for a query that grows its result freely.
     pub size_hint: usize,
     /// The statement the actor runs, as text.  It travels in the request, not in the closure, so
     /// the actor can name it: a slow query is only actionable with the statement that caused it.

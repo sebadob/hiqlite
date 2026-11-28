@@ -163,7 +163,7 @@ impl Client {
         S: Into<Cow<'static, str>>,
     {
         if let Some(state) = &self.inner.state {
-            query::query_map(state, stmt, params, query::ROWS_HINT).await
+            query::query_map(state, stmt, params, query::QUERY_HINT_DEFAULT).await
         } else {
             let mapper = Mapper::<T>::new();
             let (cols, rows) = self.query_remote_parts(stmt, params, None).await?;
@@ -175,6 +175,53 @@ impl Client {
                     mapper.map(&mut row, &setup)
                 })
                 .collect())
+        }
+    }
+
+    /// The same query as `query_map()`, with `size_hint` as the capacity the read actor builds its
+    /// result `Vec` with.
+    ///
+    /// The mapping, the return type and the errors are exactly those of `query_map()`; the only
+    /// difference is the reservation. A `size_hint` of `0` grows the result freely, a known row
+    /// count of the result pre-allocates it in one piece on the thread that runs the query, and any
+    /// value in between saves the reallocations up to it. A bigger result is never capped by it, it
+    /// only grows like `query_map()` does from there.
+    ///
+    /// ```rust, ignore
+    /// let res: Vec<MyStruct> = client
+    ///     .query_map_hint("SELECT * FROM test", params!(), 100)
+    ///     .await?;
+    /// ```
+    ///
+    /// **Note:**
+    /// This works for local clients only, not for `hiqlite::Client::remote()`; use `query_map()`
+    /// there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] for a remote client, plus everything [`Self::query_map`] can return.
+    ///
+    /// # Panics
+    ///
+    /// If the returned data from the DB does not match the requested output type.
+    pub async fn query_map_hint<T, S>(
+        &self,
+        stmt: S,
+        params: Params,
+        size_hint: usize,
+    ) -> Result<Vec<T>, Error>
+    where
+        T: for<'a, 'r> From<&'a mut crate::Row<'r>> + Send + 'static,
+        S: Into<Cow<'static, str>>,
+    {
+        if let Some(state) = &self.inner.state {
+            query::query_map(state, stmt, params, size_hint).await
+        } else {
+            Err(Error::Config(
+                "`query_map_hint()` only works for local clients, you need to use \
+                `query_map()` for remote"
+                    .into(),
+            ))
         }
     }
 
@@ -261,7 +308,7 @@ impl Client {
         S: Into<Cow<'static, str>>,
     {
         if let Some(state) = &self.inner.state {
-            query::query_try_map(state, stmt, params, query::ROWS_HINT).await
+            query::query_try_map(state, stmt, params, query::QUERY_HINT_DEFAULT).await
         } else {
             let mapper = MapperTry::<T>::new();
             let (cols, rows) = self.query_remote_parts(stmt, params, None).await?;
@@ -515,10 +562,52 @@ impl Client {
         S: Into<Cow<'static, str>>,
     {
         if let Some(state) = &self.inner.state {
-            query::query_as(state, stmt, params).await
+            // `query_as` grows its result freely, like it does with a `Vec::new` today.
+            query::query_as(state, stmt, params, 0).await
         } else {
             Err(Error::Config(
                 "`query_as()` only works for local clients, you need to use \
+                `query_map()` for remote"
+                    .into(),
+            ))
+        }
+    }
+
+    /// The same query as `query_as()`, with `size_hint` as the capacity the read actor builds its
+    /// result `Vec` with.
+    ///
+    /// The mapping, the return type and the errors are exactly those of `query_as()`; the only
+    /// difference is the reservation. A `size_hint` of `0` grows the result freely, like
+    /// `query_as()` does today, a known row count of the result pre-allocates it in one piece on
+    /// the thread that runs the query, and any value in between saves the reallocations up to it.
+    ///
+    /// ```rust, ignore
+    /// let res: Vec<Entity> = client
+    ///     .query_as_hint("SELECT * FROM test", params!(), 100)
+    ///     .await?;
+    /// ```
+    ///
+    /// **Note:**
+    /// This works for local clients only, like `query_as()` does.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] for a remote client, plus everything [`Self::query_as`] can return.
+    pub async fn query_as_hint<T, S>(
+        &self,
+        stmt: S,
+        params: Params,
+        size_hint: usize,
+    ) -> Result<Vec<T>, Error>
+    where
+        T: DeserializeOwned + Send + 'static,
+        S: Into<Cow<'static, str>>,
+    {
+        if let Some(state) = &self.inner.state {
+            query::query_as(state, stmt, params, size_hint).await
+        } else {
+            Err(Error::Config(
+                "`query_as_hint()` only works for local clients, you need to use \
                 `query_map()` for remote"
                     .into(),
             ))
@@ -604,6 +693,7 @@ impl Client {
                 &state.raft_db.read_actors,
                 stmt,
                 params,
+                query::QUERY_HINT_DEFAULT,
             )
             .await?
             .into_parts();
@@ -613,6 +703,60 @@ impl Client {
                 .collect())
         } else {
             self.query_remote(stmt, params, None).await
+        }
+    }
+
+    /// The same query as `query_raw()`, with `size_hint` as the capacity the read actor builds its
+    /// result with.
+    ///
+    /// The rows, the return type and the errors are exactly those of `query_raw()`; the only
+    /// difference is the reservation. A `size_hint` of `0` grows the result freely, a known row
+    /// count of the result pre-allocates it in one piece on the thread that runs the query, and any
+    /// value in between saves the reallocations up to it.
+    ///
+    /// ```rust, ignore
+    /// let rows = client
+    ///     .query_raw_hint("SELECT * FROM test", params!(), 100)
+    ///     .await?;
+    /// ```
+    ///
+    /// **Note:**
+    /// This works for local clients only, not for `hiqlite::Client::remote()`; use `query_raw()`
+    /// there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] for a remote client, plus everything [`Self::query_raw`] can return.
+    pub async fn query_raw_hint<S>(
+        &self,
+        stmt: S,
+        params: Params,
+        size_hint: usize,
+    ) -> Result<Vec<crate::Row<'_>>, Error>
+    where
+        S: Into<Cow<'static, str>>,
+    {
+        if let Some(state) = &self.inner.state {
+            let (cols, rows) = query::query_owned_local(
+                state.raft_db.log_statements,
+                &state.raft_db.read_actors,
+                stmt,
+                params,
+                size_hint,
+            )
+            .await?
+            .into_parts();
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                out.push(crate::Row::Owned(RowOwned::new(row, cols.clone())));
+            }
+            Ok(out)
+        } else {
+            Err(Error::Config(
+                "`query_raw_hint()` only works for local clients, you need to use \
+                `query_raw()` for remote"
+                    .into(),
+            ))
         }
     }
 
