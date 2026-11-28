@@ -28,8 +28,8 @@ A learner replicates the data and serves local reads. It does not vote, is not e
 part of the majority. Use it for a read replica, for a node in a far region you never want to lead,
 and for a supervised re-join of a node that lost its data.
 
-- Start a node as a learner: `learner_only = true` / `HQL_LEARNER_ONLY=true`. It does not demote an
-  existing voter.
+- Start a node as a learner: mark its node line with `learner_only`, in the node list of every
+  node. It does not demote an existing voter.
 - Promote a learner: `Client::promote_node(node_id)` / `POST /cluster/promote`. The node must
   already be a learner; this only moves it into the voter set.
 - Take a voter out of every group: `Client::demote_node(node_id, stay_as_learner)` /
@@ -107,8 +107,8 @@ demote the old leader. `Client::demote_node(leader, false)` is the one-call vers
 
 ## Changing the cluster
 
-Add a node: give it a data dir of its own, add its line to the node list of every node, start it as
-a learner with `learner_only = true`, wait until it is caught up, promote it. Restart each existing
+Add a node: give it a data dir of its own, add its line to the node list of every node, start it
+marked with `learner_only`, wait until it is caught up, promote it. Restart each existing
 node with the new node list so every leader knows about the new member.
 
 Replace a node: start the replacement as a learner, catch it up, promote it, then demote and stop

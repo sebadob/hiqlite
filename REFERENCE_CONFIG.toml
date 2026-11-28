@@ -25,8 +25,10 @@ node_id = 0
 
 # All cluster member nodes.
 # Each array value must have the following format:
-# `id addr_raft addr_api [election_disable]`
-# The optional 4th value is a flag: it marks that node to never start an election on its own.
+# `id addr_raft addr_api [election_disable] [learner_only]`
+# The optional values after the addresses are markers: `election_disable` marks a node that never
+# starts an election on its own, `learner_only` a node that joins as a learner and stays one. A
+# line naming both resolves to `learner_only`, and an unknown marker is a fatal config error.
 # If given via ENV var, separate them by `\n`.
 #
 # default: ["1 localhost:8100 localhost:8200"]
@@ -336,14 +338,6 @@ secret_api = "{{ SECRET_API }}"
 # overwritten by: HQL_SHUTDOWN_DELAY
 #shutdown_delay = '9500ms'
 
-# Set a newly joining node to stay a learner during startup reconciliation.
-# This is useful for read-only replicas that should not become voting
-# Raft members automatically. This does not demote an existing voter.
-#
-# default: false
-# overwritten by: HQL_LEARNER_ONLY
-#learner_only = false
-
 # A node 1 without any Raft state asks the other nodes before it forms a
 # new cluster. If none of them is reachable for 10 seconds, it forms the
 # cluster alone, because that is how a fresh cluster started one node after
@@ -357,21 +351,25 @@ secret_api = "{{ SECRET_API }}"
 # overwritten by: HQL_INIT_REQUIRE_PEERS
 #init_require_peers = false
 
-# Nodes that are marked with `election_disable` in their node line never start an election on
-# their own. They stay full voting members: they still grant votes to other nodes, and a leader
-# can still hand leadership over to them at any time.
+# The two markers of the `nodes` above have no config key of their own - they come from the node
+# line, and a line naming both resolves to `learner_only`.
 #
-# There is no own config key, the marker comes from the `nodes` above. It is the tool for a
-# geo-replica: run two nodes in the same region, mark the far one, and a leader change is decided
-# by the local nodes while the far node keeps the quorum of three.
-#
-# A node whose own id is marked starts with `enable_elect = false` for both of its Raft groups.
+# `election_disable`: a marked node never starts an election on its own. It stays a full voting
+# member: it still grants votes to other nodes, and a leader can still hand leadership over to it
+# at any time. It is the tool for a geo-replica: run two nodes in the same region, mark the far
+# one, and a leader change is decided by the local nodes while the far node keeps the quorum of
+# three. A marked node starts with `enable_elect = false` for both of its Raft groups.
 # `GET /cluster/election` shows the state, `PUT /cluster/election` changes it at runtime, and a
 # restart applies the marker of the node line again. `POST /cluster/election` makes a node campaign
 # for the leadership of all its groups.
 #
-# See also the `election_disable` list of the `NodeConfig`, and the full guide in
-# `docs/geo-replication.md`.
+# `learner_only`: a marked node joins as a learner and stays one. It replicates, it serves reads,
+# it never votes, and it is never promoted during startup. This does not demote an existing voter.
+# Promote it with `Client::promote_node` (or `DELETE /cluster/membership` in reverse) once it is
+# caught up. It is the tool for a read replica, and for re-adding a node whose data you wiped.
+#
+# See also the `markers` of the `NodeConfig`, and the full guides in `docs/geo-replication.md` and
+# `docs/topology.md`.
 
 # When the auto-backup task should run.
 # Accepts cron syntax:

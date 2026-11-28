@@ -16,8 +16,10 @@ The words the rest of the docs use, in the meaning they carry there.
   elected. A read replica, a supervised re-join, a far node you never want to lead.
 - **Majority (quorum)** - more than half of the voters. 1 of 1, 2 of 2, 2 of 3, 3 of 4, 3 of 5.
 - **Term** - the leadership era. A handover moves the cluster to the next term.
-- **Marker (`election_disable`)** - the flag in a node line: this node never nominates itself. It
-  keeps its vote, keeps the majority intact, and accepts a leadership handover.
+- **Marker (`election_disable` / `learner_only`)** - the flag in a node line. `election_disable`:
+  this node never nominates itself, keeps its vote, keeps the majority intact, and accepts a
+  leadership handover. `learner_only`: this node joins as a learner and stays one. A line naming
+  both resolves to `learner_only`.
 - **Handover (leadership transfer)** - the current leader giving leadership to a member you name.
   One term, no election timeout, no cluster-wide disruption.
 - **Election** - members choosing a leader after the old one is gone. Takes a few seconds.

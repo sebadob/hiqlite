@@ -15,8 +15,9 @@ The cluster still has a majority, so it is healthy. The lost node is the problem
 1. If the node is still running and confused: stop it.
 2. Clear whatever is left of its data dir, or give it a new one.
 3. Start it. It joins, fetches the current snapshot and log, and serves reads when it is caught up.
-4. If you want to watch it before it votes again, start it once with `HQL_LEARNER_ONLY=true`, check
-   its log position, promote it with `Client::promote_node(node_id)`, then remove the env var.
+4. If you want to watch it before it votes again, mark its node line with `learner_only`, start it
+   once, check its log position, promote it with `Client::promote_node(node_id)`, then remove the
+   marker again.
 
 Do not wipe a node that has an intact data dir just to be tidy. A clean node with its files
 restarts in place, which is cheaper than a full re-sync.

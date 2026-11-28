@@ -1,5 +1,5 @@
 use crate::{Cache, log};
-use hiqlite::{Client, Error, Node, NodeConfig, start_node_with_cache};
+use hiqlite::{Client, Error, Node, NodeConfig, NodeMarker, start_node_with_cache};
 use openraft::ServerState;
 use std::time::Duration;
 use tokio::{fs, task, time};
@@ -43,8 +43,9 @@ async fn election_disable_node_never_leads_without_a_transfer() {
         own.sqlite.enable_elect && own.cache.enable_elect,
         "{state_1:?}"
     );
-    assert!(
-        !own.sqlite.election_disable && !own.cache.election_disable,
+    assert_eq!(
+        (own.sqlite.marker, own.cache.marker),
+        (None, None),
         "{state_1:?}"
     );
 
@@ -54,8 +55,12 @@ async fn election_disable_node_never_leads_without_a_transfer() {
         !own.sqlite.enable_elect && !own.cache.enable_elect,
         "{state_3:?}"
     );
-    assert!(
-        own.sqlite.election_disable && own.cache.election_disable,
+    assert_eq!(
+        (own.sqlite.marker, own.cache.marker),
+        (
+            Some(NodeMarker::ElectionDisable),
+            Some(NodeMarker::ElectionDisable)
+        ),
         "{state_3:?}"
     );
 
@@ -90,7 +95,13 @@ async fn election_disable_node_never_leads_without_a_transfer() {
     // 5. the runtime switch: the state flips, the config marker stays
     let state = client_3.set_node_election(3, true).await.unwrap();
     assert!(state.sqlite.enable_elect && state.cache.enable_elect);
-    assert!(state.sqlite.election_disable && state.cache.election_disable);
+    assert_eq!(
+        (state.sqlite.marker, state.cache.marker),
+        (
+            Some(NodeMarker::ElectionDisable),
+            Some(NodeMarker::ElectionDisable)
+        )
+    );
 
     // 6. back to the geo setup: node 3 is switched off for elections again, and node 1 as well.
     //
@@ -194,7 +205,7 @@ async fn config(node_id: u64, combo: crate::start::TlsCombo) -> NodeConfig {
     let mut config =
         crate::start::build_config_with_nodes(node_id, nodes(), TEST_DATA_DIR, combo).await;
     // every node lists the same marker: the leader needs it to skip node 3 on a handover
-    config.election_disable = vec![3];
+    config.markers = crate::start::markers(&[(3, NodeMarker::ElectionDisable)]);
     config.apply_election_disable();
     config
 }
