@@ -102,8 +102,10 @@ pub enum CacheRequest {
     LockAlive(#[bincode(with_serde)] (Cow<'static, str>, u64)),
     #[allow(dead_code)] // only constructed with the `dlock` feature
     LockAwait(#[bincode(with_serde)] (Cow<'static, str>, u64)),
+    /// `(key, ticket, lease generation)`. The leader sets the generation it saw when it expires
+    /// a lease; a holder's own release has none.
     #[allow(dead_code)] // only constructed with the `dlock` feature
-    LockRelease(#[bincode(with_serde)] (Cow<'static, str>, u64)),
+    LockRelease(#[bincode(with_serde)] (Cow<'static, str>, u64, Option<u64>)),
     #[allow(dead_code)] // only constructed with the `counters` feature
     CounterGet {
         #[bincode(with_serde)]
@@ -867,11 +869,15 @@ impl RaftStateMachine<TypeConfigCache> for Arc<StateMachineMemory> {
                         unreachable!("Lock Awaits should never come through the Raft")
                     }
 
-                    CacheRequest::LockRelease((key, id)) => {
+                    CacheRequest::LockRelease((key, id, generation)) => {
                         #[cfg(feature = "dlock")]
                         {
                             self.tx_dlock
-                                .send(LockRequest::Release(LockReleasePayload { key, id }))
+                                .send(LockRequest::Release(LockReleasePayload {
+                                    key,
+                                    id,
+                                    generation,
+                                }))
                                 // this channel can never be closed - we have both sides
                                 .unwrap();
 
@@ -1259,7 +1265,7 @@ mod serialized_enum_order {
         assert_eq!(idx(&CacheRequest::Lock((key(), None))), 9);
         assert_eq!(idx(&CacheRequest::LockAlive((key(), 0))), 10);
         assert_eq!(idx(&CacheRequest::LockAwait((key(), 0))), 11);
-        assert_eq!(idx(&CacheRequest::LockRelease((key(), 0))), 12);
+        assert_eq!(idx(&CacheRequest::LockRelease((key(), 0, None))), 12);
         assert_eq!(
             idx(&CacheRequest::CounterGet {
                 cache: "App".into(),

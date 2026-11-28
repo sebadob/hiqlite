@@ -36,7 +36,7 @@ impl Drop for Lock {
 
         task::spawn(async move {
             if let Err(err) = client
-                .lock_req_retry(CacheRequest::LockRelease((key.clone(), id)), false)
+                .lock_req_retry(CacheRequest::LockRelease((key.clone(), id, None)), false)
                 .await
             {
                 error!(

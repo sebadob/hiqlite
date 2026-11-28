@@ -1,3 +1,4 @@
+use crate::Client;
 use crate::store::state_machine::memory::TypeConfigCache;
 use crate::store::state_machine::memory::state_machine::{CacheRequest, StateMachineMemory};
 use bincode_next::{Decode, Encode};
@@ -37,8 +38,8 @@ pub enum LockRequest {
     Release(LockReleasePayload),
     Alive(LockAlivePayload),
     Await(LockAwaitPayload),
-    /// The holders whose lease expired by this node's clock, as `(key, ticket)`.
-    Expired(oneshot::Sender<Vec<(String, u64)>>),
+    /// The holders whose lease expired by this node's clock, as `(key, ticket, generation)`.
+    Expired(oneshot::Sender<Vec<(String, u64, u64)>>),
     SnapshotBuild(oneshot::Sender<HashMap<String, LockQueue>>),
     SnapshotInstall((HashMap<String, LockQueue>, oneshot::Sender<()>)),
 }
@@ -52,6 +53,9 @@ pub struct LockRequestPayload {
 pub struct LockReleasePayload {
     pub key: Cow<'static, str>,
     pub id: u64,
+    /// Set when the leader expires the lease: the release only applies while the lease
+    /// generation is unchanged. A holder's own release has none and always applies.
+    pub generation: Option<u64>,
 }
 
 pub struct LockAwaitPayload {
@@ -88,7 +92,30 @@ impl LockState {
 pub struct LockQueue {
     current_ticket: Option<u64>,
     exp: i64,
+    /// Bumped by every grant, heartbeat and claim while applying the log, so it is the same on
+    /// every node. An expiry observed before one of those no longer matches and is ignored.
+    generation: u64,
     queue: VecDeque<u64>,
+}
+
+impl LockQueue {
+    fn granted(id: u64) -> Self {
+        let mut lock = Self {
+            current_ticket: None,
+            exp: 0,
+            generation: 0,
+            queue: VecDeque::default(),
+        };
+        lock.grant(id);
+        lock
+    }
+
+    /// Make `id` the holder (or keep it) with a fresh lease and a new lease generation.
+    fn grant(&mut self, id: u64) {
+        self.current_ticket = Some(id);
+        self.exp = Utc::now().timestamp() + LOCK_VALID_SECONDS;
+        self.generation += 1;
+    }
 }
 
 /// Local registry of in-flight `Await` calls per lock key. It is not part of the snapshot:
@@ -105,9 +132,10 @@ pub fn spawn() -> flume::Sender<LockRequest> {
 }
 
 /// Expire dead holders through the log. Only the Raft leader acts: every `SWEEP_INTERVAL` it
-/// asks its handler for the holders whose lease expired and writes a `LockRelease` for each one
-/// through Raft, which promotes the next waiter on every node at the same log position. The task
-/// exits once Raft has shut down.
+/// asks its handler for the holders whose lease expired and writes a `LockRelease` with the
+/// observed lease generation for each one through Raft, which promotes the next waiter on every
+/// node at the same log position, unless a grant, heartbeat or claim moved the generation in
+/// between. The task exits once Raft has shut down.
 pub fn spawn_expiry(
     raft: openraft::Raft<TypeConfigCache, Arc<StateMachineMemory>>,
     node_id: u64,
@@ -144,12 +172,10 @@ pub fn spawn_expiry(
                 break;
             };
 
-            for (key, id) in expired {
+            for (key, id, generation) in expired {
                 debug!("DLock: lease of {key} / {id} expired, releasing it");
-                if let Err(err) = raft
-                    .client_write(CacheRequest::LockRelease((key.clone().into(), id)))
-                    .await
-                {
+                let req = CacheRequest::LockRelease((key.clone().into(), id, Some(generation)));
+                if let Err(err) = Client::client_write_local(&raft, req).await {
                     // The next tick retries, on whichever node is the leader by then.
                     warn!("DLock: cannot release expired lock {key} / {id}: {err}");
                     break;
@@ -163,13 +189,13 @@ pub fn spawn_expiry(
 
 async fn handler(rx: flume::Receiver<LockRequest>) {
     // Every lock state transition - grant, queue, promotion, release - happens only while
-    // applying a Raft log entry and depends only on the log, so all nodes hold the same holder
-    // and queue at the same log position. No node changes lock state on its own clock: a dead
-    // holder is expired by the leader writing a `LockRelease` through Raft (`spawn_expiry`).
+    // applying a Raft log entry. No node changes lock state on its own clock: a dead holder is
+    // expired by the leader writing a `LockRelease` through Raft (`spawn_expiry`), which only
+    // applies while the lease generation it saw is unchanged.
     //
     // `exp` is the only clock-based value. Each node keeps it with its own wall clock, and it is
     // only read to find expired holders on the leader, so per-node copies diverging by clock skew
-    // or apply delay never changes who holds a lock.
+    // or apply delay never change who holds a lock.
     let mut locks: HashMap<String, LockQueue> = HashMap::new();
     let mut waiters: Waiters = HashMap::new();
 
@@ -192,7 +218,7 @@ fn handle_request(req: LockRequest, locks: &mut HashMap<String, LockQueue>, wait
             let expired = locks
                 .iter()
                 .filter_map(|(key, lock)| match lock.current_ticket {
-                    Some(id) if lock.exp < now => Some((key.clone(), id)),
+                    Some(id) if lock.exp < now => Some((key.clone(), id, lock.generation)),
                     _ => None,
                 })
                 .collect();
@@ -239,8 +265,7 @@ fn promote(lock: &mut LockQueue, waiters: &mut Waiters, key: &str) {
     let Some(front) = lock.queue.pop_front() else {
         return;
     };
-    lock.current_ticket = Some(front);
-    lock.exp = Utc::now().timestamp() + LOCK_VALID_SECONDS;
+    lock.grant(front);
 
     // Wake every waiter registered for the promoted ticket, not just the first one: a duplicate
     // registration (at-least-once delivery) must not hang forever. Waiters for other tickets are
@@ -273,26 +298,17 @@ fn handle_lock(
     // queue.
     promote_key(locks, waiters, key);
 
-    let now = Utc::now().timestamp();
     let state = if let Some(lock) = locks.get_mut(key) {
         if lock.current_ticket.is_none() {
             // The queue was empty: grant directly.
-            lock.current_ticket = Some(p.log_id);
-            lock.exp = now + LOCK_VALID_SECONDS;
+            lock.grant(p.log_id);
             LockState::Locked(p.log_id)
         } else {
             lock.queue.push_back(p.log_id);
             LockState::Queued(p.log_id)
         }
     } else {
-        locks.insert(
-            key.to_string(),
-            LockQueue {
-                current_ticket: Some(p.log_id),
-                exp: now + LOCK_VALID_SECONDS,
-                queue: VecDeque::default(),
-            },
-        );
+        locks.insert(key.to_string(), LockQueue::granted(p.log_id));
         LockState::Locked(p.log_id)
     };
     state.send(p.ack, key);
@@ -309,17 +325,16 @@ fn handle_acquire(
     // lock is free and clients are queued, the front waiter is promoted first.
     promote_key(locks, waiters, key);
 
-    let now = Utc::now().timestamp();
     let state = if let Some(lock) = locks.get_mut(key) {
         if lock.current_ticket == Some(p.log_id) {
             // This ticket already holds the lock (granted directly, or reserved for us): claim
-            // it. The claim starts a fresh lease, the heartbeats keep it alive from here.
-            lock.exp = now + LOCK_VALID_SECONDS;
+            // it. The claim starts a fresh lease and a new generation, so an expiry the leader
+            // read before it is ignored. The heartbeats keep it alive from here.
+            lock.grant(p.log_id);
             LockState::Locked(p.log_id)
         } else if lock.current_ticket.is_none() {
             // The lock is free and nobody ahead of us was promoted: grant directly.
-            lock.current_ticket = Some(p.log_id);
-            lock.exp = now + LOCK_VALID_SECONDS;
+            lock.grant(p.log_id);
             LockState::Locked(p.log_id)
         } else {
             // Behind another ticket (held, or just promoted): keep (or restore) our position
@@ -332,14 +347,7 @@ fn handle_acquire(
     } else {
         // The lock was fully removed while this request was in flight. Grant a fresh one so
         // the client never hangs.
-        locks.insert(
-            key.to_string(),
-            LockQueue {
-                current_ticket: Some(p.log_id),
-                exp: now + LOCK_VALID_SECONDS,
-                queue: VecDeque::default(),
-            },
-        );
+        locks.insert(key.to_string(), LockQueue::granted(p.log_id));
         LockState::Locked(p.log_id)
     };
     state.send(p.ack, key);
@@ -354,7 +362,10 @@ fn handle_release(
     let mut full_remove = false;
 
     if let Some(lock) = locks.get_mut(key) {
-        if lock.current_ticket == Some(p.id) {
+        if lock.current_ticket == Some(p.id)
+            && p.generation
+                .is_none_or(|generation| generation == lock.generation)
+        {
             lock.current_ticket = None;
             // Promote the front waiter now: it either gets `Locked` on its pending await, or
             // reserves the lock. Nobody else is woken.
@@ -365,13 +376,14 @@ fn handle_release(
                 full_remove = true;
             }
         } else {
-            // The leader expired the lease and the lock was granted to another ticket, or this
-            // is a duplicate release. Releasing an already released / re-granted lock is safe to
-            // ignore. Panicking here would kill the whole dlock handler.
+            // The leader expired the lease and the lock was granted to another ticket, this is a
+            // duplicate release, or the holder renewed its lease after the leader saw it expire.
+            // Releasing an already released / re-granted / renewed lock is safe to ignore.
+            // Panicking here would kill the whole dlock handler.
             warn!(
-                "Ignoring release for lock {key} / {}: current holder is not this \
-                ticket (current_ticket: {:?})",
-                p.id, lock.current_ticket
+                "Ignoring release for lock {key} / {} (generation {:?}): current holder is \
+                ticket {:?} (generation {})",
+                p.id, p.generation, lock.current_ticket, lock.generation
             );
         }
     }
@@ -396,14 +408,16 @@ fn handle_release(
 /// The extension is unconditional on purpose: a node whose local copy already expired self-heals
 /// on the next heartbeat instead of being stuck with a stale lease. A late heartbeat from a dead
 /// client can add at most one extra lease window, and only if the leader did not expire it in
-/// between (that release changes `current_ticket`, making this a no-op anyway). Alive never
-/// touches the queue or waiters: it promotes nothing and wakes nothing.
+/// between (that release changes `current_ticket`, making this a no-op anyway). A heartbeat
+/// applied after the leader saw the lease expire, but before its release, bumps the generation,
+/// so that release is ignored. Alive never touches the queue or waiters: it promotes nothing and
+/// wakes nothing.
 fn handle_alive(locks: &mut HashMap<String, LockQueue>, p: LockAlivePayload) {
     let key = p.key.as_ref();
 
     let state = match locks.get_mut(key) {
         Some(lock) if lock.current_ticket == Some(p.id) => {
-            lock.exp = Utc::now().timestamp() + LOCK_VALID_SECONDS;
+            lock.grant(p.id);
             LockState::Locked(p.id)
         }
         _ => LockState::Released,
@@ -515,6 +529,19 @@ mod tests {
             LockRequest::Release(LockReleasePayload {
                 key: Cow::Owned(key.to_string()),
                 id,
+                generation: None,
+            }),
+        );
+    }
+
+    /// The leader's expiry for a lease it saw expired with `generation`.
+    fn expire(tx: &flume::Sender<LockRequest>, (key, id, generation): (String, u64, u64)) {
+        send(
+            tx,
+            LockRequest::Release(LockReleasePayload {
+                key: Cow::Owned(key),
+                id,
+                generation: Some(generation),
             }),
         );
     }
@@ -536,7 +563,7 @@ mod tests {
         answer(alive(tx, key, id)).await
     }
 
-    async fn expired(tx: &flume::Sender<LockRequest>) -> Vec<(String, u64)> {
+    async fn expired(tx: &flume::Sender<LockRequest>) -> Vec<(String, u64, u64)> {
         let (ack, rx) = oneshot::channel();
         send(tx, LockRequest::Expired(ack));
         answer(rx).await
@@ -718,13 +745,61 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(LOCK_VALID_SECONDS as u64 + 2)).await;
         // Time alone changes nothing: the holder stays until the release is applied.
         assert_eq!(snapshot_build(&tx).await["k"].current_ticket, Some(1));
-        assert_eq!(expired(&tx).await, vec![("k".to_string(), 1)]);
-        release(&tx, "k", 1);
+        let expired = expired(&tx).await;
+        assert_eq!(expired, vec![("k".to_string(), 1, 1)]);
+        expire(&tx, expired[0].clone());
         let snap = snapshot_build(&tx).await;
         assert_eq!(snap["k"].current_ticket, Some(2));
         // Ticket 2 can claim its reservation.
         assert_eq!(acquire(&tx, "k", 2).await, LockState::Locked(2));
         release(&tx, "k", 2);
+    }
+
+    #[tokio::test]
+    async fn expire_after_heartbeat_is_ignored() {
+        let tx = spawn();
+        assert_eq!(lock(&tx, "k", 1).await, LockState::Locked(1));
+        assert_eq!(lock(&tx, "k", 2).await, LockState::Queued(2));
+        let mut pending = await_pending(&tx, "k", 2);
+        tokio::time::sleep(Duration::from_secs(LOCK_VALID_SECONDS as u64 + 2)).await;
+        // The leader sees the lease of ticket 1 expired, then a heartbeat for it commits before
+        // the expiry does: the holder keeps running, so the expiry must not drop it.
+        let expired = expired(&tx).await;
+        assert_eq!(expired.len(), 1);
+        assert_eq!(alive_lock(&tx, "k", 1).await, LockState::Locked(1));
+        expire(&tx, expired[0].clone());
+        assert_eq!(snapshot_build(&tx).await["k"].current_ticket, Some(1));
+        assert!(matches!(
+            pending.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn expire_after_late_claim_is_ignored() {
+        let tx = spawn();
+        assert_eq!(lock(&tx, "k", 1).await, LockState::Locked(1));
+        assert_eq!(lock(&tx, "k", 2).await, LockState::Queued(2));
+        assert_eq!(lock(&tx, "k", 3).await, LockState::Queued(3));
+        release(&tx, "k", 1); // ticket 2 is reserved silently
+        tokio::time::sleep(Duration::from_secs(LOCK_VALID_SECONDS as u64 + 2)).await;
+        // The leader sees the reservation of ticket 2 expired. Ticket 2's claim commits after its
+        // lease passed and before the expiry: the claim grants and moves the generation, so the
+        // stale expiry is ignored and ticket 3 is not promoted next to it.
+        let expired = expired(&tx).await;
+        assert_eq!(expired, vec![("k".to_string(), 2, 2)]);
+        let mut pending = await_pending(&tx, "k", 3);
+        assert_eq!(acquire(&tx, "k", 2).await, LockState::Locked(2));
+        expire(&tx, expired[0].clone());
+        let snap = snapshot_build(&tx).await;
+        assert_eq!(snap["k"].current_ticket, Some(2));
+        assert_eq!(snap["k"].queue, VecDeque::from([3u64]));
+        assert!(matches!(
+            pending.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        release(&tx, "k", 2);
+        assert_eq!(answer(pending).await, LockState::Locked(3));
     }
 
     #[tokio::test]
@@ -738,8 +813,8 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(LOCK_VALID_SECONDS as u64 + 2)).await;
         // The leader finds the expired holder and writes its release through the log: no release
         // from the dead holder itself is ever needed. Applying it wakes the waiter.
-        for (key, id) in expired(&tx).await {
-            release(&tx, &key, id);
+        for entry in expired(&tx).await {
+            expire(&tx, entry);
         }
         assert_eq!(answer(pending).await, LockState::Locked(2));
         release(&tx, "k", 2);
