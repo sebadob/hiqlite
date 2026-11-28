@@ -7,8 +7,11 @@ use crate::network::raft_server::{
 };
 use crate::network::{WireSnapshotMeta, WireVote, web_socket_connect};
 use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, Payload, WebSocketWrite};
+#[cfg(feature = "experimental-network")]
 use futures_util::Stream;
+#[cfg(feature = "experimental-network")]
 use futures_util::StreamExt;
+#[cfg(feature = "experimental-network")]
 use futures_util::stream;
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
@@ -33,6 +36,7 @@ use crate::store::state_machine::sqlite::TypeConfigSqlite;
 
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use crate::Error;
+#[cfg(feature = "experimental-network")]
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use openraft::base::{BoxFuture, BoxStream};
 #[cfg(any(feature = "cache", feature = "sqlite"))]
@@ -50,6 +54,7 @@ use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, AppendResult, SnapshotResponse,
     TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
 };
+#[cfg(feature = "experimental-network")]
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use openraft::type_config::alias::LogIdOf;
 #[cfg(any(feature = "cache", feature = "sqlite"))]
@@ -67,17 +72,21 @@ type AppendAnswer<C> = Result<AppendEntriesResponse<C>, RaftError<C>>;
 type Ack = oneshot::Sender<Result<RaftStreamResponsePayload, Error>>;
 
 /// The boxed answer stream openraft's `stream_append` expects from a transport.
+#[cfg(feature = "experimental-network")]
 type AppendStream<'s, C> = BoxStream<'s, Result<AppendResult<C>, RPCError<C>>>;
 
 /// What opening that stream answers: the stream itself, or the reason it never opened.
+#[cfg(feature = "experimental-network")]
 type OpenAppendStream<'s, C> = Result<AppendStream<'s, C>, RPCError<C>>;
 
 /// One answer of a replication stream, and whether it acknowledges the whole request it answers.
+#[cfg(feature = "experimental-network")]
 type StreamAnswerOf<C> = (Result<AppendResult<C>, RPCError<C>>, bool);
 
 /// The answer of one request of a replication stream, together with the log range the request
 /// carried. The range travels with the answer because openraft's acknowledgement is the range's end,
 /// and the stream pairs nothing: the connection hands the answers over in request order.
+#[cfg(feature = "experimental-network")]
 pub(crate) struct StreamAnswer<C: RaftTypeConfig> {
     payload: Result<RaftStreamResponsePayload, Error>,
     prev_log_id: Option<LogIdOf<C>>,
@@ -85,12 +94,14 @@ pub(crate) struct StreamAnswer<C: RaftTypeConfig> {
 }
 
 /// The answer channel of one replication stream, plus the log range of the request it belongs to.
+#[cfg(feature = "experimental-network")]
 pub(crate) struct StreamAck<C: RaftTypeConfig> {
     sender: flume::Sender<StreamAnswer<C>>,
     prev_log_id: Option<LogIdOf<C>>,
     last_log_id: Option<LogIdOf<C>>,
 }
 
+#[cfg(feature = "experimental-network")]
 impl<C: RaftTypeConfig> StreamAck<C> {
     /// Hand over the answer of the request this ack belongs to.
     #[inline]
@@ -110,9 +121,11 @@ pub(crate) enum AckTarget {
     /// A single RPC caller waiting for exactly this answer.
     Call(Ack),
     /// The replication stream that sent this `AppendEntries` to the DB group.
+    #[cfg(feature = "experimental-network")]
     #[cfg(feature = "sqlite")]
     AppendDb(StreamAck<TypeConfigSqlite>),
     /// The replication stream that sent this `AppendEntries` to the cache group.
+    #[cfg(feature = "experimental-network")]
     #[cfg(feature = "cache")]
     AppendCache(StreamAck<TypeConfigCache>),
 }
@@ -123,8 +136,10 @@ impl std::fmt::Debug for AckTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Call(_) => f.write_str("ack caller"),
+            #[cfg(feature = "experimental-network")]
             #[cfg(feature = "sqlite")]
             Self::AppendDb(_) => f.write_str("ack append stream"),
+            #[cfg(feature = "experimental-network")]
             #[cfg(feature = "cache")]
             Self::AppendCache(_) => f.write_str("ack append stream"),
         }
@@ -138,8 +153,10 @@ impl AckTarget {
     fn deliver(self, payload: RaftStreamResponsePayload) -> bool {
         match self {
             AckTarget::Call(ack) => ack.send(Ok(payload)).is_ok(),
+            #[cfg(feature = "experimental-network")]
             #[cfg(feature = "sqlite")]
             AckTarget::AppendDb(ack) => ack.answer(Ok(payload)),
+            #[cfg(feature = "experimental-network")]
             #[cfg(feature = "cache")]
             AckTarget::AppendCache(ack) => ack.answer(Ok(payload)),
         }
@@ -152,10 +169,12 @@ impl AckTarget {
             AckTarget::Call(ack) => {
                 let _ = ack.send(Err(err));
             }
+            #[cfg(feature = "experimental-network")]
             #[cfg(feature = "sqlite")]
             AckTarget::AppendDb(ack) => {
                 let _ = ack.answer(Err(err));
             }
+            #[cfg(feature = "experimental-network")]
             #[cfg(feature = "cache")]
             AckTarget::AppendCache(ack) => {
                 let _ = ack.answer(Err(err));
@@ -164,25 +183,33 @@ impl AckTarget {
     }
 }
 
-/// Every request the connection has sent and that is not answered yet, keyed by the id the server
-/// echoes back in its answer.
-///
-/// The server answers a connection in the order it received its requests, so answers normally
-/// arrive in send order. Keeping the ids makes that an assumption and not a requirement: an answer
-/// naming a later request waits until the request the connection expects next is answered, and
-/// everything that queued up behind it is delivered with it.
 /// Slots the reorder buffer starts with.
 ///
-/// The buffer only ever holds the requests that are in flight on one connection, and openraft keeps
-/// at most `max_payload_entries` of them per replication stream. Half of its default covers a normal
-/// connection, and the map grows from there when a stream runs deeper.
+/// The buffer holds the requests that are in flight on one connection: the window of the
+/// replication stream plus the unary RPCs the leader has on the same connection. openraft bounds a
+/// pipelined stream by the number of entries of one request and never by the number of requests, so
+/// the window of `AppendSession` is what keeps this map small.
 const INFLIGHT_CAPACITY: usize = 16;
+
+/// Requests one replication stream may have on its connection before it waits for an answer.
+///
+/// openraft expects a pipelined transport to apply its own backpressure: its request stream is
+/// open-ended, and `max_payload_entries` only clamps the entries of a single request. Every unary
+/// RPC of the group rides the same connection as the stream, and the follower answers a connection
+/// in the order it received its requests, so a stream without a window pushes its backlog in front
+/// of the leader's heartbeats, which are stream requests of their own.
+#[cfg(feature = "experimental-network")]
+const MAX_INFLIGHT_APPENDS: usize = 8;
 
 /// The reorder buffer of one connection.
 ///
 /// The socket answers a connection in the order it received its requests, and openraft wants the
 /// answers of a replication stream in that same order. A hash map on the request id is keyed by
 /// exactly what an answer names, and ids are integers, so the hash is a multiply and a shift.
+///
+/// Keeping the ids makes that order an assumption and not a requirement: an answer naming a later
+/// request waits until the request the connection expects next is answered, and everything that
+/// queued up behind it is delivered with it.
 struct InFlight {
     /// The id of the oldest request that is not delivered yet.
     expected: usize,
@@ -277,6 +304,7 @@ pub(crate) trait AppendWire: Copy + 'static {
     fn request(ack: AckTarget, req: AppendEntriesRequest<Self::Config>) -> RaftRequest;
 
     /// Wraps the answer channel of a replication stream and the log range of one of its requests.
+    #[cfg(feature = "experimental-network")]
     fn stream_ack(
         sender: flume::Sender<StreamAnswer<Self::Config>>,
         prev_log_id: Option<LogIdOf<Self::Config>>,
@@ -300,6 +328,7 @@ impl AppendWire for AppendDb {
         RaftRequest::AppendDB((ack, req))
     }
 
+    #[cfg(feature = "experimental-network")]
     #[inline]
     fn stream_ack(
         sender: flume::Sender<StreamAnswer<Self::Config>>,
@@ -335,6 +364,7 @@ impl AppendWire for AppendCache {
         RaftRequest::AppendCache((ack, req))
     }
 
+    #[cfg(feature = "experimental-network")]
     #[inline]
     fn stream_ack(
         sender: flume::Sender<StreamAnswer<Self::Config>>,
@@ -413,10 +443,10 @@ impl RaftNetworkFactory<TypeConfigCache> for NetworkStreaming {
     #[tracing::instrument(level = "debug", skip_all)]
     async fn new_client(&mut self, _target: NodeId, node: &Node) -> Self::Network {
         debug!("Building new Raft Cache client with target {}", node);
+        Self::log_stream_mode(&self.raft_type, node);
 
-        // Unbounded on purpose: `Drop` signals shutdown with a `try_send`, which must never fail,
-        // and a replication stream only ever queues `RAFT_STREAM_DEPTH` appends plus a few unary
-        // RPCs that each wait for their own answer.
+        // Unbounded on purpose: `Drop` signals shutdown with a `try_send`, which must never fail.
+        // How deep this queue is allowed to get is the transport's own bound, not the channel's.
         let (sender, rx) = flume::unbounded();
 
         let task = tokio::task::spawn(Box::pin(Self::ws_handler(
@@ -446,6 +476,7 @@ impl RaftNetworkFactory<TypeConfigSqlite> for NetworkStreaming {
     #[tracing::instrument(level = "debug", skip_all)]
     async fn new_client(&mut self, _target: NodeId, node: &Node) -> Self::Network {
         debug!("Building new Raft DB client with target {}", node);
+        Self::log_stream_mode(&self.raft_type, node);
 
         // Unbounded for the same reason as the Cache group above.
         let (sender, rx) = flume::unbounded();
@@ -560,6 +591,22 @@ impl Drop for AbortOnDrop {
 
 #[allow(clippy::type_complexity)]
 impl NetworkStreaming {
+    /// The transport this build compiles in, logged when a connection to a peer opens, so a run
+    /// says out loud which networking it exercised.
+    fn log_stream_mode(raft_type: &RaftType, node: &Node) {
+        let mode = if cfg!(feature = "experimental-network") {
+            "pipelined"
+        } else {
+            "sequential"
+        };
+        info!(
+            "Raft {} transport to node {}: {} stream_append",
+            raft_type.as_str(),
+            node.id,
+            mode
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn ws_handler(
         this_node: NodeId,
@@ -966,9 +1013,12 @@ impl NetworkConnectionStreaming {
     ///
     /// Every request openraft produces goes onto the socket the next time the answer stream is
     /// polled, and the answers of the session come back on their own channel in request order, each
-    /// carrying the log range of the request it answers. Nothing here is bounded: openraft feeds the
-    /// request stream from its replication buffers and rate limits the writes that fill them, and the
-    /// socket keeps the order of everything that travels over it.
+    /// carrying the log range of the request it answers.
+    ///
+    /// The session never has more than `MAX_INFLIGHT_APPENDS` requests on the socket at once: when
+    /// the window is full it takes answers only, which is the backpressure openraft leaves to the
+    /// transport.
+    #[cfg(feature = "experimental-network")]
     fn append_stream<'s, S, W>(&self, input: S) -> BoxFuture<'s, OpenAppendStream<'s, W::Config>>
     where
         S: Stream<Item = AppendEntriesRequest<W::Config>> + OptionalSend + Unpin + 'static,
@@ -980,6 +1030,7 @@ impl NetworkConnectionStreaming {
             sender: self.sender.clone(),
             answers: SessionAnswers(rx),
             open: Some(tx),
+            inflight: 0,
             done: false,
         };
 
@@ -990,62 +1041,31 @@ impl NetworkConnectionStreaming {
                 }
 
                 loop {
-                    select! {
-                        biased;
+                    // The window is checked before the request branch is built at all: a guard
+                    // inside `select!` would discard the request openraft had already produced.
+                    let outcome = if state.inflight >= MAX_INFLIGHT_APPENDS {
+                        let answer = state.answers.next().await;
+                        AppendSession::answer::<W>(&mut state, answer)
+                    } else {
+                        select! {
+                            biased;
 
-                        req = AppendSession::next_request(&mut state.input), if state.input.is_some() => {
-                            if let Some(req) = req {
-                                let prev_log_id = req.prev_log_id.clone();
-                                // An append request without entries only asks for an ack, which is
-                                // the request's `prev_log_id` - openraft asserts the ack to be inside
-                                // the (empty) sent range.
-                                let last_log_id = req
-                                    .entries
-                                    .last()
-                                    .map(|entry| entry.log_id())
-                                    .or_else(|| prev_log_id.clone());
-                                let sender = state
-                                    .open
-                                    .clone()
-                                    .expect("the answers channel is open while the input is");
-                                let ack = W::stream_ack(sender, prev_log_id, last_log_id);
+                            answer = state.answers.next() => {
+                                AppendSession::answer::<W>(&mut state, answer)
+                            }
 
-                                if let Err(err) = state.sender.send(W::request(ack, req)) {
-                                    state.done = true;
-                                    return Some((
-                                        Err(RPCError::Unreachable(Unreachable::new(&err))),
-                                        state,
-                                    ));
-                                }
-                            } else {
-                                // openraft has nothing left to send. Dropping the sender half closes
-                                // the answers channel with the last answer, and the stream ends with
-                                // it; a session that stayed open there would sit in front of
-                                // everything that has to follow on the connection.
-                                state.input = None;
-                                state.open = None;
+                            req = AppendSession::next_request(&mut state.input),
+                                if state.input.is_some() =>
+                            {
+                                AppendSession::request::<W>(&mut state, req)
                             }
                         }
+                    };
 
-                        answer = state.answers.next() => {
-                            match answer {
-                                // The answers channel closed: every answer of the session is
-                                // delivered and openraft has nothing left to send.
-                                Err(_) if state.input.is_none() => return None,
-                                Err(err) => {
-                                    state.done = true;
-                                    return Some((
-                                        Err(RPCError::Unreachable(Unreachable::new(&err))),
-                                        state,
-                                    ));
-                                }
-                                Ok(answer) => {
-                                    let (res, fully_acked) = Self::stream_answer::<W>(answer);
-                                    state.done = !fully_acked;
-                                    return Some((res, state));
-                                }
-                            }
-                        }
+                    match outcome {
+                        SessionOutcome::Poll => {}
+                        SessionOutcome::Yield(res) => return Some((res, state)),
+                        SessionOutcome::End => return None,
                     }
                 }
             })) as AppendStream<'s, W::Config>)
@@ -1054,6 +1074,7 @@ impl NetworkConnectionStreaming {
 
     /// One answer of a replication stream as openraft wants it, and whether it acknowledges the
     /// whole request it answers.
+    #[cfg(feature = "experimental-network")]
     fn stream_answer<W>(answer: StreamAnswer<W::Config>) -> StreamAnswerOf<W::Config>
     where
         W: AppendWire,
@@ -1084,8 +1105,10 @@ impl NetworkConnectionStreaming {
 }
 
 /// The answers of one replication session, in request order.
+#[cfg(feature = "experimental-network")]
 struct SessionAnswers<C: RaftTypeConfig>(flume::Receiver<StreamAnswer<C>>);
 
+#[cfg(feature = "experimental-network")]
 impl<C: RaftTypeConfig> SessionAnswers<C> {
     /// The next answer of the session. The borrow is of this field alone, which is what lets the
     /// answer stream poll for the next request and for the next answer in the same `select!`.
@@ -1100,6 +1123,7 @@ impl<C: RaftTypeConfig> SessionAnswers<C> {
 /// Only an acknowledgement of the whole request lets the stream go on. Everything behind the answer
 /// that is not one is dropped: the leader rebuilds this replication from the point that answer
 /// names.
+#[cfg(feature = "experimental-network")]
 struct AppendSession<S, C>
 where
     C: RaftTypeConfig,
@@ -1112,10 +1136,24 @@ where
     answers: SessionAnswers<C>,
     /// The sender half of that channel, kept only to drop it once the input is exhausted.
     open: Option<flume::Sender<StreamAnswer<C>>>,
+    /// Requests of this session that are on the socket and not answered yet.
+    inflight: usize,
     /// Set by the answer that ends the session.
     done: bool,
 }
 
+/// What one step of a replication session produced for openraft's answer stream.
+#[cfg(feature = "experimental-network")]
+enum SessionOutcome<C: RaftTypeConfig> {
+    /// Nothing to hand over yet: poll the session again.
+    Poll,
+    /// The answer of one request, in request order.
+    Yield(Result<AppendResult<C>, RPCError<C>>),
+    /// The session is over and the answer stream ends.
+    End,
+}
+
+#[cfg(feature = "experimental-network")]
 impl<S, C> AppendSession<S, C>
 where
     C: RaftTypeConfig,
@@ -1128,6 +1166,69 @@ where
         match input.as_mut() {
             None => None,
             Some(input) => input.next().await,
+        }
+    }
+
+    /// One request onto the socket, and the window slot it takes with it.
+    fn request<W>(state: &mut Self, req: Option<AppendEntriesRequest<C>>) -> SessionOutcome<C>
+    where
+        W: AppendWire<Config = C>,
+    {
+        let Some(req) = req else {
+            // openraft has nothing left to send. Dropping the sender half closes the answers channel
+            // with the last answer, and the stream ends with it; a session that stayed open there
+            // would sit in front of everything that has to follow on the connection.
+            state.input = None;
+            state.open = None;
+            return SessionOutcome::Poll;
+        };
+
+        let prev_log_id = req.prev_log_id.clone();
+        // An append request without entries only asks for an ack, which is the request's
+        // `prev_log_id` - openraft asserts the ack to be inside the (empty) sent range.
+        let last_log_id = req
+            .entries
+            .last()
+            .map(|entry| entry.log_id())
+            .or_else(|| prev_log_id.clone());
+        let sender = state
+            .open
+            .clone()
+            .expect("the answers channel is open while the input is");
+        let ack = W::stream_ack(sender, prev_log_id, last_log_id);
+
+        if let Err(err) = state.sender.send(W::request(ack, req)) {
+            state.done = true;
+            return SessionOutcome::Yield(Err(RPCError::Unreachable(Unreachable::new(&err))));
+        }
+
+        state.inflight += 1;
+        SessionOutcome::Poll
+    }
+
+    /// One answer back to openraft, and the window slot its request frees.
+    fn answer<W>(
+        state: &mut Self,
+        answer: Result<StreamAnswer<C>, flume::RecvError>,
+    ) -> SessionOutcome<C>
+    where
+        W: AppendWire<Config = C>,
+    {
+        match answer {
+            // The answers channel closed: every answer of the session is delivered and openraft
+            // has nothing left to send.
+            Err(_) if state.input.is_none() => SessionOutcome::End,
+            Err(err) => {
+                state.done = true;
+                SessionOutcome::Yield(Err(RPCError::Unreachable(Unreachable::new(&err))))
+            }
+            Ok(answer) => {
+                state.inflight -= 1;
+                let (res, fully_acked) =
+                    NetworkConnectionStreaming::stream_answer::<W>(answer);
+                state.done = !fully_acked;
+                SessionOutcome::Yield(res)
+            }
         }
     }
 }
@@ -1145,7 +1246,9 @@ impl RaftNetworkV2<TypeConfigSqlite> for NetworkConnectionStreaming {
         self.append_entries_wire::<AppendDb>(req).await
     }
 
-    /// Pipelined instead of openraft's sequential default - see `append_stream`.
+    /// Pipelined onto the connection - see `append_stream`. Without `experimental-network` this
+    /// override is not compiled and openraft's sequential `stream_append` answers the group.
+    #[cfg(feature = "experimental-network")]
     fn stream_append<S>(
         &mut self,
         input: S,
@@ -1239,7 +1342,9 @@ impl RaftNetworkV2<TypeConfigCache> for NetworkConnectionStreaming {
         self.append_entries_wire::<AppendCache>(rpc).await
     }
 
-    /// Pipelined instead of openraft's sequential default - see `append_stream`.
+    /// Pipelined onto the connection - see `append_stream`. Without `experimental-network` this
+    /// override is not compiled and openraft's sequential `stream_append` answers the group.
+    #[cfg(feature = "experimental-network")]
     fn stream_append<S>(
         &mut self,
         input: S,
@@ -1377,10 +1482,13 @@ impl NetworkConnectionStreaming {
 
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
+    #[cfg(feature = "experimental-network")]
     use openraft::type_config::alias::EntryOf;
 
+    #[cfg(feature = "experimental-network")]
     use crate::store::state_machine::sqlite::state_machine::{Query, QueryWrite};
 
+    #[cfg(feature = "experimental-network")]
     fn log_id_of(index: u64) -> LogIdOf<TypeConfigSqlite> {
         LogIdOf::<TypeConfigSqlite>::from(LogId {
             leader_id: LeaderId {
@@ -1393,6 +1501,7 @@ mod tests {
 
     /// One append request carrying a single entry, which is what a replication stream produces for
     /// a write.
+    #[cfg(feature = "experimental-network")]
     fn append_with_entry(index: u64) -> AppendEntriesRequest<TypeConfigSqlite> {
         AppendEntriesRequest::<TypeConfigSqlite> {
             vote: VoteOf::<TypeConfigSqlite>::from(Vote::new_committed(1, 1)),
@@ -1409,19 +1518,27 @@ mod tests {
     }
     use super::*;
     use crate::store::state_machine::sqlite::TypeConfigSqlite;
+    #[cfg(feature = "experimental-network")]
     use futures_util::StreamExt;
+    #[cfg(feature = "experimental-network")]
     use futures_util::stream;
     use openraft::Vote;
+    #[cfg(feature = "experimental-network")]
     use openraft::entry::RaftEntry;
+    #[cfg(feature = "experimental-network")]
     use openraft::impls::leader_id_adv::LeaderId;
+    #[cfg(feature = "experimental-network")]
     use openraft::log_id::LogId;
+    #[cfg(feature = "experimental-network")]
     use openraft::type_config::alias::LogIdOf;
+    #[cfg(feature = "experimental-network")]
     use openraft::type_config::alias::VoteOf;
 
     /// A replication stream is pipelined: every request openraft produces goes onto the socket
     /// while the answers of the ones before it are still outstanding. A stream that waited for an
     /// answer before it sent the next request would run at one round trip per append, which is what
     /// the throughput of a whole cluster is decided by.
+    #[cfg(feature = "experimental-network")]
     #[tokio::test]
     async fn append_stream_sends_every_request_before_it_answers_any() {
         let (tx, rx) = flume::unbounded();
@@ -1491,6 +1608,7 @@ mod tests {
 
     /// An answer that is not the whole request ends the session: everything behind it is dropped
     /// and the leader rebuilds the replication from the point that answer names.
+    #[cfg(feature = "experimental-network")]
     #[tokio::test]
     async fn append_stream_stops_after_an_answer_that_is_not_the_whole_request() {
         let (tx, rx) = flume::unbounded();
