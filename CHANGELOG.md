@@ -181,8 +181,8 @@ the enum is misuse resistant:
   A leader on the old enum refuses writes to the new cache with an `unknown cache` error.
 - Installing a snapshot empties a local cache the snapshot does not carry.
 
-`cache_index.meta` and its startup check are gone, and so is `HQL_CACHE_META_RESET`. A rename is a
-new, empty cache, and the old name's entries stay until they expire or a `clear_cache_all()`.
+`cache_index.meta` and its startup check are gone. A rename is a new, empty cache, and the old
+name's entries stay until they expire or a `clear_cache_all()`.
 
 The cache log and snapshot format changed, so the existing cache data cannot be read anymore. On
 the first start, a node that finds a `cache_index.meta` drops its cache log and cache snapshots
@@ -814,23 +814,6 @@ others wipe their state and join.
 stops the node instead of a log line and a normal boot: an `s3:` source on a build without the `s3`
 feature, and a value without the `s3:` or `file:` prefix. Restoring from a backup is a deliberate
 act, and a disaster-recovery request that gets quietly ignored is the worst way to find that out.
-
-#### Cache Index Metadata Reset
-
-Hiqlite writes a normalized version of the Cache Index enum to disk. It compares it against the
-previous version on each startup. This is necessary, because the caches are indexed by a positional
-int for speed instead of by string / hash. However, this comes with the cost that the Cache Index
-enum is append-only and must never change.
-
-The new `HQL_CACHE_META_RESET=true` re-initializes the cache-index fingerprint of your
-`CacheVariants` enum for the caches group. It deletes that fingerprint only: the database, the Raft
-logs, and your cache content are untouched. A renamed variant needs it on every node's start, for
-one start, and nothing else.
-
-**CAUTION:** A removed variant needs a guarantee from you: every node has to clear all of its caches
-at startup, because the entries of the removed index are still persisted, and swapping the names of
-two variants counts as a removal too. If all you are doing is renaming a variant because you like a
-different name better, but the data inside stays the same, there is nothing else to do.
 
 #### Documentation
 
