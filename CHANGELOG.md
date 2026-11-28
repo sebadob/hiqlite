@@ -650,17 +650,21 @@ budget, because a transfer that lands on a node which is unreachable, or whose l
 silently ignored. Only the leader does anything, and a single node has nobody to hand over to, so it
 shuts down exactly like before.
 
-#### `shutdown_delay_millis` config var
+#### `shutdown_delay` config var
 
 The pause at the start of a graceful shutdown on a multi-node cluster was a fixed 9.5 s. It is now
-`shutdown_delay_millis` (TOML key, `HQL_SHUTDOWN_DELAY_MILLIS`, `NodeConfig::shutdown_delay`),
-9500 by default. v0.12 removed the old key of the same name in favor of the automatic delay; the
-automatic behavior stays the default, and the key is back only as an override, for orchestrators
+`shutdown_delay` (TOML key, `HQL_SHUTDOWN_DELAY`, `NodeConfig::shutdown_delay`), a duration,
+`9500ms` by default. v0.12 removed the old `shutdown_delay_millis` key in favor of the automatic
+delay. The automatic behavior stays the default, and this key is only an override, for orchestrators
 with a short grace period. `/ready` answers 503 for the whole delay, so readiness probes and load
 balancers drain the node before it goes away. Keep it at least one readiness check interval plus
-1 s, or a load balancer may still route requests to a node that is shutting down and the clients
-see errors. A cluster refuses to start with less than 3000 ms (`MIN_CLUSTER_SHUTDOWN_DELAY`); a
-single instance skips the delay and ignores the value. A 3-node cluster measured 9.55 to 9.75 s from SIGTERM to exit with the default.
+1 s, or a load balancer may still route requests to a node that is shutting down and the clients see
+errors. A cluster refuses to start with less than 3 s (`MIN_CLUSTER_SHUTDOWN_DELAY`). A single
+instance skips the delay and ignores the value. A 3-node cluster measured 9.55 to 9.75 s from
+SIGTERM to exit with the default.
+
+Durations are a number plus a unit, like `500ms`, `30s` or `5m`. A number without a unit is
+seconds, so a `9500` copied over from the old milliseconds key would be 9500 seconds.
 
 `Client::shutdown()` and `ShutdownHandle::wait()` now give up after the delay plus
 `SHUTDOWN_TEARDOWN_BUDGET` (10.5 s) instead of a fixed 20 s, which is the same 20 s with the
@@ -676,14 +680,14 @@ default.
 # Keep it at least one readiness check interval + 1s: a shorter delay
 # lets a load balancer route requests to a node that is already shutting
 # down, and those requests fail on the client side. A cluster refuses
-# to start with less than 3000.
-# The whole shutdown is bounded by this delay plus 10500 ms for the
+# to start with less than 3s.
+# The whole shutdown is bounded by this delay plus 10.5s for the
 # teardown itself, so keep the sum below your orchestrator's grace
 # period (`terminationGracePeriodSeconds`, 30s by default).
 #
-# default: 9500
-# overwritten by: HQL_SHUTDOWN_DELAY_MILLIS
-shutdown_delay_millis = 9500
+# default: "9500ms"
+# overwritten by: HQL_SHUTDOWN_DELAY
+shutdown_delay = "9500ms"
 ```
 
 #### Test Suite
