@@ -113,15 +113,5 @@ limitation that the heartbeats are sent with the replication logs and may get de
 writes. If you need such a throughput, take a look at the example code `node_config()`. You should increase the values
 for `heartbeat_interval`, `election_timeout_min` and `election_timeout_max`.
 
-The transactional part of this benchmark sends every row of a worker as one single transaction, and a transaction is a
-single entry for `openraft`. Its payload scales with the number of rows and the concurrency, and `max_payload_entries`
-does not bound it, because that value only counts entries. A big transaction is what floods the network buffers and
-delays the heartbeats until they get missed. `--max-transactions-batch` (`-t`) splits every transaction into chunks of
-at most that many statements, which keeps a single network request small. The default is 128.
-
-```bash
-cargo run --release -- cluster -c 64 -r 1000000 -t 256
-```
-
 This limitation will go away with the next release of `openraft`, when heartbeats will be sent async and not be included
 in the replication anymore.

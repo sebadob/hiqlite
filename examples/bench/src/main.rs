@@ -2,14 +2,11 @@ use clap::Parser;
 use hiqlite::macros::{embed::*, CacheVariants};
 use hiqlite::{start_node_with_cache, Client, Error, Node, NodeConfig, RateLimitConfig};
 use std::fmt::{Debug, Display};
-use std::num::NonZeroUsize;
 use std::time::Duration;
 use tokio::time;
 use tokio::{fs, task};
 
 mod bench;
-
-const MAX_PAYLOAD_ENTRIES: u64 = 32;
 
 #[derive(Embed)]
 #[folder = "migrations"]
@@ -58,28 +55,6 @@ pub struct Options {
     /// old logs.
     #[clap(short, long, default_value = "10000")]
     pub logs_until_snapshot: u64,
-
-    /// The maximum number of entries inside a single Raft batch sent over the network. Usually the
-    /// higher the faster, but if you have lots of really big, single queries like the transcations
-    /// in this example, you will see instability issues, because the network cannot keep up.
-    #[clap(short, long, default_value = "32")]
-    pub max_payload_entries: u64,
-
-    /// openraft merges consecutive client writes on the leader into one append, up to
-    /// `api_batch_capacity` of them, and `api_batch_linger_ms` is how long it waits to collect a
-    /// batch. openraft defaults it to 0, which merges only what is already queued at that exact
-    /// moment, so a leader that drains faster than the clients fill it appends one entry per
-    /// request and every request walks the whole commit chain alone.
-    #[clap(short, long, default_value = "0")]
-    pub api_batch_linger_ms: u64,
-
-    /// The upper limit of statements inside one transaction request. The transactional part of this
-    /// benchmark sends every row of a worker as a single transaction, and a transaction is one entry
-    /// for `openraft`, so its size scales with the rows and the concurrency and is not bound by
-    /// `max_payload_entries` at all. That floods the network buffers and delays the Raft heartbeats
-    /// until they get missed. Every transaction is split into chunks of at most this many statements.
-    #[clap(short = 't', long, default_value = "128")]
-    pub max_transactions_batch: NonZeroUsize,
 }
 
 #[derive(Debug, Clone, PartialEq, Parser)]
@@ -107,14 +82,6 @@ pub struct OptionsRemote {
     /// How many rows should be generated and inserted
     #[clap(short, long)]
     pub rows: usize,
-
-    /// The upper limit of statements inside one transaction request. The transactional part of this
-    /// benchmark sends every row of a worker as a single transaction, and a transaction is one entry
-    /// for `openraft`, so its size scales with the rows and the concurrency and is not bound by
-    /// `max_payload_entries` at all. That floods the network buffers and delays the Raft heartbeats
-    /// until they get missed. Every transaction is split into chunks of at most this many statements.
-    #[clap(long, default_value = "128")]
-    pub max_transactions_batch: NonZeroUsize,
 
     /// The remote cluster nodes
     #[clap(short, long)]
@@ -180,8 +147,7 @@ async fn node_config(nodes: Vec<Node>, options: &Options) -> NodeConfig {
     raft_config.election_timeout_max = 2500;
 
     // This value may be interesting when you are able to execute high amounts of batched writes.
-    raft_config.max_payload_entries = options.max_payload_entries;
-    raft_config.api_batch_linger_ms = Some(options.api_batch_linger_ms);
+    raft_config.max_payload_entries = 128;
 
     let mut config = NodeConfig::from_toml("../../hiqlite.toml", None, None, None)
         .await
@@ -310,9 +276,6 @@ async fn main() -> Result<(), Error> {
             db_burst: opts.db_burst,
             rows: opts.rows,
             logs_until_snapshot: 10_000,
-            max_payload_entries: MAX_PAYLOAD_ENTRIES,
-            api_batch_linger_ms: 0,
-            max_transactions_batch: opts.max_transactions_batch,
         };
 
         client.migrate::<Migrations>().await?;
