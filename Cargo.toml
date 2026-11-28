@@ -24,7 +24,6 @@ strip = false
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
-# cargo = { level = "warn", priority = -1 }
 
 assert_is_empty = "allow"
 case_sensitive_file_extension_comparisons = "allow"
@@ -41,7 +40,6 @@ used_underscore_binding = "allow"
 [patch.crates-io]
 #cryptr = { path = "../cryptr" }
 #cryptr = { git = "https://github.com/sebadob/cryptr" }
-#s3-simple = { path = "../s3-simple" }
 
 [workspace.dependencies]
 argon2 = { version = "0.6", features = ["parallel", "zeroize"] }

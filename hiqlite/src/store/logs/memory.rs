@@ -192,8 +192,14 @@ impl RaftLogStorage<TypeConfigCache> for LogStoreMemory {
             "truncate_after must never cut below the first present entry"
         );
 
-        // the deque is ordered by log index, so a plain retain keeps the wanted prefix
-        logs.retain(|entry| entry.log_id.index < from);
+        // The deque is ordered by log index, so the entries below `from` are exactly the first
+        // `from - first_index` ones: the cut point is a subtraction, not a walk of the log.
+        let first_index = logs.front().expect("logs non-empty (checked above)").log_id.index;
+        let keep = match from.checked_sub(first_index) {
+            Some(offset) => (offset as usize).min(logs.len()),
+            None => 0,
+        };
+        logs.truncate(keep);
 
         Ok(())
     }
@@ -206,10 +212,18 @@ impl RaftLogStorage<TypeConfigCache> for LogStoreMemory {
             // Purge is inclusive, and the point can sit outside what is still here: below the
             // first entry when a snapshot already covers it, or past the tail when everything
             // gets dropped. Only the entries that are actually present can be removed.
-            let purge_count = logs
-                .iter()
-                .take_while(|entry| entry.log_id.index <= log_id.index)
-                .count();
+            //
+            // The deque is ordered by log index, so the purge point's offset from the front is the
+            // distance to it: a purge is a subtraction and a drain of the entries it names. A
+            // search of the log here costs the whole log per purge command, and openraft issues a
+            // command every `purge_batch_size` entries, which is 1 by default.
+            let purge_count = match logs.front() {
+                None => 0,
+                Some(first) => {
+                    let offset = log_id.index.saturating_sub(first.log_id.index) + 1;
+                    (offset as usize).min(logs.len())
+                }
+            };
             logs.drain(..purge_count);
         }
 

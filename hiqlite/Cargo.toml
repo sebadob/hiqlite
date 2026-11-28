@@ -81,6 +81,9 @@ fips = [
 ]
 
 auto-heal = ["hiqlite-wal/auto-heal"]
+# Opt-in: pipeline the leader's AppendEntries stream onto its connection. Off by default, which
+# leaves openraft's own sequential `stream_append` in place.
+experimental-network = []
 # Opt-in: a single Raft entry larger than `wal_size` fails its write with an error instead of
 # panicking the WAL writer.
 oversized-entry-error = ["hiqlite-wal/oversized-entry-error"]
