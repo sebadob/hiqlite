@@ -226,6 +226,16 @@ build-release:
     set -euxo pipefail
     cargo build --release
 
+# builds a release version with the `profiling` profile for analysis with `heaptrack`
+build-profiling:
+    #!/usr/bin/env bash
+    set -euxo pipefail
+    clear
+    #RUSTFLAGS=-g cargo build --profile profiling --features profiling
+    #RUSTFLAGS="--cfg tokio_unstable" cargo build --profile profiling --features profiling,custom-pools
+    RUSTFLAGS="--cfg tokio_unstable -C force-frame-pointers=yes" cargo build --profile profiling
+      #--features profiling
+
 run ty="server" node_id="1":
     #!/usr/bin/env bash
     set -euxo pipefail

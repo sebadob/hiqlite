@@ -65,6 +65,14 @@ pub struct Options {
     #[clap(short, long, default_value = "32")]
     pub max_payload_entries: u64,
 
+    /// openraft merges consecutive client writes on the leader into one append, up to
+    /// `api_batch_capacity` of them, and `api_batch_linger_ms` is how long it waits to collect a
+    /// batch. openraft defaults it to 0, which merges only what is already queued at that exact
+    /// moment, so a leader that drains faster than the clients fill it appends one entry per
+    /// request and every request walks the whole commit chain alone.
+    #[clap(short, long, default_value = "0")]
+    pub api_batch_linger_ms: u64,
+
     /// The upper limit of statements inside one transaction request. The transactional part of this
     /// benchmark sends every row of a worker as a single transaction, and a transaction is one entry
     /// for `openraft`, so its size scales with the rows and the concurrency and is not bound by
@@ -173,6 +181,7 @@ async fn node_config(nodes: Vec<Node>, options: &Options) -> NodeConfig {
 
     // This value may be interesting when you are able to execute high amounts of batched writes.
     raft_config.max_payload_entries = options.max_payload_entries;
+    raft_config.api_batch_linger_ms = Some(options.api_batch_linger_ms);
 
     let mut config = NodeConfig::from_toml("../../hiqlite.toml", None, None, None)
         .await
@@ -302,6 +311,7 @@ async fn main() -> Result<(), Error> {
             rows: opts.rows,
             logs_until_snapshot: 10_000,
             max_payload_entries: MAX_PAYLOAD_ENTRIES,
+            api_batch_linger_ms: 0,
             max_transactions_batch: opts.max_transactions_batch,
         };
 

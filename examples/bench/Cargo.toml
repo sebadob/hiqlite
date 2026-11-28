@@ -9,9 +9,12 @@ codegen-units = 1
 debug = true
 lto = false
 strip = false
+# samply walks native stacks through frame pointers; without them the stacks are garbage.
+force-frame-pointers = true
 
 [features]
-default = ["hiqlite/jemalloc"]
+#default = ["hiqlite/jemalloc"]
+default = []
 
 # This example is also used for memory profiling.
 # It's an easy way to generate data.
@@ -22,7 +25,12 @@ tokio-console = ["dep:console-subscriber"]
 [dependencies]
 # Drop `experimental-network` for openraft's sequential transport.
 hiqlite = { path = "../../hiqlite", features = [
-    "cache", "dlock", "listen_notify", "macros", "shutdown-handle", "experimental-network"
+  "cache",
+  "dlock",
+  "listen_notify",
+  "macros",
+  "shutdown-handle",
+  # "experimental-network",
 ] }
 
 chrono = "0.4.38"

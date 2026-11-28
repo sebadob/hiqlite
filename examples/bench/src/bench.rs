@@ -21,32 +21,32 @@ pub async fn start_benchmark(client: Client, options: Options, remote: bool) -> 
     let concurrency = options.concurrency;
     let rows = options.rows;
 
-    // make sure everything is clean
-    client.execute("DELETE FROM _bench", params!()).await?;
-
-    let elapsed = insert_concurrent(client.clone(), &options, data.clone(), false).await?;
-    let per_second = rows * 1000 / max(elapsed as usize, 1);
-    log(format!(
-        "{rows} single INSERTs with concurrency {concurrency} took:\n{elapsed} ms \
-        -> {per_second} inserts / s"
-    ));
-
-    // We only want to run transactional inserts without rate-limiting. This impl is very naive, and
-    // it can easily crash everything for very high row counts.
-    if options.db_rps.is_none() {
-        // The batch sizes here heavily influence the WebSocket buffers. If we send batches of ~10k
-        // queries at once, it is very fast, but the internal buffers will grow up to a size that can
-        // hold these big messages.
-        cleanup(&client).await?;
-        let elapsed = insert_concurrent(client.clone(), &options, data.clone(), true).await?;
-        let per_second = rows * 1000 / max(elapsed as usize, 1);
-        log(format!(
-            "{rows} transactional / batched INSERTs with concurrency {concurrency} \
-            took:\n{elapsed} ms -> {per_second} inserts / s"
-        ));
-    }
-
-    select_timings(client.clone(), remote).await?;
+//     // make sure everything is clean
+//     client.execute("DELETE FROM _bench", params!()).await?;
+//
+//     let elapsed = insert_concurrent(client.clone(), &options, data.clone(), false).await?;
+//     let per_second = rows * 1000 / max(elapsed as usize, 1);
+//     log(format!(
+//         "{rows} single INSERTs with concurrency {concurrency} took:\n{elapsed} ms \
+//         -> {per_second} inserts / s"
+//     ));
+//
+//     // We only want to run transactional inserts without rate-limiting. This impl is very naive, and
+//     // it can easily crash everything for very high row counts.
+//     if options.db_rps.is_none() {
+//         // The batch sizes here heavily influence the WebSocket buffers. If we send batches of ~10k
+//         // queries at once, it is very fast, but the internal buffers will grow up to a size that can
+//         // hold these big messages.
+//         cleanup(&client).await?;
+//         let elapsed = insert_concurrent(client.clone(), &options, data.clone(), true).await?;
+//         let per_second = rows * 1000 / max(elapsed as usize, 1);
+//         log(format!(
+//             "{rows} transactional / batched INSERTs with concurrency {concurrency} \
+//             took:\n{elapsed} ms -> {per_second} inserts / s"
+//         ));
+//     }
+//
+//     select_timings(client.clone(), remote).await?;
 
     let elapsed = put_cache(client.clone(), &options, data).await?;
     let per_second = rows * 1000 / max(elapsed as usize, 1);
