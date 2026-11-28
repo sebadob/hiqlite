@@ -147,7 +147,11 @@ async fn node_config(nodes: Vec<Node>, options: &Options) -> NodeConfig {
     raft_config.election_timeout_max = 2500;
 
     // This value may be interesting when you are able to execute high amounts of batched writes.
-    raft_config.max_payload_entries = 128;
+    // `MAX_PAYLOAD_ENTRIES` overrides it for measurements against the append window.
+    raft_config.max_payload_entries = std::env::var("MAX_PAYLOAD_ENTRIES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(128);
 
     let mut config = NodeConfig::from_toml("../../hiqlite.toml", None, None, None)
         .await

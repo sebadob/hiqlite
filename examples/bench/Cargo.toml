@@ -21,7 +21,12 @@ tokio-console = ["dep:console-subscriber"]
 
 [dependencies]
 hiqlite = { path = "../../hiqlite", features = [
-    "cache", "dlock", "listen_notify", "macros", "shutdown-handle"
+  "cache",
+  "dlock",
+  "listen_notify",
+  "macros",
+  "shutdown-handle",
+  "experimental-network",
 ] }
 
 chrono = "0.4.38"

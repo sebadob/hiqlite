@@ -1,12 +1,12 @@
 use crate::helpers::{deserialize_serde, serialize_serde};
 use crate::network::handshake::HandshakeSecret;
-use crate::network::{AppStateExt, Error};
+use crate::network::{AppStateExt, Error, WriteQueue};
 use axum::response::IntoResponse;
 use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, Payload, upgrade};
 use openraft::errors::{Fatal, RaftError, StreamingError, Unreachable};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
-use tokio::task;
+use tokio::{select, task};
 use tracing::{debug, error, warn};
 
 use crate::network::{WireSnapshotMeta, WireVote};
@@ -43,6 +43,27 @@ pub enum RaftStreamRequest {
     SnapshotCache(SnapshotWireRequest),
     #[cfg(feature = "cache")]
     TransferLeaderCache((usize, TransferLeaderRequest<TypeConfigCache>)),
+}
+
+impl RaftStreamRequest {
+    /// Requests of the control plane: the leader's heartbeats and its leadership handovers.
+    ///
+    /// They travel on their own lane and are answered on their own lane, so a queued
+    /// `AppendEntries` stream can never delay a heartbeat, on the sending socket or on the
+    /// follower. Appends and snapshots are the data plane, and their answers must come back in the
+    /// order their requests went out.
+    pub(crate) fn is_control(&self) -> bool {
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::VoteDB(_) | Self::TransferLeaderDB(_) => true,
+            #[cfg(feature = "cache")]
+            Self::VoteCache(_) | Self::TransferLeaderCache(_) => true,
+            #[cfg(feature = "sqlite")]
+            Self::AppendDB(_) | Self::SnapshotDB(_) => false,
+            #[cfg(feature = "cache")]
+            Self::AppendCache(_) | Self::SnapshotCache(_) => false,
+        }
+    }
 }
 
 /// One chunk of a streamed snapshot. openraft hands the network the snapshot data instead
@@ -98,6 +119,94 @@ pub(crate) enum WsWriteMsg {
         payload: Vec<u8>,
     },
     Break,
+}
+
+/// A request of the control plane, ready for the task that owns that lane.
+#[derive(Debug)]
+enum ControlRequest {
+    #[cfg(feature = "sqlite")]
+    VoteDb(VoteRequest<TypeConfigSqlite>),
+    #[cfg(feature = "sqlite")]
+    TransferLeaderDb(TransferLeaderRequest<TypeConfigSqlite>),
+    #[cfg(feature = "cache")]
+    VoteCache(VoteRequest<TypeConfigCache>),
+    #[cfg(feature = "cache")]
+    TransferLeaderCache(TransferLeaderRequest<TypeConfigCache>),
+}
+
+impl ControlRequest {
+    /// The control plane request inside `req`, with the id its answer has to echo. `None` for a
+    /// request of the data plane, the only case `is_control` never claims.
+    fn from_request(req: RaftStreamRequest) -> Option<(usize, Self)> {
+        match req {
+            #[cfg(feature = "sqlite")]
+            RaftStreamRequest::VoteDB((request_id, req)) => Some((request_id, Self::VoteDb(req))),
+            #[cfg(feature = "sqlite")]
+            RaftStreamRequest::TransferLeaderDB((request_id, req)) => {
+                Some((request_id, Self::TransferLeaderDb(req)))
+            }
+            #[cfg(feature = "cache")]
+            RaftStreamRequest::VoteCache((request_id, req)) => Some((request_id, Self::VoteCache(req))),
+            #[cfg(feature = "cache")]
+            RaftStreamRequest::TransferLeaderCache((request_id, req)) => {
+                Some((request_id, Self::TransferLeaderCache(req)))
+            }
+            #[cfg(feature = "sqlite")]
+            RaftStreamRequest::AppendDB(_) | RaftStreamRequest::SnapshotDB(_) => None,
+            #[cfg(feature = "cache")]
+            RaftStreamRequest::AppendCache(_) | RaftStreamRequest::SnapshotCache(_) => None,
+        }
+    }
+}
+
+/// Answers the control plane of one connection: the leader's heartbeats and its handovers.
+///
+/// The task drains its lane in arrival order, so the answers of the lane keep that order, and a
+/// pending `append_entries` of the data plane cannot delay a heartbeat.
+async fn handle_control(
+    state: AppStateExt,
+    rx: flume::Receiver<(usize, ControlRequest)>,
+    tx: flume::Sender<WsWriteMsg>,
+) {
+    while let Ok((request_id, req)) = rx.recv_async().await {
+        let payload = match req {
+            #[cfg(feature = "sqlite")]
+            ControlRequest::VoteDb(req) => {
+                RaftStreamResponsePayload::VoteDB(state.raft_db.raft.vote(req).await)
+            }
+            #[cfg(feature = "sqlite")]
+            ControlRequest::TransferLeaderDb(req) => RaftStreamResponsePayload::TransferLeaderDB(
+                state
+                    .raft_db
+                    .raft
+                    .handle_transfer_leader(req)
+                    .await
+                    .map_err(RaftError::Fatal),
+            ),
+            #[cfg(feature = "cache")]
+            ControlRequest::VoteCache(req) => {
+                RaftStreamResponsePayload::VoteCache(state.raft_cache.raft.vote(req).await)
+            }
+            #[cfg(feature = "cache")]
+            ControlRequest::TransferLeaderCache(req) => RaftStreamResponsePayload::TransferLeaderCache(
+                state
+                    .raft_cache
+                    .raft
+                    .handle_transfer_leader(req)
+                    .await
+                    .map_err(RaftError::Fatal),
+            ),
+        };
+
+        let msg = WsWriteMsg::Payload(serialize_serde(&RaftStreamResponse {
+            request_id,
+            payload,
+        }));
+        if tx.send_async(msg).await.is_err() {
+            debug!("Raft server control plane writer is gone - exiting");
+            break;
+        }
+    }
 }
 
 pub async fn stream_cache(
@@ -174,13 +283,47 @@ async fn handle_socket(
         return Ok(());
     }
 
-    let (tx_write, rx_write) = flume::bounded::<WsWriteMsg>(1);
+    // Two write lanes. Answers of the control plane go out before an answer of a queued append
+    // stream, which is what stops a heartbeat from inheriting the append window's delay.
+    let (tx_write_data, rx_write_data) = flume::bounded::<WsWriteMsg>(1);
+    let (tx_write_control, rx_write_control) = flume::bounded::<WsWriteMsg>(1);
+    // Heartbeats and leadership handovers are answered by a task of their own, so a pending
+    // `append_entries` on this reader cannot delay them. Each lane keeps the order its requests
+    // arrived in, which is the only order the leader's reorder buffer needs.
+    let (tx_control, rx_control) = flume::unbounded::<(usize, ControlRequest)>();
     let (rx, mut write) = ws.split(tokio::io::split);
     // IMPORTANT: the reader is NOT CANCEL SAFE in v0.8!
     let mut read = FragmentCollectorRead::new(rx);
 
+    let control_state = state.clone();
+    task::spawn(Box::pin(handle_control(
+        control_state,
+        rx_control,
+        tx_write_control.clone(),
+    )));
+
     task::spawn(async move {
-        while let Ok(req) = rx_write.recv_async().await {
+        let mut control = WriteQueue::new(&rx_write_control);
+        let mut data = WriteQueue::new(&rx_write_data);
+        let (mut control_open, mut data_open) = (true, true);
+
+        loop {
+            let msg = select! {
+                biased;
+                msg = control.next(), if control_open => {
+                    control_open = msg.is_some();
+                    msg
+                }
+                msg = data.next(), if data_open => {
+                    data_open = msg.is_some();
+                    msg
+                }
+                else => None,
+            };
+            let Some(req) = msg else {
+                break;
+            };
+
             match req {
                 WsWriteMsg::Payload(bytes) => {
                     let frame = Frame::binary(Payload::Owned(bytes));
@@ -217,7 +360,7 @@ async fn handle_socket(
         .read_frame(&mut |frame| {
             // The library generates the obligated frame (Pong for Ping, Close echo) and
             // expects us to send it back on the socket - forward it to the writer task.
-            let tx_write = tx_write.clone();
+            let tx_write = tx_write_control.clone();
             async move {
                 if let Err(err) = tx_write
                     .send_async(WsWriteMsg::ObligatedSend {
@@ -257,6 +400,21 @@ async fn handle_socket(
             }
         };
 
+        // The control plane never waits behind a pending `append_entries`: hand it to its own task
+        // and keep reading. Its answers go out on the control write lane.
+        if req.is_control() {
+            let msg = ControlRequest::from_request(req);
+            let Some(msg) = msg else {
+                warn!("Control plane request without a handler - exiting");
+                break;
+            };
+            if tx_control.send(msg).is_err() {
+                error!("Raft server control plane task is gone - exiting");
+                break;
+            }
+            continue;
+        }
+
         // Note: This was wrapped inside a `tokio::task` before just in case we would be able
         // to achieve higher throughput. After in depth testing, at least with openraft 0.9, it
         // has no benefit at all to do the extra work. Instead, it is actually a tiny performance
@@ -278,25 +436,10 @@ async fn handle_socket(
                 (request_id, RaftStreamResponsePayload::AppendDB(res))
             }
             #[cfg(feature = "sqlite")]
-            RaftStreamRequest::VoteDB((request_id, req)) => {
-                let res = state.raft_db.raft.vote(req).await;
-                (request_id, RaftStreamResponsePayload::VoteDB(res))
-            }
-            #[cfg(feature = "sqlite")]
             RaftStreamRequest::SnapshotDB(req) => {
                 let request_id = req.request_id;
                 let res = snapshot_chunk_db(&state, req).await;
                 (request_id, RaftStreamResponsePayload::SnapshotDB(res))
-            }
-            #[cfg(feature = "sqlite")]
-            RaftStreamRequest::TransferLeaderDB((request_id, req)) => {
-                let res = state
-                    .raft_db
-                    .raft
-                    .handle_transfer_leader(req)
-                    .await
-                    .map_err(RaftError::Fatal);
-                (request_id, RaftStreamResponsePayload::TransferLeaderDB(res))
             }
 
             #[cfg(feature = "cache")]
@@ -318,32 +461,25 @@ async fn handle_socket(
                 (request_id, RaftStreamResponsePayload::AppendCache(res))
             }
             #[cfg(feature = "cache")]
-            RaftStreamRequest::VoteCache((request_id, req)) => {
-                let res = state.raft_cache.raft.vote(req).await;
-                (request_id, RaftStreamResponsePayload::VoteCache(res))
-            }
-            #[cfg(feature = "cache")]
             RaftStreamRequest::SnapshotCache(req) => {
                 let request_id = req.request_id;
                 let res = snapshot_chunk_cache(&state, req).await;
                 (request_id, RaftStreamResponsePayload::SnapshotCache(res))
             }
+
+            // The reader hands every request of the control plane to its own task above, so the
+            // data plane never sees one.
+            #[cfg(feature = "sqlite")]
+            RaftStreamRequest::VoteDB(_) | RaftStreamRequest::TransferLeaderDB(_) => {
+                unreachable!("the control plane is answered by its own task")
+            }
             #[cfg(feature = "cache")]
-            RaftStreamRequest::TransferLeaderCache((request_id, req)) => {
-                let res = state
-                    .raft_cache
-                    .raft
-                    .handle_transfer_leader(req)
-                    .await
-                    .map_err(RaftError::Fatal);
-                (
-                    request_id,
-                    RaftStreamResponsePayload::TransferLeaderCache(res),
-                )
+            RaftStreamRequest::VoteCache(_) | RaftStreamRequest::TransferLeaderCache(_) => {
+                unreachable!("the control plane is answered by its own task")
             }
         };
 
-        if let Err(err) = tx_write
+        if let Err(err) = tx_write_data
             .send_async(WsWriteMsg::Payload(serialize_serde(&RaftStreamResponse {
                 request_id,
                 payload,
@@ -358,7 +494,7 @@ async fn handle_socket(
     }
 
     // try to close the writer if it should still be running
-    let _ = tx_write.send_async(WsWriteMsg::Break).await;
+    let _ = tx_write_control.send_async(WsWriteMsg::Break).await;
 
     debug!("handle_socket exiting");
 

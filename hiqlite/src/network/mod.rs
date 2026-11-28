@@ -28,6 +28,55 @@ pub(crate) type WireMembership = openraft::type_config::alias::StoredMembershipO
 pub(crate) type WireVote = openraft::type_config::alias::VoteOf<TypeConfigWire>;
 pub(crate) type WireSnapshotMeta = openraft::type_config::alias::SnapshotMetaOf<TypeConfigWire>;
 
+/// The stall `__mimic_network_latency` puts between two batches of frames on a Raft socket.
+/// 50 µs per direction sits between a fast 1G and a 10G LAN.
+#[cfg(feature = "__mimic_network_latency")]
+const MIMIC_NETWORK_LATENCY: std::time::Duration = std::time::Duration::from_micros(50);
+
+/// The queue a Raft socket writer drains, used by the node that sends and by the node that
+/// answers, so a run sees the stall in both directions of a request.
+///
+/// Without `__mimic_network_latency` this is the queue itself, one message after the other. With
+/// it, the queue hands over a message, stalls for `MIMIC_NETWORK_LATENCY`, and collects whatever
+/// piled up during that stall into a batch it hands over without any further stall. A sender that
+/// keeps requests in flight pays the stall once for a whole batch, a sender that waits for every
+/// answer pays it for each one.
+pub(crate) struct WriteQueue<'q, M> {
+    rx: &'q flume::Receiver<M>,
+    #[cfg(feature = "__mimic_network_latency")]
+    batch: std::collections::VecDeque<M>,
+}
+
+impl<M> WriteQueue<'_, M> {
+    pub(crate) fn new(rx: &flume::Receiver<M>) -> WriteQueue<'_, M> {
+        WriteQueue {
+            rx,
+            #[cfg(feature = "__mimic_network_latency")]
+            batch: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// The next message to write, `None` once the queue is closed.
+    pub(crate) async fn next(&mut self) -> Option<M> {
+        #[cfg(feature = "__mimic_network_latency")]
+        {
+            if let Some(msg) = self.batch.pop_front() {
+                return Some(msg);
+            }
+            let msg = self.rx.recv_async().await.ok()?;
+            tokio::time::sleep(MIMIC_NETWORK_LATENCY).await;
+            while let Ok(msg) = self.rx.try_recv() {
+                self.batch.push_back(msg);
+            }
+            Some(msg)
+        }
+        #[cfg(not(feature = "__mimic_network_latency"))]
+        {
+            self.rx.recv_async().await.ok()
+        }
+    }
+}
+
 // openraft makes its membership, vote and snapshot types generic over the type config. The
 // network layer serves both groups at runtime and pins them to this one config, because every
 // type we carry over it is built from `NodeId`, `Node` and the macro defaults only - never from

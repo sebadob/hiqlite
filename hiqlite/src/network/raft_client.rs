@@ -5,7 +5,7 @@ use crate::helpers::{deserialize_serde, serialize_serde};
 use crate::network::raft_server::{
     RaftStreamRequest, RaftStreamResponse, RaftStreamResponsePayload, SnapshotWireRequest,
 };
-use crate::network::{WireSnapshotMeta, WireVote, web_socket_connect};
+use crate::network::{WireSnapshotMeta, WireVote, WriteQueue, web_socket_connect};
 use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, Payload, WebSocketWrite};
 #[cfg(feature = "experimental-network")]
 use futures_util::Stream;
@@ -19,6 +19,8 @@ use openraft::errors::RPCError;
 use openraft::errors::Unreachable;
 use std::future::Future;
 use std::sync::Arc;
+#[cfg(feature = "experimental-network")]
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::ReadHalf;
@@ -198,8 +200,15 @@ const INFLIGHT_CAPACITY: usize = 16;
 /// RPC of the group rides the same connection as the stream, and the follower answers a connection
 /// in the order it received its requests, so a stream without a window pushes its backlog in front
 /// of the leader's heartbeats, which are stream requests of their own.
+///
+/// `HIQLITE_MAX_INFLIGHT_APPENDS` overrides the window for measurements.
 #[cfg(feature = "experimental-network")]
-const MAX_INFLIGHT_APPENDS: usize = 8;
+static MAX_INFLIGHT_APPENDS: LazyLock<usize> = LazyLock::new(|| {
+    std::env::var("HIQLITE_MAX_INFLIGHT_APPENDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(8)
+});
 
 /// The reorder buffer of one connection.
 ///
@@ -714,7 +723,10 @@ impl NetworkStreaming {
             // the socket writer before it routes the next request, and an answer arriving behind
             // that wait would stall the stream that is waiting for it, so both carry the full
             // pipeline. Their size is bounded by openraft's own replication buffers, not by here.
-            let (tx_write, rx_write) = flume::unbounded();
+            // The writer drains `control` before `data`, which is what keeps a heartbeat from being
+            // queued behind the append window.
+            let (tx_write_data, rx_write_data) = flume::unbounded();
+            let (tx_write_control, rx_write_control) = flume::unbounded();
             let (tx_read, rx_read) = flume::unbounded();
 
             // TODO splitting needs `unstable-split` feature right now but is about to be stabilized soon
@@ -726,8 +738,11 @@ impl NetworkStreaming {
             // aborts below, and these must then cancel and not detach.
             let handle_read =
                 AbortOnDrop(task::spawn(Box::pin(Self::stream_reader(read, tx_read))));
-            let handle_write =
-                AbortOnDrop(task::spawn(Box::pin(Self::stream_writer(write, rx_write))));
+            let handle_write = AbortOnDrop(task::spawn(Box::pin(Self::stream_writer(
+                write,
+                rx_write_control,
+                rx_write_data,
+            ))));
 
             // Frames the previous connection's reader had already queued belong to requests that
             // path failed when it broke the connection. Drop them rather than matching them
@@ -831,6 +846,11 @@ impl NetworkStreaming {
                     let bytes = serialize_serde(&payload);
                     warn_if_request_is_huge(bytes.len());
 
+                    let tx_write = if payload.is_control() {
+                        &tx_write_control
+                    } else {
+                        &tx_write_data
+                    };
                     if let Err(err) = tx_write.send_async(WritePayload::Payload(bytes)).await {
                         target.fail(Error::Connect(format!(
                             "Error sending Write Request to WebSocket writer: {err}"
@@ -843,7 +863,9 @@ impl NetworkStreaming {
                 }
             }
 
-            let _ = tx_write.send_async(WritePayload::Close).await;
+            let _ = tx_write_control
+                .send_async(WritePayload::Close)
+                .await;
 
             // A response for a request sent on the dead socket can never arrive on the next one:
             // the server answers every request on the connection it received it on.
@@ -910,9 +932,32 @@ impl NetworkStreaming {
 
     async fn stream_writer(
         mut write: WebSocketWrite<WriteHalf<TokioIo<Upgraded>>>,
-        rx: flume::Receiver<WritePayload>,
+        control: flume::Receiver<WritePayload>,
+        data: flume::Receiver<WritePayload>,
     ) {
-        while let Ok(payload) = rx.recv_async().await {
+        // The control plane is drained first, so an append window on this socket never delays a
+        // heartbeat. A closed lane stops being polled, and the writer exits once both are closed.
+        let mut control = WriteQueue::new(&control);
+        let mut data = WriteQueue::new(&data);
+        let (mut control_open, mut data_open) = (true, true);
+
+        loop {
+            let msg = select! {
+                biased;
+                msg = control.next(), if control_open => {
+                    control_open = msg.is_some();
+                    msg
+                }
+                msg = data.next(), if data_open => {
+                    data_open = msg.is_some();
+                    msg
+                }
+                else => None,
+            };
+            let Some(payload) = msg else {
+                break;
+            };
+
             match payload {
                 WritePayload::Payload(bytes) => {
                     let frame = Frame::binary(Payload::from(bytes));
@@ -1043,7 +1088,7 @@ impl NetworkConnectionStreaming {
                 loop {
                     // The window is checked before the request branch is built at all: a guard
                     // inside `select!` would discard the request openraft had already produced.
-                    let outcome = if state.inflight >= MAX_INFLIGHT_APPENDS {
+                    let outcome = if state.inflight >= *MAX_INFLIGHT_APPENDS {
                         let answer = state.answers.next().await;
                         AppendSession::answer::<W>(&mut state, answer)
                     } else {
