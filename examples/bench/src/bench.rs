@@ -56,10 +56,6 @@ pub async fn start_benchmark(client: Client, options: Options, remote: bool) -> 
         -> {per_second} inserts / s"
     ));
 
-    // TEMPORARY for the pipeline benchmark: the transactional insert is a showcase of how fast a
-    // transaction is, not a signal for replication depth, and it doubles the length of every run.
-    // Re-activate this block and `cleanup` before pushing.
-    /*
     // We only want to run transactional inserts without rate-limiting. This impl is very naive, and
     // it can easily crash everything for very high row counts.
     if options.db_rps.is_none() {
@@ -74,7 +70,6 @@ pub async fn start_benchmark(client: Client, options: Options, remote: bool) -> 
             took:\n{elapsed} ms -> {per_second} inserts / s"
         ));
     }
-    */
 
     select_timings(client.clone(), remote).await?;
 

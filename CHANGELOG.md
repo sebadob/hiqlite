@@ -12,9 +12,22 @@ For `LogSync::IntervalMillis(_)` and `LogSync::ImmediateAsync`, you can expect a
 throughput performance of ~10%. When using `LogSync::Immediate`, I was able to get up to 350%
 more throughput in some situations. This was very specific to the benchmark setup though, where
 you have a few writers that fire many requests. It will not be that much when you have lots of
-writers with a single request each.
+writers with a single request each. This was made possible because openraft 0.10 now supports async
+callbacks for log fsyncs.
+
+Another performance improvement came from the possibility to now also implement concurrent network
+requests for the Raft layer. If this gives you a performance boost depends on your situation a lot.
+Slower networks or very high traffic benefit the most. In some test cases, I saw an ~2.5x throughput
+increase, and in the worst case it had no effect at all.
+
+We also dropped `deadpool` and a blocking task spawn for each query to the DB in favor of a custom
+read pool based on channels and actors. Performance was improved by almost 3x in some cases in
+combination with the also improved `query_map*` functions.
 
 ### Breaking
+
+**You will not be able to downgrade from this version back to any earlier one! Create backups if you
+might need to!**
 
 #### `v0.15` Migration Guard
 
@@ -27,14 +40,17 @@ break your cluster. You MUST start at least any 0.15 or 0.16 cleanly BEFORE upgr
 
 #### Raft Network
 
-Raft _network_ messages are not compatible anymore. **A rolling upgrade is not possible**:
+Raft _network_ messages and the cache layer are not compatible anymore. **A rolling upgrade is not
+possible**:
 
 1. stop the whole cluster
 2. update all nodes at once
 3. start them again
 
 > There is a new guard in place that will refuse a restart if online cluster nodes with an older
-> version are reachable. This is only a helper. You need to take care of it yourself.
+> version are reachable. This is only a helper. You need to take care of it yourself. Also, if
+> `hiqlite` finds existing cache metadata, it will wipe the current cache logs + snapshots, because
+> they are not compatible with the old version.
 
 #### `backup` Feature
 
@@ -49,35 +65,35 @@ backups and no S3 client in it. Add `s3` where you had backups before and want t
 #### API Secret
 
 The API secret travels in the standard `Authorization` header now, as a bearer token -
-`Authorization: Bearer <secret_api>` - and not in the custom `X-API-SECRET` anymore. `Authorization`
-is the header that loggers, proxies and client libraries treat as sensitive by default, which is
-exactly what a secret needs. The value has to carry the `Bearer ` scheme, matched
+`Authorization: Bearer <secret_api>` - and not in the custom `X-API-SECRET` anymore.
+
+`Authorization` is the header that loggers, proxies and client libraries treat as sensitive by
+default, which is exactly what a secret needs. The value has to carry the `Bearer ` scheme, matched
 case-insensitively, and the secret behind it is compared byte for byte in constant time. A raw
 secret without the scheme is refused with an answer that says what to send, and the old header
-authenticates nothing. `Client` code is unchanged: the HTTP client builds the header itself. Tooling
-that talks to the API by hand needs `-H "Authorization: Bearer <secret_api>"`, and old and new nodes
-cannot authenticate each other, which is the same stop-the-world upgrade the openraft 0.10 wire
-change forces anyway.
+authenticates nothing.
 
 #### rustls Crypto Backend
 
 TLS now has a selectable rustls crypto backend: the new `aws_lc_rs` and `ring` features, with
-`aws_lc_rs` the default. Exactly one must be selected whenever TLS is compiled in, and selecting both,
-or TLS with neither, is a compile error. Whichever you pick, the other backend's crates are never
-compiled in. `fips` is the FIPS-validated aws-lc-rs build; it implies `aws_lc_rs` and excludes `ring`.
+`aws_lc_rs` the default. Exactly one must be selected whenever TLS is compiled in, and selecting
+both, or TLS with neither, is a compile error. Whichever you pick, the other backend's crates are
+never compiled in. `fips` is the FIPS-validated aws-lc-rs build. It implies `aws_lc_rs` and excludes
+`ring`.
 
-This is breaking for builds that disable default features and enable a TLS feature (`sqlite`, `cache`,
-`backup`, `dashboard`, `server`, `full`): they must now name `aws_lc_rs` or `ring`. Default-features
-builds are unchanged. The `s3` feature pulls `cryptr` 0.13, whose provider follows the one you pick.
+This is breaking for builds that disable default features and enable a TLS feature : they must now
+name `aws_lc_rs` or `ring`. Default-features builds are unchanged. The `s3` feature pulls `cryptr`,
+whose provider follows the one you pick.
 
 `aws_lc_rs` prefers the post-quantum hybrid group X25519MLKEM768 in TLS 1.3 key exchange. `ring` has
 no post-quantum group and negotiates X25519.
 
 #### WAL Header v2 and the Startup Replay Gate
 
-The WAL header grows a fixed slot that carries the Raft `committed` log id, and the header version
-goes to 2. Existing files keep their version 1 header and are read and written exactly as before;
-only files created from now on are version 2, so a log directory mixes versions freely.
+The WAL header grows a fixed slot that carries the Raft `committed` log id from `openraft-0.10`, and
+the header version goes to 2. Existing files keep their version 1 header and are read and written
+exactly as before. Only files created from now on are version 2, so a log directory mixes versions
+freely.
 
 **CAUTION: Downgrading to 0.16 is not supported.** 0.16 reads version 1 headers only, so it skips
 every file this version rolled over to version 2, with a warning, and comes back with its log behind
@@ -92,12 +108,6 @@ A node whose state machine was wiped by a crash - or by `auto-heal` - is back on
 `wait_for_cluster_sync()` waits for that replay first, on every topology, and only then for the
 cluster tip.
 
-Publishing the pointer costs no extra write: the WAL writer copies it into the header of the file it
-is flushing anyway, so `save_committed` is an in-memory assignment and never an fsync. Reading it
-back clamps it to the durable log tail, because the WAL acknowledges appends before flushing them
-and a crash can leave the tail behind the committed position; an unclamped pointer would make openraft
-re-apply a range that is not in the log and the node could not start at all.
-
 **CAUTION: A node now refuses to start when a WAL file it cannot read sits behind the newest one.**
 It used to log a warning and start without that file. With `max_in_snapshot_log_to_keep` at 1, the
 newest file often holds the whole log tail after the last snapshot, so starting without a log file
@@ -106,8 +116,8 @@ one exception `auto-heal` handles: a roll-over creates it and writes its header 
 appended to it, so a process dying inside that window leaves a headerless file that holds no entries
 at all, and `auto-heal` re-creates it empty and keeps the rest of the log. Every older file was
 sealed and fsynced before a newer one ever existed, so an unreadable file behind them is a real hole
-in the log - restore it from a backup, or start the node with an empty log directory. The error names
-the file.
+in the log - restore it from a backup, or start the node with an empty log directory and let it
+re-sync from the current leader. The error names the file.
 
 The deep integrity check on an unclean start now scans every WAL file, not just the newest one, and
 rolls the log back behind the first corrupt record, dropping the files after it. A startup replay
@@ -115,15 +125,11 @@ re-applies `(last_applied, committed]`, and that read fails hard on a bad record
 replay can ask for has to be checked and repaired: the log ends up a valid prefix, the pointer
 clamps to the new tail, and the dropped entries are re-synced from the leader.
 
-Only a rollback drops files. A sealed file whose header never reached its last record is repaired by
-extending that header, and every newer file stays. A rollback that would take the log tail below the
-purge frontier is refused before any file is deleted, so the log directory is left intact.
-
-`wal_size` goes to 4 MiB. A single log entry has to fit into one WAL file on its own, so the size
-caps the largest statement a node can accept, and the cap is now exact: an entry that does not fit
-fails with `WalSizeExceeded` when the `oversized-entry-error` feature is on, and panics the writer
-when it is off. Files written before the increase keep their size; the new one applies from the next
-roll-over.
+Default `wal_size` goes to 4 MiB. A single log entry has to fit into one WAL file on its own, so the
+size caps the largest statement a node can accept, and the cap is now exact: an entry that does not
+fit fails with `WalSizeExceeded` when the `oversized-entry-error` feature is on, and panics the
+writer when it is off. Files written before the increase keep their size. The new one applies from
+the next roll-over.
 
 The upgrade itself is safe: the `data_09` fixture, a real data dir written by the last release on
 openraft 0.9, starts and serves all its data, snapshots included.
@@ -150,7 +156,7 @@ once, and every node starts with an empty cache. Your database is untouched. Wit
 `in-memory-snapshots` feature and `cache_storage_disk = true`, there is no `cache_index.meta`:
 delete `logs_cache` and `state_machine_cache` in the data dir by hand before the first start.
 
-`CacheVariants` is now `hiqlite_cache_name()` and `hiqlite_cache_names()`; `hiqlite_cache_index()`,
+`CacheVariants` is now `hiqlite_cache_name()` and `hiqlite_cache_names()`. `hiqlite_cache_index()`,
 `hiqlite_cache_variants()` and the `cache_index.meta` helpers are gone. Only a hand-written impl
 needs a change.
 
@@ -215,16 +221,11 @@ write's round trip is covered by the writes behind it instead of by nothing.
   own ack, and for every read.
 - Snapshot installs, votes and leadership transfers are untouched: they keep travelling one at a
   time, in order, on the same connection as the appends.
-- A follower that cannot answer closes its connection, and the leader re-syncs to it like it
-  already did on a dead append. No write is acknowledged by a pipeline that stopped answering.
 - An append is as big as the log entries the leader has queued, and the limit on them counts entries
   and never bytes. An append that is big travels as one message, is collected and decoded as one
   message on the follower, and every other message on that connection queues up behind it. A node
   logs a warning when an append goes over 8 MB. Keep transactions small enough to stay out of that
   log.
-
-The round trip this mechanism hides is the one to a distant voter. Measurements of the pipelined
-transport against the previous one, on a machine built for running them, are still to come.
 
 #### Local Read Threads
 
@@ -253,8 +254,8 @@ nothing is taken and handed back on every query. The `deadpool` dependency is go
     Against the pool as it ships today, the five real queries gain +37% to +88% in throughput and
     30% to 49% in median latency, and the cached `SELECT 1` doubles. Against the fastest shared
     connections can answer at all - the same queries through the same pool with its async handoff
-    taken out - the new path runs at 75% to 110% of that ceiling on the five real queries, and at
-    60% of it on the cached `SELECT 1`. That ceiling is a burst ceiling: it parks its waits outside
+    taken out - the new path runs at +75% to +110% of that ceiling on the five real queries, and at
+    +60% of it on the cached `SELECT 1`. That ceiling is a burst ceiling: it parks its waits outside
     the measured query and its own worst read is 0.4 ms to 2.9 ms, so it is a throughput ratio and
     not a latency one.
 
@@ -265,7 +266,7 @@ nothing is taken and handed back on every query. The `deadpool` dependency is go
 - A local read that waited longer than 100 ms for its connection is visible in the log now, and the
   line names which of the two problems it is: one query holding a connection for a long time, with
   the time it ran, or a pool with more reads than connections, with how many are queued. A pool
-  that stays saturated warns once every 10 seconds, not once per query.
+  that stays saturated warns once every 10 seconds.
 - `saturated_pool_threshold` (default `100ms`) is the queue wait that warns, `slow_query_threshold`
   (default `1s`) is the time a single read may run on its connection before the node logs it, naming
   the statement and never its parameters. They are independent, so a `slow_query_threshold` above
@@ -275,6 +276,46 @@ nothing is taken and handed back on every query. The `deadpool` dependency is go
   query typed into the dashboard has its values inline in its text, so a slow dashboard query writes
   them into the log. Set this to `false` when you do not want statement text in your log at all. The
   saturation warning never names a statement, so it is unaffected.
+
+```toml
+[hiqlite]
+# The queue wait at which the node logs that its read pool is saturated.
+#
+# A local read waits in the queue of the read pool for one connection to be free, and only the
+# thread that owns the connection can see that wait.  The warning carries the wait, how many reads
+# are queued behind it, and how long this connection's previous query ran - that last number is
+# what separates one query holding a connection from a pool with more reads than connections.  A
+# pool that stays saturated warns once every 10 seconds, not once per query.
+#
+# default: 100ms
+# overwritten by: HQL_SATURATED_POOL_THRESHOLD
+saturated_pool_threshold = '100ms'
+
+# The time a local read may run on its connection before the node logs it as a slow query, naming
+# the statement and never its parameters.
+#
+# Independent of `saturated_pool_threshold` and normally higher than it: one is how long a read
+# waited for a connection, the other how long a read that got one took.
+#
+# A stream is measured from its first row to its drop, the pauses of its consumer included, because
+# its read actor is held for exactly that long. A stream you consume slowly is logged like a query
+# that ran that long, and it blocks its connection just as long.
+#
+# default: 1s
+# overwritten by: HQL_SLOW_QUERY_THRESHOLD
+slow_query_threshold = '1s'
+
+# Log the statement text of a read that ran longer than `slow_query_threshold`.
+#
+# A statement built by the `sql!()` macros carries no value in it - parameters never reach the log.
+# A query typed into the dashboard is different: its values are inline in its text, so a slow
+# dashboard query writes them into the log. Set this to false to keep statement text out of the log
+# entirely. The saturation warning is unaffected, because it never names a statement.
+#
+# default: true
+# overwritten by: HQL_LOG_SLOW_QUERIES
+log_slow_queries = true
+```
 
 #### Elections Are Requests, Not Commands
 
@@ -320,7 +361,7 @@ of a single row at a time, and an API response can start writing while the query
   rows, endpoints whose JSON lines you can watch arrive with `curl -N`, and a page on `/` that reads
   the very same body in JavaScript and fills a table row by row
 
-#### Row Name Lookup
+#### Row Name Lookup Performance
 
 Resolving a column name of a row was a linear scan through the result set, and SQLite was asked
 for the name of every candidate column: a struct with N fields over N columns did N * (N + 1) / 2
@@ -379,15 +420,15 @@ error: no such column: descrption in SELECT descrption FROM test at offset 7
   maps to: the same names, in any order and any case, which is the matching a mapped row does. A
   query that reads a column the type has no field for, or a field the query does not return, fails
   the build. The `FromRow` derive publishes the shape of every type it maps, including the parts it
-  flattens; a `TryFromRow` type and a hand-written mapping publish it with the `SqlShape` derive,
+  flattens. A `TryFromRow` type and a hand-written mapping publish it with the `SqlShape` derive,
   or by listing their column names in a `SqlShape` impl.
 - One in-memory database per schema and compiler process, and every verdict is cached in
   `.hiqlite-sql/` in the workspace root, keyed by a fingerprint of your migrations and a hash of the
   query string. A query the compiler has seen before costs a hash lookup, so hundreds of `sql!()`
-  calls in one repo do not build hundreds of databases. The directory is gitignored and you can
-  delete it whenever you want.
+  calls in one repo do not build hundreds of databases. The directory can gitignored and you can
+  delete it whenever you want. No need to check it in.
 - Editing a migration file recompiles the crates that use `sql!()` and changes the fingerprint, so
-  the cache invalidates itself; the version of SQLite Hiqlite checks against is part of it too.
+  the cache invalidates itself. The version of SQLite Hiqlite checks against is part of it too.
   Adding a migration file is not something a compiler can see from the outside, so a new file does
   not recompile anything by itself: after you add one, rebuild the crates that check against it
   (`cargo build` after a `touch`, or a clean build of them) to fold it into their schema and get
@@ -399,7 +440,9 @@ error: no such column: descrption in SELECT descrption FROM test at offset 7
   `sql-check-release` is on.
 - Not checked: the number of bound parameters (that is `params!()`, a separate call the macro
   cannot see), the types of the columns you map (`query_try_map()` reports those as an error at
-  runtime), and queries built at runtime with `format!`.
+  runtime), and queries built at runtime with `format!`. However, with `debug_assertions` enabled,
+  Hiqlite was already checking them during preparation, and any inconsistency would `panic` when
+  they are hit by tests. This check does not run in release mode for performance reasons.
 
 The `sqlite` and `macros` features enable it, which is what a `FromRow` derive needs anyway. The
 proc-macro crate builds the bundled SQLite once per target (a C compile at build-script time, not
@@ -407,6 +450,8 @@ in your runtime), and each `rustc` process pays one in-memory database plus one 
 a few milliseconds, before every check after that is a hash lookup.
 
 #### Hoisted Field Mapping
+
+This is part of the improved `query_map` functions and the `FromRow` derive macro.
 
 The name lookup above is per row and per field. Mapping a type that derives `FromRow` /
 `TryFromRow` hoists it out of the row: the field names are resolved against the result set once,
@@ -455,7 +500,7 @@ The derive does not emit the hoisted side for a `flatten` field: a flattened par
 
 The row loop is the `hoisted` group of the bench file, run with `cargo bench --features
 sqlite,macros`. The resolve step and the single-row numbers are not in the bench file, because they
-are crate-internal; they are measured in the same style of harness on the same machine, and the
+are crate-internal. They are measured in the same style of harness on the same machine, and the
 `build` group of the bench file shows the map cost the resolve step replaces. A real
 `query_map()` call reaches the registered mapping through one function pointer per row, which
 measures within the noise of the direct call in the same harness, so a query of a derived type
@@ -470,12 +515,11 @@ result set is loud on the first row that reads it: the panicking family (`FromRo
 answers empty like it always did, because there is no row that would read the missing column.
 
 Public items added for this, all of them additive: the `FromRowIndexed` / `TryFromRowIndexed`
-traits, `Row::get_idx()` / `Row::try_get_idx()`, `ColIndex`, `FieldMaps`, `FieldNames` and the two
-`#[doc(hidden)]` registration functions the derive calls. A hand-written `From<&mut Row>` impl
-needs none of them; implement `FromRowIndexed` by hand, call `register_hoisted()` once for the type,
-and it maps through the hoisted path as well.
+traits, `Row::get_idx()` / `Row::try_get_idx()`, `ColIndex`, `FieldMaps`, `FieldNames`. A
+hand-written `From<&mut Row>` impl needs none of them. Implement `FromRowIndexed` by hand, call
+`register_hoisted()` once for the type, and it maps through the hoisted path as well.
 
-#### Shapes of Flattened Types
+#### Shapes of Flattened Types (`sql_map!()`)
 
 `sql_map!()` checks the columns a query returns against the shape of the type it maps. A type that
 flattens a field can only publish its shape when every part publishes its own column names, and a
@@ -489,15 +533,6 @@ emitting only the shape and no mapping. A type that is not a struct - an `enum`,
 writes the `SqlShape` impl the docs of `SqlShape` show.
 
 ```rust, notest
-#[derive(SqlShape)]
-struct Geo {
-    lat: i32,
-    lon: i32,
-}
-
-// the mapping of `Geo` stays the hand-written one you already have
-impl From<&mut hiqlite::Row<'_>> for Geo { /* reads `lat` and `lon` */ }
-
 #[derive(FromRow)]
 struct Entity {
     id: i64,
@@ -505,14 +540,22 @@ struct Entity {
     geo: Geo,
 }
 
+// the mapping of `Geo` stays the hand-written one you already have
+impl From<&mut hiqlite::Row<'_>> for Geo { /* reads `lat` and `lon` */ }
+
+#[derive(SqlShape)]
+struct Geo {
+    lat: i32,
+    lon: i32,
+}
+
 let row = client
     .query_map_one(sql_map!(Entity, "SELECT id, lat, lon FROM complex"), params!())
     .await?;
 ```
 
-Only `sql_map!()` needs a shape. A type that publishes none, whose queries go through `sql!()` or a
-plain string, compiles and runs exactly as it did, and a type that derives `FromRow` needs no change
-at all: its shape is published by the derive, including the parts it flattens.
+Only `sql_map!()` needs a shape, and a type that derives `FromRow` needs no change at all: its shape
+is published by the derive, including the parts it flattens.
 
 #### `GET /backup` and `GET /metrics`
 
@@ -527,6 +570,19 @@ the new optional `secret_metrics` (TOML key, `HQL_SECRET_METRICS`, at least 16 c
 different from `secret_api`), so a scrape config never needs the secret that can modify the
 cluster. Without it, both answer `404`. See `docs/backups.md`.
 
+```toml
+[hiqlite]
+# Secret for `GET /metrics` (Prometheus) and `GET /backup` (JSON), as
+# `Authorization: Bearer <secret>`. At least 16 characters long and
+# different from `secret_api`: it only reads metrics, so it can live in a
+# scrape config. Both endpoints answer 404 while it is not set.
+# May be set to "$SECRETS" to load from the `secrets_file` above.
+#
+# default: not set
+# overwritten by: HQL_SECRET_METRICS
+secret_metrics = "SuperSecureMetricsSecret1337"
+```
+
 #### `backup_file_prefix` config var
 
 The new `backup_file_prefix` (TOML key, `HQL_BACKUP_FILE_PREFIX`) is the prefix of every backup
@@ -539,6 +595,23 @@ match is ever deleted - so several clusters can share one bucket, and files that
 backups in a shared directory or bucket are untouched. `Client::backup_file_local` validates the
 name against the same rule.
 
+```toml
+[hiqlite]
+# The prefix of every backup file name. A backup is always written as
+# `{backup_file_prefix}_{node_id}_{unix_ts}.sqlite`, on the local disk
+# and in the bucket.
+#
+# Set one prefix per application when several Hiqlite clusters share a
+# single bucket: the cleanup jobs only ever delete files that match this
+# exact shape, so clusters with different prefixes can never delete each
+# other's backups, and objects that are not Hiqlite backups are never
+# touched at all.
+#
+# default: "backup_node"
+# overwritten by: HQL_BACKUP_FILE_PREFIX
+backup_file_prefix = "backup_node"
+```
+
 #### `backup_restore_keep_previous` config var
 
 On a backup restore, every node other than 1 deletes its state before it joins the restored cluster,
@@ -549,6 +622,24 @@ Until then, every node needs as much additional disk space as its database, snap
 
 A restore, on any node, now also refuses to touch a `data_dir` whose state machine lock is held by
 a live process.
+
+```toml
+[hiqlite]
+# On a backup restore, every node other than 1 deletes its state before
+# it joins the restored cluster. With this set, it moves the state into
+# `{data_dir}/pre_restore` instead, and only removes it once it is a
+# member of the restored cluster. If node 1 fails to apply the backup,
+# the previous state of the other nodes is then still there.
+#
+# CAUTION: the old state stays on disk next to the state the node
+# receives from the restored cluster. This needs as much additional disk
+# space as the database, its snapshots and logs take, on every node,
+# until the node joined.
+#
+# default: false
+# overwritten by: HQL_BACKUP_RESTORE_KEEP_PREVIOUS
+backup_restore_keep_previous = false
+```
 
 #### Shutdown Behavior
 
@@ -575,6 +666,25 @@ single instance skips the delay and ignores the value. A 3-node cluster measured
 `SHUTDOWN_TEARDOWN_BUDGET` (10.5 s) instead of a fixed 20 s, which is the same 20 s with the
 default delay. Keep the sum below your orchestrator's grace period, 30 s for a Kubernetes pod by
 default.
+
+```toml
+[hiqlite]
+# The pause at the start of a graceful shutdown, before the node leaves
+# the cluster or hands its leadership over. `<API>/ready` answers 503
+# during it, so load balancers and `readinessProbe`s stop routing to
+# this node first. Skipped on a single instance.
+# Keep it at least one readiness check interval + 1s: a shorter delay
+# lets a load balancer route requests to a node that is already shutting
+# down, and those requests fail on the client side. A cluster refuses
+# to start with less than 3000.
+# The whole shutdown is bounded by this delay plus 10500 ms for the
+# teardown itself, so keep the sum below your orchestrator's grace
+# period (`terminationGracePeriodSeconds`, 30s by default).
+#
+# default: 9500
+# overwritten by: HQL_SHUTDOWN_DELAY_MILLIS
+shutdown_delay_millis = 9500
+```
 
 #### Test Suite
 
