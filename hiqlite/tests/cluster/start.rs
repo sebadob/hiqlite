@@ -1,6 +1,6 @@
 use crate::{Cache, TEST_DATA_DIR, log};
 use hiqlite::tls::ServerTlsConfig;
-use hiqlite::{Client, Error, Node, NodeConfig, start_node_with_cache};
+use hiqlite::{Client, Error, Node, NodeConfig, NodeMarker, NodeMarkers, start_node_with_cache};
 use std::time::Duration;
 use tokio::{fs, task, time};
 
@@ -33,6 +33,11 @@ pub async fn start_test_cluster(combo: TlsCombo) -> Result<(Client, Client, Clie
     let client_3 = handle_client_3.await??;
 
     Ok((client_1, client_2, client_3))
+}
+
+/// The node line markers of a test cluster's node list, keyed by node id.
+pub fn markers(markers: &[(u64, NodeMarker)]) -> NodeMarkers {
+    markers.iter().copied().collect()
 }
 
 pub fn nodes() -> Vec<Node> {

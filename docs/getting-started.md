@@ -51,13 +51,15 @@ The default `backup` is the local kind: nothing leaves the node until you add `s
 A cluster is a list of nodes. Every node knows the whole list, in the same order:
 
 ```
-<id> <raft address> <api address> [election_disable]
+<id> <raft address> <api address> [election_disable] [learner_only]
 ```
 
 - `id` is a `u64` and must be unique. Node 1 does the initial formation work.
 - The Raft port carries cluster traffic and must never be public.
 - The API port carries client traffic, cluster control, health, and the dashboard.
-- `election_disable` marks a node that never nominates itself. See `topology.md`.
+- The markers name a node that never nominates itself (`election_disable`), or one that joins as a
+  learner and stays one (`learner_only`). A line naming both resolves to `learner_only`. See
+  `topology.md`.
 
 The same lines in TOML (`nodes = [...]`) and in env (`HQL_NODES`, separated by `\n`).
 

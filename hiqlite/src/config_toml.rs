@@ -1,7 +1,7 @@
 use crate::config::RateLimitConfig;
 use crate::helpers::parse_duration;
 use crate::tls::{ServerTlsConfig, ServerTlsConfigCerts};
-use crate::{Error, Node, NodeConfig, default_read_pool_size};
+use crate::{Error, Node, NodeConfig, NodeMarkers, default_read_pool_size};
 use hiqlite_wal::LogSync;
 use std::borrow::Cow;
 use std::env;
@@ -133,7 +133,7 @@ impl NodeConfig {
         } else {
             t_u64(&mut map, t_name, "node_id", "HQL_NODE_ID")?.unwrap_or(0)
         };
-        let (nodes, election_disable) =
+        let (nodes, markers) =
             if let Some(nodes) = t_str_vec(&mut map, t_name, "nodes", "HQL_NODES")? {
                 Node::parse_lines(nodes)
             } else {
@@ -143,7 +143,7 @@ impl NodeConfig {
                         addr_raft: "localhost:8100".to_string(),
                         addr_api: "localhost:8200".to_string(),
                     }],
-                    vec![],
+                    NodeMarkers::default(),
                 )
             };
 
@@ -304,8 +304,6 @@ impl NodeConfig {
             "HQL_SHUTDOWN_DELAY_MILLIS",
         )?
         .map_or(crate::config::DEFAULT_SHUTDOWN_DELAY, Duration::from_millis);
-        let learner_only =
-            t_bool(&mut map, t_name, "learner_only", "HQL_LEARNER_ONLY")?.unwrap_or(false);
         let init_require_peers = t_bool(
             &mut map,
             t_name,
@@ -477,7 +475,7 @@ impl NodeConfig {
         let mut config = NodeConfig {
             node_id,
             nodes,
-            election_disable,
+            markers,
             listen_addr_api,
             listen_addr_raft,
             data_dir,
@@ -516,7 +514,6 @@ impl NodeConfig {
             insecure_cookie,
             health_check_delay,
             shutdown_delay,
-            learner_only,
             init_require_peers,
             #[cfg(feature = "cache")]
             rate_limit_cache,

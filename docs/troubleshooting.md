@@ -28,8 +28,8 @@ Symptom first, then what to check in order. The fix is usually the first thing i
 - `secret_raft` differs on the two nodes.
 - TLS mismatch: one side has certificates, the other does not; or a certificate the peer does not
   accept, with no-verify off.
-- `HQL_LEARNER_ONLY=true` is set, so it joins as a learner and never votes. That is a feature; check
-  `GET /cluster/membership` before you call it a bug.
+- Its node line is marked `learner_only`, so it joins as a learner and never votes. That is a
+  feature; check `GET /cluster/membership` before you call it a bug.
 - The node list on the leader does not contain the new node. A leader only knows what is in its
   list. Restart the members with the shared list.
 - The node id in the config is not the node id in the node line.

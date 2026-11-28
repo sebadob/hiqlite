@@ -150,7 +150,7 @@ pub async fn ready(state: AppStateExt) -> Result<(), Error> {
             let view = get_raft_view(&state, &RaftType::Sqlite)?;
             ensure_ready_member(
                 state.id,
-                state.learner_only,
+                state.is_learner_only(),
                 view.state,
                 &view.membership,
                 "sqlite",
@@ -187,7 +187,7 @@ pub async fn ready(state: AppStateExt) -> Result<(), Error> {
             let view = get_raft_view(&state, &RaftType::Cache)?;
             ensure_ready_member(
                 state.id,
-                state.learner_only,
+                state.is_learner_only(),
                 view.state,
                 &view.membership,
                 "cache",

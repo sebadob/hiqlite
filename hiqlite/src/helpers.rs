@@ -1,7 +1,7 @@
 use crate::app_state::{AppState, RaftType};
 
 use crate::network::WireMembership;
-use crate::{Error, Node};
+use crate::{Error, Node, NodeMarker, NodeMarkers};
 use bincode_next::error::{DecodeError, EncodeError};
 use bincode_next::{Decode, Encode};
 use openraft::ChangeMembers;
@@ -301,7 +301,7 @@ async fn transfer_leadership<C, SM>(
     SM: openraft::storage::RaftStateMachine<C>,
 {
     let mut rx = raft.metrics();
-    let candidates = transfer_targets(&rx.borrow_watched(), state.id, &state.election_disable);
+    let candidates = transfer_targets(&rx.borrow_watched(), state.id, &state.markers);
     let count = candidates.len();
 
     // openraft gives no answer about whether a transfer lands: a target that is unreachable, or
@@ -354,15 +354,15 @@ async fn transfer_leadership<C, SM>(
 
 /// The nodes leadership should go to, best candidate first: the voters with the greatest matching
 /// log, which need the least catching up - the rule openraft follows when a leader that is removed
-/// from the membership steps down - and the nodes that are configured with `election_disable` at
-/// the very end. Those never start an election on their own, so they are only a fallback: a
-/// leadership transfer does reach them, while a self-elected takeover never will. Empty when we
-/// aren't the leader - only a leader can hand over - and never containing ourselves.
+/// from the membership steps down - and the nodes marked `election_disable` at the very end. Those
+/// never start an election on their own, so they are only a fallback: a leadership transfer does
+/// reach them, while a self-elected takeover never will. Empty when we aren't the leader - only a
+/// leader can hand over - and never containing ourselves.
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 fn transfer_targets<C>(
     metrics: &openraft::RaftMetrics<C>,
     our_id: u64,
-    election_disable: &[u64],
+    markers: &NodeMarkers,
 ) -> Vec<u64>
 where
     C: openraft::RaftTypeConfig<NodeId = u64>,
@@ -387,7 +387,7 @@ where
 
     candidates.sort_by_key(|node_id| {
         (
-            election_disable.contains(node_id),
+            markers.get(*node_id) == Some(NodeMarker::ElectionDisable),
             Reverse(matching(node_id)),
             Reverse(*node_id),
         )
@@ -741,6 +741,10 @@ mod tests {
         metrics
     }
 
+    fn marker_map(markers: &[(u64, NodeMarker)]) -> NodeMarkers {
+        markers.iter().copied().collect()
+    }
+
     fn log_id(term: u64, leader: u64, index: u64) -> LogIdOf<TypeConfigCache> {
         LogIdOf::<TypeConfigCache> {
             leader_id: LeaderId {
@@ -754,25 +758,25 @@ mod tests {
     #[test]
     fn transfer_targets_prefer_the_most_up_to_date_voter() {
         let metrics = metrics(1, Some(1), &[1, 2, 3], &[(2, 4), (3, 9)]);
-        assert_eq!(transfer_targets(&metrics, 1, &[]), vec![3, 2]);
+        assert_eq!(transfer_targets(&metrics, 1, &marker_map(&[])), vec![3, 2]);
     }
 
     #[test]
     fn transfer_targets_never_pick_ourself() {
         let metrics = metrics(1, Some(1), &[1, 2], &[(1, 9), (2, 1)]);
-        assert_eq!(transfer_targets(&metrics, 1, &[]), vec![2]);
+        assert_eq!(transfer_targets(&metrics, 1, &marker_map(&[])), vec![2]);
     }
 
     #[test]
     fn transfer_targets_need_us_to_be_the_leader() {
         let metrics = metrics(1, Some(2), &[1, 2], &[(2, 9)]);
-        assert!(transfer_targets(&metrics, 1, &[]).is_empty());
+        assert!(transfer_targets(&metrics, 1, &marker_map(&[])).is_empty());
     }
 
     #[test]
     fn transfer_targets_without_another_voter_are_empty() {
         let metrics = metrics(1, Some(1), &[1], &[(1, 9)]);
-        assert!(transfer_targets(&metrics, 1, &[]).is_empty());
+        assert!(transfer_targets(&metrics, 1, &marker_map(&[])).is_empty());
     }
 
     /// A node with `election_disable` never starts an election on its own, so it is only ever a
@@ -780,18 +784,19 @@ mod tests {
     #[test]
     fn transfer_targets_put_election_disabled_nodes_last() {
         let metrics = metrics(1, Some(1), &[1, 2, 3], &[(2, 4), (3, 9)]);
-        assert_eq!(transfer_targets(&metrics, 1, &[3]), vec![2, 3]);
+        let markers = marker_map(&[(3, NodeMarker::ElectionDisable)]);
+        assert_eq!(transfer_targets(&metrics, 1, &markers), vec![2, 3]);
     }
 
     #[test]
     fn transfer_targets_tie_break_to_the_higher_id() {
         let metrics = metrics(1, Some(1), &[1, 2, 3], &[(2, 7), (3, 7)]);
-        assert_eq!(transfer_targets(&metrics, 1, &[]), vec![3, 2]);
+        assert_eq!(transfer_targets(&metrics, 1, &marker_map(&[])), vec![3, 2]);
     }
 
     #[test]
     fn transfer_targets_put_unmatched_voters_last() {
         let metrics = metrics(1, Some(1), &[1, 2, 3], &[(2, 4)]);
-        assert_eq!(transfer_targets(&metrics, 1, &[]), vec![2, 3]);
+        assert_eq!(transfer_targets(&metrics, 1, &marker_map(&[])), vec![2, 3]);
     }
 }

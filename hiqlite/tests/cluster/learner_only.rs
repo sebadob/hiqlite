@@ -1,5 +1,5 @@
 use crate::{Cache, log};
-use hiqlite::{Client, Error, Node, NodeConfig, start_node_with_cache};
+use hiqlite::{Client, Error, Node, NodeConfig, NodeMarker, start_node_with_cache};
 use openraft::ServerState;
 use std::time::Duration;
 use tokio::{fs, task, time};
@@ -74,7 +74,8 @@ async fn build_learner_only_config(
     let mut config =
         crate::start::build_config_with_nodes(node_id, nodes, TEST_DATA_DIR_LEARNER_ONLY, combo)
             .await;
-    config.learner_only = node_id == 3;
+    // every node lists the same marker: node 3 joins as a learner and stays one
+    config.markers = crate::start::markers(&[(3, NodeMarker::LearnerOnly)]);
     config
 }
 

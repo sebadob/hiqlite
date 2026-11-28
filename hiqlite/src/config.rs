@@ -1,5 +1,7 @@
 use crate::tls::ServerTlsConfig;
-use crate::{Error, MAX_READ_POOL_SIZE, Node, NodeId, default_read_pool_size};
+use crate::{
+    Error, MAX_READ_POOL_SIZE, Node, NodeId, NodeMarker, NodeMarkers, default_read_pool_size,
+};
 use openraft::SnapshotPolicy;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -28,10 +30,6 @@ pub use openraft::Config as RaftConfig;
 /// - `{{ PASSWORD_DASHBOARD }}`
 #[cfg(feature = "config-embed")]
 pub static REFERENCE_CONFIG: &str = include_str!("../../REFERENCE_CONFIG.toml");
-
-/// The marker that a node line may carry as its fourth value: a node that is marked with it never
-/// starts an election on its own. See [`Node::parse_line`] and `NodeConfig::election_disable`.
-const ELECTION_DISABLE: &str = "election_disable";
 
 /// The default of [`NodeConfig::shutdown_delay`].
 pub const DEFAULT_SHUTDOWN_DELAY: Duration = Duration::from_millis(9500);
@@ -78,9 +76,10 @@ pub type EncKeysArg = Option<()>;
 /// `max_in_snapshot_log_to_keep`, because this will play a crucial role if you need to restore
 /// from a backup in case of disaster recovery.
 // The flags are the flat `[hiqlite]` TOML keys 1:1 - `log_statements`, `cache_storage_disk`,
-// `insecure_cookie`, `learner_only`, `init_require_peers` - and each is read on its own path.
+// `insecure_cookie`, `init_require_peers` - and each is read on its own path.
 // Grouping them into enums would move those keys and break existing config files, so the flat
-// shape stays.
+// shape stays. The two node line markers `election_disable` and `learner_only` are not part of
+// that set: they come from the `nodes` list and live in the `markers` of a config.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 pub struct NodeConfig {
@@ -292,9 +291,23 @@ pub struct NodeConfig {
     /// default: 9.5 s
     ///
     pub shutdown_delay: Duration,
-    /// If true, keep a newly joining node as a learner instead of promoting it to a voting member
-    /// during startup reconciliation. This does not demote an existing voter.
-    pub learner_only: bool,
+    /// The [`NodeMarker`] of every node line that carries one, keyed by node id.
+    ///
+    /// A node line that names both markers resolves to [`NodeMarker::LearnerOnly`], because it is
+    /// the more restrictive one: a learner never nominates itself, never votes, and can never lead,
+    /// so [`NodeMarker::ElectionDisable`] would only repeat for it what a Learner already is.
+    ///
+    /// `ElectionDisable` sets `raft_config.enable_elect` to `false` for this node during config
+    /// parsing, see [`Self::apply_election_disable`]. `LearnerOnly` keeps a newly joining node a
+    /// learner through the startup reconciliation: it replicates, it serves reads, it never votes.
+    /// It does not demote an existing voter, and [`Client::promote_node`](crate::Client::promote_node)
+    /// makes it one when it is caught up.
+    ///
+    /// Like `election_disable`, the marker is a node line value only - it is deliberately not a
+    /// field of [`Node`], because that type is serialized into the Raft logs and its bytes must
+    /// stay compatible. A node that changes its election state at runtime reverts to this config
+    /// value when it restarts.
+    pub markers: NodeMarkers,
     /// If `true`, a node 1 without any Raft state never forms a new cluster while none of the
     /// other nodes is reachable. By default it does so after 10 seconds, because a fresh cluster
     /// started one node after the other looks like that. A node 1 that lost its data during a
@@ -304,18 +317,6 @@ pub struct NodeConfig {
     /// With this set, all nodes must be started together (e.g. `podManagementPolicy: Parallel`),
     /// and recovering a cluster from node 1 alone needs it to be unset for that start.
     pub init_require_peers: bool,
-    /// The node ids whose node line carries the `election_disable` marker.
-    ///
-    /// When this node's own id is in this list, `raft_config.enable_elect` is set to `false`
-    /// during config parsing: the node never starts an election on its own, for both of its Raft
-    /// groups. It still votes for other nodes, and it still accepts a leadership transfer, so a
-    /// leader can hand over to it at any time.
-    ///
-    /// The marker is a node line value only - it is deliberately not a field of [`Node`], because
-    /// that type is serialized into the Raft logs and its bytes must stay compatible.
-    ///
-    /// A node that changes this at runtime reverts to this config value when it restarts.
-    pub election_disable: Vec<NodeId>,
     /// To guarantee the stability of your Raft cluster no matter how high requests might spike,
     /// you can set rate-limits.
     #[cfg(feature = "cache")]
@@ -369,9 +370,8 @@ impl Default for NodeConfig {
             insecure_cookie: false,
             health_check_delay: Duration::from_secs(30),
             shutdown_delay: DEFAULT_SHUTDOWN_DELAY,
-            learner_only: false,
             init_require_peers: false,
-            election_disable: vec![],
+            markers: NodeMarkers::default(),
             #[cfg(feature = "cache")]
             rate_limit_cache: None,
             #[cfg(feature = "sqlite")]
@@ -502,12 +502,12 @@ impl NodeConfig {
             }
         };
 
-        let (nodes, election_disable) = Node::parse_from_env_with_flags("HQL_NODES");
+        let (nodes, markers) = Node::parse_from_env_with_markers("HQL_NODES");
 
         let mut slf = Self {
             node_id,
             nodes,
-            election_disable,
+            markers,
             listen_addr_api,
             listen_addr_raft,
             data_dir: env::var("HQL_DATA_DIR")
@@ -588,11 +588,6 @@ impl NodeConfig {
                             .expect("Cannot parse HQL_SHUTDOWN_DELAY_MILLIS as u64"),
                     )
                 }),
-            learner_only: env::var("HQL_LEARNER_ONLY")
-                .as_deref()
-                .unwrap_or("false")
-                .parse::<bool>()
-                .expect("Cannot parse HQL_LEARNER_ONLY as bool"),
             init_require_peers: env::var("HQL_INIT_REQUIRE_PEERS")
                 .as_deref()
                 .unwrap_or("false")
@@ -674,10 +669,12 @@ impl NodeConfig {
     /// fully voting member. A node that flips this at runtime with the `PUT /cluster/election`
     /// endpoint reverts to this config value when it restarts.
     ///
+    /// A `learner_only` node needs nothing here: openraft never lets a Learner campaign.
+    ///
     /// The config parsers from env and TOML apply this on their own. Call it after you set
-    /// `election_disable` on a config you built by hand.
+    /// `markers` on a config you built by hand.
     pub fn apply_election_disable(&mut self) {
-        if !self.election_disable.contains(&self.node_id) {
+        if self.markers.get(self.node_id) != Some(NodeMarker::ElectionDisable) {
             return;
         }
         self.raft_config.enable_elect = false;
@@ -693,8 +690,7 @@ impl NodeConfig {
     /// # Errors
     ///
     /// [`Error::Config`] for an empty node list, a `node_id` below 1 or carried by no node
-    /// line, duplicate node ids, a `read_pool_size` outside `1..=MAX_READ_POOL_SIZE`, an
-    /// `election_disable` id that no node has, a
+    /// line, duplicate node ids, a `read_pool_size` outside `1..=MAX_READ_POOL_SIZE`, a
     /// `backup_file_prefix` that is not a plain file name prefix, secrets shorter than 16
     /// characters, an empty encryption key set, an `enc_key_active` that points to no key, and
     /// a dashboard password shorter than 16 characters.
@@ -755,14 +751,6 @@ impl NodeConfig {
             return Err(Error::Config(
                 format!("'read_pool_size' must be in 1..={MAX_READ_POOL_SIZE}").into(),
             ));
-        }
-
-        for node_id in &self.election_disable {
-            if !self.nodes.iter().any(|node| node.id == *node_id) {
-                return Err(Error::Config(
-                    format!("'election_disable' node id {node_id} not found in 'nodes'").into(),
-                ));
-            }
         }
 
         #[cfg(feature = "backup")]
@@ -868,24 +856,19 @@ impl From<&str> for Node {
 impl Node {
     /// Parse a single node line out of `nodes` / `HQL_NODES`.
     ///
-    /// The format is `id addr_raft addr_api`, and it accepts the optional fourth value
-    /// `election_disable`, which marks a node that never starts an election on its own. The second
-    /// return value is `true` for such a line. Anything else is a config error and panics loudly.
+    /// The format is `id addr_raft addr_api`, plus the optional marker tokens `election_disable`
+    /// and `learner_only`. The second return value holds the markers that line names, and
+    /// [`Node::parse_lines`] resolves a line naming both. Anything else is a config error and
+    /// panics loudly.
     ///
     /// # Panics
     ///
-    /// If the line is not `id addr_raft addr_api` with the optional `election_disable` flag, or
-    /// the id does not parse as a `u64`.
+    /// If the line is not `id addr_raft addr_api` followed by markers, if it names an unknown
+    /// marker, if it names more than two of them, or if the id does not parse as a `u64`.
     #[must_use]
-    pub fn parse_line(s: &str) -> (Self, bool) {
+    pub fn parse_line(s: &str) -> (Self, Vec<NodeMarker>) {
         let mut tokens = s.split_whitespace();
-        let (id, addr_raft, addr_api, flag, extra) = (
-            tokens.next(),
-            tokens.next(),
-            tokens.next(),
-            tokens.next(),
-            tokens.next(),
-        );
+        let (id, addr_raft, addr_api) = (tokens.next(), tokens.next(), tokens.next());
 
         let Some((id, addr_raft, addr_api)) =
             id.zip(addr_raft).zip(addr_api).map(|((i, r), a)| (i, r, a))
@@ -893,14 +876,20 @@ impl Node {
             panic!("invalid format for HQL_NODES, expected 'id addr_raft addr_api': {s}");
         };
 
-        let election_disable = match flag {
-            None => false,
-            Some(flag) if flag == ELECTION_DISABLE => true,
-            Some(flag) => panic!("invalid format for HQL_NODES, unknown node flag '{flag}': {s}"),
-        };
-        if extra.is_some() {
+        // The shape is checked before the tokens are named, so a line with too many values is
+        // reported as that, whatever the extra token contains.
+        let tokens = tokens.collect::<Vec<&str>>();
+        if tokens.len() > 2 {
             panic!("invalid format for HQL_NODES, too many values: {s}");
         }
+        let markers = tokens
+            .into_iter()
+            .map(|token| {
+                NodeMarker::from_token(token).unwrap_or_else(|| {
+                    panic!("invalid format for HQL_NODES, unknown node marker '{token}': {s}")
+                })
+            })
+            .collect::<Vec<_>>();
 
         let id = id
             .parse::<u64>()
@@ -912,47 +901,56 @@ impl Node {
                 addr_raft: addr_raft.to_string(),
                 addr_api: addr_api.to_string(),
             },
-            election_disable,
+            markers,
         )
     }
 
-    /// Parse a full node list, given as one line per node, and collect the ids of all nodes that
-    /// carry the `election_disable` marker. See [`Node::parse_line`].
+    /// Parse a full node list, given as one line per node, and resolve its markers to the node ids
+    /// carrying them. See [`Node::parse_line`].
+    ///
+    /// `election_disable` is collected first and `learner_only` last, so a node line naming both
+    /// ends up `learner_only`: that is the more restrictive marker, and a Learner can never lead
+    /// anyway.
     pub fn parse_lines<S: AsRef<str>>(
         lines: impl IntoIterator<Item = S>,
-    ) -> (Vec<Self>, Vec<NodeId>) {
-        let mut nodes = Vec::with_capacity(3);
-        let mut election_disable = Vec::new();
+    ) -> (Vec<Self>, NodeMarkers) {
+        let parsed = lines
+            .into_iter()
+            .filter(|line| !line.as_ref().trim().is_empty())
+            .map(|line| Self::parse_line(line.as_ref()))
+            .collect::<Vec<_>>();
 
-        for line in lines {
-            let line = line.as_ref();
-            if line.trim().is_empty() {
-                continue;
+        let mut markers = NodeMarkers::default();
+        for marker in [NodeMarker::ElectionDisable, NodeMarker::LearnerOnly] {
+            for (node, found) in &parsed {
+                if found.contains(&marker) {
+                    markers.insert(node.id, marker);
+                }
             }
-            let (node, disable) = Self::parse_line(line);
-            if disable {
-                election_disable.push(node.id);
-            }
+        }
+
+        let mut nodes = Vec::with_capacity(parsed.len());
+        for (node, _) in parsed {
             nodes.push(node);
         }
 
-        (nodes, election_disable)
+        (nodes, markers)
     }
 
     #[must_use]
     pub fn parse_from_env(env_var: &str) -> Vec<Self> {
-        Self::parse_from_env_with_flags(env_var).0
+        Self::parse_from_env_with_markers(env_var).0
     }
 
-    /// Parse the node list from the given env var, where every node is one line, and collect the
-    /// ids of all nodes that carry the `election_disable` marker. See [`Node::parse_line`].
+    /// Parse the node list from the given env var, where every node is one line, and resolve its
+    /// markers to the node ids carrying them. See [`Node::parse_line`] and [`Node::parse_lines`].
     ///
     /// # Panics
     ///
     /// If the given env var does not exist, and everything [`Node::parse_line`] panics on for a
     /// broken node line.
     #[must_use]
-    pub fn parse_from_env_with_flags(env_var: &str) -> (Vec<Self>, Vec<NodeId>) {
+    pub fn parse_from_env_with_markers(env_var: &str) -> (Vec<Self>, NodeMarkers) {
         let value = env::var(env_var).unwrap_or_else(|_| panic!("{env_var} does not exist"));
         Self::parse_lines(value.lines())
     }
@@ -960,7 +958,7 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
-    use crate::{MAX_READ_POOL_SIZE, Node, NodeConfig};
+    use crate::{MAX_READ_POOL_SIZE, Node, NodeConfig, NodeMarker, NodeMarkers};
 
     #[test]
     fn test_config_from_env() {
@@ -982,61 +980,82 @@ mod tests {
 
         assert_eq!(c.secret_raft, "SuperSecureSecret1337");
         assert_eq!(c.secret_api, "SuperSecureSecret1337");
-        assert!(!c.learner_only);
+        assert!(c.markers.is_empty());
         assert!(!c.init_require_peers);
-        assert!(c.election_disable.is_empty());
         assert!(c.raft_config.enable_elect);
     }
 
     #[test]
     fn node_line_parses_plain_and_marked() {
-        let (node, disable) = Node::parse_line("1 localhost:8100 localhost:8200");
+        let (node, markers) = Node::parse_line("1 localhost:8100 localhost:8200");
         assert_eq!(node.id, 1);
         assert_eq!(node.addr_raft, "localhost:8100");
         assert_eq!(node.addr_api, "localhost:8200");
-        assert!(!disable);
+        assert!(markers.is_empty());
 
-        let (node, disable) =
-            Node::parse_line("3 198.51.100.9:8100 198.51.100.9:8200 election_disable");
+        let (node, markers) =
+            Node::parse_line("3 198.51.100.9:8100 198.51.100.9:8200 learner_only");
         assert_eq!(node.id, 3);
         assert_eq!(node.addr_api, "198.51.100.9:8200");
-        assert!(disable);
+        assert_eq!(markers, vec![NodeMarker::LearnerOnly]);
+
+        let (node, markers) =
+            Node::parse_line("3 198.51.100.9:8100 198.51.100.9:8200 election_disable");
+        assert_eq!(node.id, 3);
+        assert_eq!(markers, vec![NodeMarker::ElectionDisable]);
     }
 
     #[test]
-    fn node_lines_collect_the_marked_ids() {
-        let (nodes, election_disable) = Node::parse_lines([
+    fn node_lines_resolve_their_markers() {
+        let (nodes, markers) = Node::parse_lines([
             "1 10.0.0.1:8100 10.0.0.1:8200",
-            "2 10.0.0.2:8100 10.0.0.2:8200",
-            "3 198.51.100.9:8100 198.51.100.9:8200 election_disable",
+            "2 10.0.0.2:8100 10.0.0.2:8200 election_disable",
+            "3 198.51.100.9:8100 198.51.100.9:8200 learner_only",
+            "4 198.51.100.10:8100 198.51.100.10:8200 election_disable learner_only",
         ]);
 
-        assert_eq!(nodes.len(), 3);
-        assert_eq!(election_disable, vec![3]);
+        assert_eq!(nodes.len(), 4);
+        assert_eq!(
+            markers,
+            marker_map(&[
+                (2, NodeMarker::ElectionDisable),
+                (3, NodeMarker::LearnerOnly),
+                (4, NodeMarker::LearnerOnly),
+            ])
+        );
     }
 
     #[test]
-    #[should_panic(expected = "unknown node flag 'nope'")]
-    fn node_line_rejects_an_unknown_flag() {
+    #[should_panic(expected = "unknown node marker 'nope'")]
+    fn node_line_rejects_an_unknown_marker() {
         // The panic is the whole point, so the assert below never runs; it is here to keep the
         // refused line's value used and named.
-        let (node, disable) = Node::parse_line("1 10.0.0.1:8100 10.0.0.1:8200 nope");
-        assert!(!disable, "the line must be refused, it parsed to {node:?}");
+        let (node, markers) = Node::parse_line("1 10.0.0.1:8100 10.0.0.1:8200 nope");
+        assert!(
+            markers.is_empty(),
+            "the line must be refused, it parsed to {node:?}"
+        );
     }
 
     #[test]
     #[should_panic(expected = "too many values")]
     fn node_line_rejects_extra_values() {
-        let (node, disable) =
-            Node::parse_line("1 10.0.0.1:8100 10.0.0.1:8200 election_disable extra");
-        assert!(!disable, "the line must be refused, it parsed to {node:?}");
+        let (node, markers) =
+            Node::parse_line("1 10.0.0.1:8100 10.0.0.1:8200 election_disable learner_only extra");
+        assert!(
+            markers.is_empty(),
+            "the line must be refused, it parsed to {node:?}"
+        );
     }
 
     #[test]
     #[should_panic(expected = "expected 'id addr_raft addr_api'")]
     fn node_line_rejects_missing_values() {
-        let (node, disable) = Node::parse_line("1 10.0.0.1:8100");
-        assert!(!disable, "the line must be refused, it parsed to {node:?}");
+        let (node, markers) = Node::parse_line("1 10.0.0.1:8100");
+        assert!(
+            markers.is_empty(),
+            "the line must be refused, it parsed to {node:?}"
+        );
     }
 
     #[test]
@@ -1044,7 +1063,7 @@ mod tests {
         let mut config = NodeConfig {
             node_id: 3,
             nodes: vec![node(1), node(2), node(3)],
-            election_disable: vec![3],
+            markers: marker_map(&[(3, NodeMarker::ElectionDisable)]),
             ..Default::default()
         };
 
@@ -1058,7 +1077,22 @@ mod tests {
         let mut config = NodeConfig {
             node_id: 1,
             nodes: vec![node(1), node(2), node(3)],
-            election_disable: vec![3],
+            markers: marker_map(&[(3, NodeMarker::ElectionDisable)]),
+            ..Default::default()
+        };
+
+        config.apply_election_disable();
+        assert!(config.raft_config.enable_elect);
+    }
+
+    #[test]
+    fn a_learner_only_node_keeps_its_election_enabled() {
+        // openraft never lets a Learner campaign, so the `learner_only` marker must not touch
+        // `enable_elect` - a promoted learner needs its elections back without a restart.
+        let mut config = NodeConfig {
+            node_id: 3,
+            nodes: vec![node(1), node(2), node(3)],
+            markers: marker_map(&[(3, NodeMarker::LearnerOnly)]),
             ..Default::default()
         };
 
@@ -1093,21 +1127,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("different from 'secret_api'"), "{err}");
-    }
-
-    #[test]
-    fn config_rejects_an_election_disable_id_that_is_not_a_node() {
-        let config = NodeConfig {
-            node_id: 1,
-            nodes: vec![node(1)],
-            secret_raft: "0123456789abcdef".into(),
-            secret_api: "0123456789abcdef".into(),
-            election_disable: vec![7],
-            ..Default::default()
-        };
-
-        let err = config.is_valid().unwrap_err().to_string();
-        assert!(err.contains("election_disable"), "{err}");
     }
 
     #[test]
@@ -1169,6 +1188,10 @@ mod tests {
 
         let err = config.is_valid().unwrap_err().to_string();
         assert!(err.contains("duplicate IDs"), "{err}");
+    }
+
+    fn marker_map(markers: &[(u64, NodeMarker)]) -> NodeMarkers {
+        markers.iter().copied().collect()
     }
 
     fn node(id: u64) -> Node {

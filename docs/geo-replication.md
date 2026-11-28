@@ -10,6 +10,7 @@ of things that will bite you.
 TL;DR:
 
 - the marker is an optional 4th token on a node line: `id addr_raft addr_api election_disable`
+- `learner_only` is the other marker a node line can carry, and it wins a line naming both
 - a marked node starts with `enable_elect = false` for both of its Raft groups: it never nominates
   itself, for the SQLite group and for the cache group
 - a marked node is a **full voter**: it grants votes, it counts towards the quorum, and a leader
@@ -59,8 +60,9 @@ nodes that can win on their own.
 
 ### The node line
 
-Each entry in `nodes` / `HQL_NODES` is `id addr_raft addr_api`, plus the optional 4th token
-`election_disable`:
+Each entry in `nodes` / `HQL_NODES` is `id addr_raft addr_api`, plus the optional markers
+`election_disable` of a node that never nominates itself, and `learner_only` of a node that joins as
+a learner and stays one:
 
 ```bash
 HQL_NODES="1 10.0.0.1:8100 10.0.0.1:8200\n2 10.0.0.2:8100 10.0.0.2:8200\n3 10.1.0.3:8100 10.1.0.3:8200 election_disable"
@@ -76,25 +78,31 @@ nodes = [
 ]
 ```
 
-Anything the parser cannot understand is a startup `panic!`: an unknown 4th token, a 5th value, a
-missing address. A broken startup config is unrecoverable and has to be fixed, which is exactly what
-a loud panic is for.
+A node line that names both markers resolves to `learner_only`, the more restrictive one: a
+Learner never nominates itself, never votes, and can never lead, so `election_disable` would only
+repeat for it what a Learner already is.
+
+Anything the parser cannot understand is a startup `panic!`: an unknown marker, a third value on one
+line, a missing address. A broken startup config is unrecoverable and has to be fixed, which is
+exactly what a loud panic is for.
 
 Watch out: put the marker into the node list of **every** node. The list is config, it is not
 replicated through Raft. A leader only skips the marked nodes it sees in its own config, so a
 leader whose copy of the list lost the marker will happily hand leadership to the far node.
 
-`NodeConfig::is_valid()` refuses a config whose `election_disable` list contains an id that is not
-in `nodes`, so a typo in a hand-written list is caught at startup.
+`GET /cluster/election` answers the marker of a node's own line, so you can check what a node
+actually came up with before you touch anything.
 
 ### Code-built configs
 
-The env and TOML parsers handle the marker themselves. If you build a `NodeConfig` in code, set the
-list and apply it before you hand the config to `start_node`:
+The env and TOML parsers fill the markers themselves. If you build a `NodeConfig` in code, set them
+and apply the election marker before you hand the config to `start_node`:
 
 ```rust
+use hiqlite::NodeMarker;
+
 let mut config = NodeConfig::from_toml("hiqlite.toml", enc_keys, None, None).await?;
-config.election_disable = vec![3];
+config.markers = [(3, NodeMarker::ElectionDisable)].into_iter().collect();
 config.apply_election_disable();
 ```
 
@@ -202,7 +210,7 @@ A JSON answer looks like this:
         "leader": 2,
         "is_voter": true,
         "enable_elect": false,
-        "election_disable": true
+        "marker": "election_disable"
     },
     "cache": {
         "node_id": 3,
@@ -210,15 +218,16 @@ A JSON answer looks like this:
         "leader": 2,
         "is_voter": true,
         "enable_elect": false,
-        "election_disable": true
+        "marker": "election_disable"
     }
 }
 ```
 
-`enable_elect` is the effective runtime value, `election_disable` is the marker of the node line.
-They differ after a `PUT`, and they converge again on the next restart. `state` is openraft's server
-state (`Leader`, `Follower`, `Learner`, `PreCandidate`, `Candidate`), `leader` is that group's
-current leader.
+`enable_elect` is the effective runtime value, `marker` is the marker of the node line:
+`"election_disable"`, `"learner_only"`, or `null` when the line carries none. The first two
+`enable_elect` values differ after a `PUT`, and they converge again on the next restart. `state` is
+openraft's server state (`Leader`, `Follower`, `Learner`, `PreCandidate`, `Candidate`), `leader` is
+that group's current leader.
 
 `POST` runs openraft's Pre-Vote round: the term is untouched when the node cannot win, a node whose
 leader lease is still valid is refused, and a node whose own elections are disabled is refused by its
@@ -379,7 +388,9 @@ Practical consequences:
    source of truth for the node list (one ConfigMap, one env file) and diff it before you apply it.
 3. **A runtime change is not persisted.** `PUT` changes the in-memory value; the restart applies the
    node line. A node that was switched on for a failover and then restarted silently goes back to
-   its config value. Alert on `enable_elect != election_disable` if the drift matters to you.
+   its config value. Alert on an `election_disable` node whose `enable_elect` no longer matches its
+   `marker`, if the drift matters to you. A `learner_only` node keeps `enable_elect` true, and that
+   is not drift.
 4. **A campaign is a request, not a command.** `POST /cluster/election` runs openraft's Pre-Vote
    round, and a healthy cluster refuses it: the term is untouched when the node cannot win, a live
    leader holding its lease is refused, and a node with `enable_elect` off is refused by its own
@@ -391,7 +402,7 @@ Practical consequences:
    and `election_timeout_max` is 3000 ms by default, the leader lease adds on top. A node that is
    enabled for elections takes over within a few seconds, not instantly.
 6. **Learners are not part of this.** A learner never wins, cannot promote itself, and `POST`
-   refuses it. Use the `learner_only` config for read replicas and for re-adding a node you wiped.
+   refuses it. Use the `learner_only` marker for read replicas and for re-adding a node you wiped.
 7. **Keep the geo node's latency out of the tuning knobs.** Defaults (heartbeat 500 ms, election
    1500-3000 ms, snapshot install timeout 10 s) work for a geo voter. If you shorten the election
    timeouts, you get unnecessary leader switches over a far link; the geo node also needs the
@@ -450,8 +461,8 @@ The shape is 1 voter plus 1 leaner node that replicates everything and never vot
 6. Check the shape on every node: `cluster_membership()` must show `voters: [2]`, `learners: [1]`,
    `leader: 2` in both groups.
 
-The leaner node keeps its data dir, so the demoted node re-joins as a learner by itself, and the
-flip back is the same three calls with the ids swapped. If you wipe a node, start it with
+The learner keeps its data dir, so the demoted node re-joins as a learner by itself, and the
+flip back is the same three calls with the ids swapped. If you wipe a node, start it marked with
 `learner_only` and promote it - do not put it straight into the voter set.
 
 ### Split-brain guard for a 2-voter window
@@ -471,8 +482,8 @@ total outage.
 
 ### Replace a node
 
-Wipe it, start it with `learner_only` (`HQL_LEARNER_ONLY=true`), let it sync, promote it to a voter,
-and put its node line - marker included - into every node's list. With
+Wipe it, start it marked with `learner_only`, let it sync, promote it to a voter, and put its
+node line - marker included - into every node's list. With
 `raft_config.allow_log_reversion = Some(true)` (the v0.17 default, for both Raft groups) a node
 whose volume was wiped re-syncs under the same leader by itself.
 
@@ -489,7 +500,8 @@ termination grace period above the 9.5 s pre-sleep plus the handover time.
 Worth an alert:
 
 - `leader` of a group points at a marked node while you did not plan a failover
-- `enable_elect != election_disable` on a node, for longer than your change window (section 4)
+- an `election_disable` node whose `enable_elect` does not match its `marker`, for longer than your
+  change window (section 4)
 - a `current_term` jump on a node that was not involved in a planned switchover (a leader lease
   expired and a campaign ran)
 - a marked node that is `Leader` for longer than expected and your clients sit in the LAN region
