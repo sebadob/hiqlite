@@ -297,13 +297,8 @@ impl NodeConfig {
             "HQL_HEALTH_CHECK_DELAY",
         )?
         .unwrap_or(Duration::from_secs(30));
-        let shutdown_delay = t_u64(
-            &mut map,
-            t_name,
-            "shutdown_delay_millis",
-            "HQL_SHUTDOWN_DELAY_MILLIS",
-        )?
-        .map_or(crate::config::DEFAULT_SHUTDOWN_DELAY, Duration::from_millis);
+        let shutdown_delay = t_duration(&mut map, t_name, "shutdown_delay", "HQL_SHUTDOWN_DELAY")?
+            .unwrap_or(crate::config::DEFAULT_SHUTDOWN_DELAY);
         let init_require_peers = t_bool(
             &mut map,
             t_name,

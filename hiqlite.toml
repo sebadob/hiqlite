@@ -296,14 +296,14 @@ secret_api = "SuperSecureSecret1337"
 # Keep it at least one readiness check interval + 1s: a shorter delay
 # lets a load balancer route requests to a node that is already shutting
 # down, and those requests fail on the client side. A cluster refuses
-# to start with less than 3000.
-# The whole shutdown is bounded by this delay plus 10500 ms for the
+# to start with less than 3s.
+# The whole shutdown is bounded by this delay plus 10.5s for the
 # teardown itself, so keep the sum below your orchestrator's grace
 # period (`terminationGracePeriodSeconds`, 30s by default).
 #
-# default: 9500
-# overwritten by: HQL_SHUTDOWN_DELAY_MILLIS
-#shutdown_delay_millis = 9500
+# default: '9500ms'
+# overwritten by: HQL_SHUTDOWN_DELAY
+#shutdown_delay = '9500ms'
 
 # A node 1 without any Raft state asks the other nodes before it forms a
 # new cluster. If none of them is reachable for 10 seconds, it forms the

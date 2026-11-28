@@ -578,15 +578,11 @@ impl NodeConfig {
                 .map_or(Duration::from_secs(30), |v| {
                     parse_duration(v).expect("Cannot parse HQL_HEALTH_CHECK_DELAY as Duration")
                 }),
-            shutdown_delay: env::var("HQL_SHUTDOWN_DELAY_MILLIS")
+            shutdown_delay: env::var("HQL_SHUTDOWN_DELAY")
                 .ok()
                 .as_deref()
                 .map_or(DEFAULT_SHUTDOWN_DELAY, |v| {
-                    Duration::from_millis(
-                        v.trim()
-                            .parse::<u64>()
-                            .expect("Cannot parse HQL_SHUTDOWN_DELAY_MILLIS as u64"),
-                    )
+                    parse_duration(v).expect("Cannot parse HQL_SHUTDOWN_DELAY as Duration")
                 }),
             init_require_peers: env::var("HQL_INIT_REQUIRE_PEERS")
                 .as_deref()
@@ -726,10 +722,10 @@ impl NodeConfig {
         if self.nodes.len() > 1 && self.shutdown_delay < MIN_CLUSTER_SHUTDOWN_DELAY {
             return Err(Error::Config(
                 format!(
-                    "'shutdown_delay_millis' must be at least {} ms for a cluster, so load \
-                     balancers stop routing to a node before it shuts down - found {} ms",
-                    MIN_CLUSTER_SHUTDOWN_DELAY.as_millis(),
-                    self.shutdown_delay.as_millis(),
+                    "'shutdown_delay' must be at least {MIN:?} for a cluster, so load balancers \
+                     stop routing to a node before it shuts down - found {found:?}",
+                    MIN = MIN_CLUSTER_SHUTDOWN_DELAY,
+                    found = self.shutdown_delay,
                 )
                 .into(),
             ));
@@ -959,6 +955,7 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use crate::{MAX_READ_POOL_SIZE, Node, NodeConfig, NodeMarker, NodeMarkers};
+    use std::time::Duration;
 
     #[test]
     fn test_config_from_env() {
@@ -1148,32 +1145,35 @@ mod tests {
 
     #[test]
     fn config_rejects_a_short_shutdown_delay_for_a_cluster_only() {
-        let config = |nodes: Vec<Node>, millis: u64| NodeConfig {
+        let config = |nodes: Vec<Node>, delay: Duration| NodeConfig {
             node_id: 1,
             nodes,
             secret_raft: "0123456789abcdef".into(),
             secret_api: "0123456789abcdef".into(),
-            shutdown_delay: std::time::Duration::from_millis(millis),
+            shutdown_delay: delay,
             ..Default::default()
         };
 
-        for millis in [0, 2999] {
-            let err = config(vec![node(1), node(2), node(3)], millis)
+        for delay in [Duration::ZERO, Duration::from_millis(2999)] {
+            let err = config(vec![node(1), node(2), node(3)], delay)
                 .is_valid()
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("shutdown_delay_millis"), "{millis}: {err}");
+            assert!(err.contains("shutdown_delay"), "{delay:?}: {err}");
         }
         // other checks may fail on this minimal config with some features, so only the delay
         // check is looked at
         let delay_ok = |c: NodeConfig| {
             c.is_valid()
                 .err()
-                .is_none_or(|err| !err.to_string().contains("shutdown_delay_millis"))
+                .is_none_or(|err| !err.to_string().contains("shutdown_delay"))
         };
-        assert!(delay_ok(config(vec![node(1), node(2), node(3)], 3000)));
+        assert!(delay_ok(config(
+            vec![node(1), node(2), node(3)],
+            Duration::from_secs(3)
+        )));
         // a single instance skips the delay, so any value is fine there
-        assert!(delay_ok(config(vec![node(1)], 0)));
+        assert!(delay_ok(config(vec![node(1)], Duration::ZERO)));
     }
 
     #[test]

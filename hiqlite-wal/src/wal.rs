@@ -1457,7 +1457,7 @@ mod tests {
 
     #[test]
     fn create_file_syncs_its_directory() -> Result<(), Error> {
-        let base_path = format!("{}/create_file_syncs_dir", PATH);
+        let base_path = format!("{PATH}/create_file_syncs_dir");
         let _ = fs::remove_dir_all(&base_path);
         fs::create_dir_all(&base_path)?;
         let dir = std::path::Path::new(&base_path);

@@ -181,8 +181,8 @@ the enum is misuse resistant:
   A leader on the old enum refuses writes to the new cache with an `unknown cache` error.
 - Installing a snapshot empties a local cache the snapshot does not carry.
 
-`cache_index.meta` and its startup check are gone, and so is `HQL_CACHE_META_RESET`. A rename is a
-new, empty cache, and the old name's entries stay until they expire or a `clear_cache_all()`.
+`cache_index.meta` and its startup check are gone. A rename is a new, empty cache, and the old
+name's entries stay until they expire or a `clear_cache_all()`.
 
 The cache log and snapshot format changed, so the existing cache data cannot be read anymore. On
 the first start, a node that finds a `cache_index.meta` drops its cache log and cache snapshots
@@ -684,17 +684,21 @@ budget, because a transfer that lands on a node which is unreachable, or whose l
 silently ignored. Only the leader does anything, and a single node has nobody to hand over to, so it
 shuts down exactly like before.
 
-#### `shutdown_delay_millis` config var
+#### `shutdown_delay` config var
 
 The pause at the start of a graceful shutdown on a multi-node cluster was a fixed 9.5 s. It is now
-`shutdown_delay_millis` (TOML key, `HQL_SHUTDOWN_DELAY_MILLIS`, `NodeConfig::shutdown_delay`),
-9500 by default. v0.12 removed the old key of the same name in favor of the automatic delay; the
-automatic behavior stays the default, and the key is back only as an override, for orchestrators
+`shutdown_delay` (TOML key, `HQL_SHUTDOWN_DELAY`, `NodeConfig::shutdown_delay`), a duration,
+`9500ms` by default. v0.12 removed the old `shutdown_delay_millis` key in favor of the automatic
+delay. The automatic behavior stays the default, and this key is only an override, for orchestrators
 with a short grace period. `/ready` answers 503 for the whole delay, so readiness probes and load
 balancers drain the node before it goes away. Keep it at least one readiness check interval plus
-1 s, or a load balancer may still route requests to a node that is shutting down and the clients
-see errors. A cluster refuses to start with less than 3000 ms (`MIN_CLUSTER_SHUTDOWN_DELAY`); a
-single instance skips the delay and ignores the value. A 3-node cluster measured 9.55 to 9.75 s from SIGTERM to exit with the default.
+1 s, or a load balancer may still route requests to a node that is shutting down and the clients see
+errors. A cluster refuses to start with less than 3 s (`MIN_CLUSTER_SHUTDOWN_DELAY`). A single
+instance skips the delay and ignores the value. A 3-node cluster measured 9.55 to 9.75 s from
+SIGTERM to exit with the default.
+
+Durations are a number plus a unit, like `500ms`, `30s` or `5m`. A number without a unit is
+seconds, so a `9500` copied over from the old milliseconds key would be 9500 seconds.
 
 `Client::shutdown()` and `ShutdownHandle::wait()` now give up after the delay plus
 `SHUTDOWN_TEARDOWN_BUDGET` (10.5 s) instead of a fixed 20 s, which is the same 20 s with the
@@ -710,14 +714,14 @@ default.
 # Keep it at least one readiness check interval + 1s: a shorter delay
 # lets a load balancer route requests to a node that is already shutting
 # down, and those requests fail on the client side. A cluster refuses
-# to start with less than 3000.
-# The whole shutdown is bounded by this delay plus 10500 ms for the
+# to start with less than 3s.
+# The whole shutdown is bounded by this delay plus 10.5s for the
 # teardown itself, so keep the sum below your orchestrator's grace
 # period (`terminationGracePeriodSeconds`, 30s by default).
 #
-# default: 9500
-# overwritten by: HQL_SHUTDOWN_DELAY_MILLIS
-shutdown_delay_millis = 9500
+# default: "9500ms"
+# overwritten by: HQL_SHUTDOWN_DELAY
+shutdown_delay = "9500ms"
 ```
 
 #### Test Suite
@@ -810,23 +814,6 @@ others wipe their state and join.
 stops the node instead of a log line and a normal boot: an `s3:` source on a build without the `s3`
 feature, and a value without the `s3:` or `file:` prefix. Restoring from a backup is a deliberate
 act, and a disaster-recovery request that gets quietly ignored is the worst way to find that out.
-
-#### Cache Index Metadata Reset
-
-Hiqlite writes a normalized version of the Cache Index enum to disk. It compares it against the
-previous version on each startup. This is necessary, because the caches are indexed by a positional
-int for speed instead of by string / hash. However, this comes with the cost that the Cache Index
-enum is append-only and must never change.
-
-The new `HQL_CACHE_META_RESET=true` re-initializes the cache-index fingerprint of your
-`CacheVariants` enum for the caches group. It deletes that fingerprint only: the database, the Raft
-logs, and your cache content are untouched. A renamed variant needs it on every node's start, for
-one start, and nothing else.
-
-**CAUTION:** A removed variant needs a guarantee from you: every node has to clear all of its caches
-at startup, because the entries of the removed index are still persisted, and swapping the names of
-two variants counts as a removal too. If all you are doing is renaming a variant because you like a
-different name better, but the data inside stays the same, there is nothing else to do.
 
 #### Documentation
 
