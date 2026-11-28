@@ -4,8 +4,9 @@ export TAG := `cat hiqlite/Cargo.toml | grep '^version =' | cut -d " " -f3 | xar
 export MSRV := `cat hiqlite/Cargo.toml | grep '^rust-version =' | cut -d " " -f3 | xargs`
 export USER := `echo "$(id -u):$(id -g)"`
 
-# Allows overwriting a dependency version if we pin it specifically.
-export CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE := 'allow'
+publish_age_deny := 'CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE="7 days" CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=deny'
+# cryptr is our own crate and should always be the latest release, so it is re-pinned outside the gate.
+cryptr_latest := 'CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update -p cryptr'
 
 [private]
 default:
@@ -68,7 +69,8 @@ check:
     #!/usr/bin/env bash
     set -euxo pipefail
     clear
-    cargo update
+    {{publish_age_deny}} cargo update
+    {{cryptr_latest}}
     cargo fmt --check
     cargo clippy
     cargo minimal-versions check -p hiqlite --features server
@@ -76,7 +78,8 @@ check:
     cargo minimal-versions check -p hiqlite-wal
 
     # update at the end again for following clippy and testing
-    cargo update
+    {{publish_age_deny}} cargo update
+    {{cryptr_latest}}
 
 # checks all combinations of features with clippy
 clippy:
@@ -338,19 +341,15 @@ publish-core:
     set -euxo pipefail
     cargo publish -p hiqlite
 
-# does a `cargo update` + `npm update` for the UI
+# does a `cargo update` + `npm update` for the UI with min release age policies
 update:
     #!/usr/bin/env bash
 
-    # We need at least nightly-2026-06-21 for the min release age feature
-    # from .cargo/config.toml
-    MIN_DATE="2026-06-21"
-    NIGHTLY_DATE=$(rustc +nightly --version | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' | head -n 1)
-    if [[ -z "$NIGHTLY_DATE" || "$NIGHTLY_DATE" < "$MIN_DATE" ]]; then
-        echo "Error: The nightly toolchain must be at least $MIN_DATE. (Found: ${NIGHTLY_DATE:-unknown})"
-        exit 1
-    fi
-    cargo +nightly update
+    # The publish-age gate is inlined, and the toolchain is plain stable: both
+    # `resolver.incompatible-publish-age` and `registry.global-min-publish-age` are respected as of
+    # cargo 1.100, so the old nightly requirement for this feature is gone.
+    {{publish_age_deny}} cargo update
+    {{cryptr_latest}}
 
     cd dashboard
     # min release is set via `dashboard/.npmrc`
