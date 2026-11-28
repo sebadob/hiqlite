@@ -67,6 +67,8 @@ or problems.
 - `query_as()` for local reads with auto-mapping to `struct`s implementing `serde::Deserialize`.
 - `query_map()` for local reads for `structs` that implement `impl From<&mut hiqlite::Row<'_>>`
   which is the more flexible method with more manual work
+- `query_map_hint()`, `query_as_hint()` and `query_raw_hint()` - the local reads above with an extra
+  `size_hint` argument, the row count you expect, which the read thread builds its result `Vec` with
 - a `FromRow` derive macro with different optional `column` attributes to reduce boilderplate
 - a `sql!()` macro that prepares your query against your `migrations` directory at compile time, so
   a query SQLite cannot prepare fails the build instead of the query; `sql_map!()` also checks the

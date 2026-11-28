@@ -218,6 +218,22 @@ async fn check_client(client: &Client, id: u64) -> Result<(), Error> {
         .await?;
     assert_eq!(data.len(), 0);
 
+    // The `*_hint` variants are local-only, like `query_as()` is.
+    let res = client
+        .query_map_hint::<TestData, _>("SELECT * FROM test", params!(), 10)
+        .await;
+    assert!(matches!(res, Err(Error::Config(_))));
+
+    let res = client
+        .query_as_hint::<TestData, _>("SELECT * FROM test", params!(), 10)
+        .await;
+    assert!(matches!(res, Err(Error::Config(_))));
+
+    let res = client
+        .query_raw_hint("SELECT * FROM test", params!(), 10)
+        .await;
+    assert!(matches!(res, Err(Error::Config(_))));
+
     log(format!("Test remote client {id} cache"));
     let key = "remote_key";
     let value = "remote Value";

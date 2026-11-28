@@ -254,6 +254,24 @@ pub async fn test_execute_query(
     let res: Vec<TestData> = client_1.query_map("SELECT * FROM test", params!()).await?;
     assert_eq!(res.len(), 2);
 
+    log("Query multiple rows with the `*_hint` variants");
+    let res: Vec<TestData> = client_1
+        .query_map_hint("SELECT * FROM test", params!(), 10)
+        .await?;
+    assert_eq!(res.len(), 2);
+    assert_eq!(res[0].id, 2);
+
+    let res: Vec<TestData> = client_1
+        .query_as_hint("SELECT * FROM test", params!(), 10)
+        .await?;
+    assert_eq!(res.len(), 2);
+    assert_eq!(res[0].id, 2);
+
+    let res = client_1
+        .query_raw_hint("SELECT * FROM test", params!(), 10)
+        .await?;
+    assert_eq!(res.len(), 2);
+
     log("Query consistent from all clients");
     let res: Vec<TestData> = client_1
         .query_consistent_map(

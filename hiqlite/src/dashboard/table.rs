@@ -50,7 +50,7 @@ impl Table {
             state,
             "SELECT type,name,tbl_name,sql FROM sqlite_master",
             Params::new(),
-            query::ROWS_HINT,
+            query::QUERY_HINT_DEFAULT,
         )
         .await?;
 
@@ -65,7 +65,7 @@ impl Table {
             state,
             "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE type = $1",
             vec![Param::Text(filter.as_str().to_string())],
-            query::ROWS_HINT,
+            query::QUERY_HINT_DEFAULT,
         )
         .await?;
 
