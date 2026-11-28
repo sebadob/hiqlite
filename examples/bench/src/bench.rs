@@ -1,7 +1,7 @@
 use crate::{log, Cache, Options};
 use chrono::Utc;
-use hiqlite::macros::params;
-use hiqlite::{Client, Error, Params, Row};
+use hiqlite::macros::{params, FromRow};
+use hiqlite::{Client, Error, Params};
 use serde::{Deserialize, Serialize};
 use std::cmp::max;
 use tokio::task;
@@ -9,22 +9,11 @@ use tokio::time::Instant;
 
 /// Matches our test table for this example.
 /// serde derives are needed if you want to use the `query_as()` fn.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, FromRow)]
 struct Entity {
     pub id: i64,
     pub ts: i64,
     pub name: String,
-}
-
-// This impl is needed for the more efficient and faster `query_map()`
-impl From<&mut Row<'_>> for Entity {
-    fn from(row: &mut Row<'_>) -> Self {
-        Self {
-            id: row.get("id"),
-            ts: row.get("ts"),
-            name: row.get("name"),
-        }
-    }
 }
 
 pub async fn start_benchmark(client: Client, options: Options, remote: bool) -> Result<(), Error> {
@@ -78,7 +67,7 @@ async fn insert_concurrent(
     with_txn: bool,
 ) -> Result<u128, Error> {
     let concurrency = options.concurrency;
-
+    let max_batch = options.max_transactions_batch;
     let mut handles = Vec::with_capacity(concurrency);
     let start = Instant::now();
     for set in sets {
@@ -86,18 +75,23 @@ async fn insert_concurrent(
 
         let handle = if with_txn {
             task::spawn(async move {
-                let mapped: Vec<(&str, Params)> = set
-                    .into_iter()
-                    .map(|t| {
-                        (
-                            "INSERT INTO _bench (id, ts, name) VALUES ($1, $2, $3)",
-                            params!(t.id, t.ts, t.name),
-                        )
-                    })
-                    .collect();
+                // A transaction is a single entry for `openraft` and every statement of a worker
+                // travels in one request, so an unchunked transaction scales with the rows and the
+                // concurrency. That is what floods the network buffers and starves the heartbeats.
+                for chunk in set.chunks(max_batch.get()) {
+                    let mapped: Vec<(&str, Params)> = chunk
+                        .iter()
+                        .map(|t| {
+                            (
+                                "INSERT INTO _bench (id, ts, name) VALUES ($1, $2, $3)",
+                                params!(t.id, t.ts, t.name.clone()),
+                            )
+                        })
+                        .collect();
 
-                for res in client.txn(mapped).await.unwrap() {
-                    assert_eq!(res.unwrap(), 1);
+                    for res in client.txn(mapped).await.unwrap() {
+                        assert_eq!(res.unwrap(), 1);
+                    }
                 }
             })
         } else {
