@@ -840,6 +840,15 @@ Up until now, all "documentation" lived either in the readme, or in sources. It 
 and this version starts with adding proper documentation in `docs/`. This is probably not complete
 yet, but a good starting point.
 
+#### Startup Replay State
+
+`Client::is_startup_replay_done_db()` and `Client::is_startup_replay_done_cache()` tell whether
+this node has re-applied the log it found on its own disk at startup. A node that is still
+replaying is running but not ready yet, which an app can now tell apart from an unhealthy node
+without matching an error message. The answer comes from the node itself, never from a peer, and it
+stays `true` once reached. A remote client answers `Error::Error`, because only a node that runs its
+own Raft knows its replay progress.
+
 ### Bugfix
 
 - `/ready` answered `400 Bad Request` while a node was replaying its log, while it had no leader

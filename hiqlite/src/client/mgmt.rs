@@ -557,6 +557,41 @@ impl Client {
         }
     }
 
+    /// Whether this node has re-applied the database log it found on its own disk at startup.
+    ///
+    /// While this is `false`, the node is running but its state machine still lags behind its
+    /// own log, and both `/ready` and [`Self::wait_for_cluster_sync`] hold it back. It tells that
+    /// window apart from an unhealthy node without asking any peer. Once `true`, it stays `true`
+    /// until the node restarts.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Error`] for a remote client, because only a node that runs its own Raft knows
+    /// its startup replay progress.
+    #[cfg(feature = "sqlite")]
+    pub fn is_startup_replay_done_db(&self) -> Result<bool, Error> {
+        let state = self.inner.state.as_ref().ok_or_else(|| {
+            Error::Error("Startup replay check works on local clients only".into())
+        })?;
+        Ok(state.raft_db.check_replay().is_ok())
+    }
+
+    /// Whether this node has re-applied the cache log it found on its own disk at startup.
+    ///
+    /// Same as [`Self::is_startup_replay_done_db`], for the cache Raft.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Error`] for a remote client, because only a node that runs its own Raft knows
+    /// its startup replay progress.
+    #[cfg(feature = "cache")]
+    pub fn is_startup_replay_done_cache(&self) -> Result<bool, Error> {
+        let state = self.inner.state.as_ref().ok_or_else(|| {
+            Error::Error("Startup replay check works on local clients only".into())
+        })?;
+        Ok(state.raft_cache.check_replay().is_ok())
+    }
+
     /// Wait until the database Raft is healthy.
     #[cfg(feature = "sqlite")]
     pub async fn wait_until_healthy_db(&self) {
