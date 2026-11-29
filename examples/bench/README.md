@@ -57,6 +57,21 @@ higher it is, the longer snapshots and logs purging will take when it happens.
 
 The biggest gains can be made when you can batch inserts into transactions, as you can see from executing the benchmark.
 
+## Mimicked Network Latency
+
+The Raft socket writes of this example carry a 50 µs stall in each direction, which is what an
+ordinary datacenter round trip costs. It is on by default, because a benchmark of a three node
+cluster that pays no network price measures the loopback and not the cluster. The window of
+unanswered requests, the heartbeat timeouts and the reorder buffer all behave differently at zero
+latency, and the fast path of a pipelined stream is only visible when a round trip exists.
+
+The stall is applied inside the socket write queue of the Raft transport, in both directions, on
+every request and every answer. Turn it off to compare against the idealized case:
+
+```bash
+cargo run --release --no-default-features --features hiqlite/jemalloc -- cluster -c 128 -r 1000000
+```
+
 ## Concurrent Replication Requests
 
 The Raft transport is pipelined. A replication stream may keep several requests on its connection to a peer before
@@ -74,12 +89,12 @@ trip, and the bandwidth stays used while a single round trip takes longer. A fas
 because answers come back quickly, and a big window only moves work into the reorder buffer of the leader and
 delays the heartbeats that ride the same connection.
 
-The numbers are in `MEASUREMENTS.md`. On this machine, with no added latency, window `1` is the fastest of the
-values we swept. With a 50 µs stall per direction, which the `__mimic_network_latency` feature puts on every Raft
-socket write, window `8` is the peak and `16` and `32` collapse:
+The numbers are in `MEASUREMENTS.md`. On this machine, with the latency switched off, window `1` is
+the fastest of the values we swept. With the 50 µs stall per direction that this example enables by
+default, window `8` is the peak and `16` and `32` collapse:
 
 ```bash
-cargo run --release --features hiqlite/__mimic_network_latency -- cluster -c 128 -r 1000000
+cargo run --release --no-default-features --features hiqlite/jemalloc -- cluster -c 128 -r 1000000
 ```
 
 We keep `8` as the default. It is the value that behaves in both setups, and a real slow network is not measured

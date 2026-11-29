@@ -11,7 +11,10 @@ lto = false
 strip = false
 
 [features]
-default = ["hiqlite/jemalloc"]
+# The Raft socket writes carry a 50 µs stall per direction, so the example behaves like a cluster
+# over a network and not like three nodes inside one loopback. Disable it with
+# `--no-default-features --features hiqlite/jemalloc` if you want the idealized numbers.
+default = []
 
 # This example is also used for memory profiling.
 # It's an easy way to generate data.
@@ -21,9 +24,11 @@ tokio-console = ["dep:console-subscriber"]
 
 [dependencies]
 hiqlite = { path = "../../hiqlite", features = [
+  "__mimic_network_latency",
   "cache",
   "dlock",
   "listen_notify",
+  "jemalloc",
   "macros",
   "shutdown-handle",
 ] }
