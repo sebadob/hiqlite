@@ -276,10 +276,7 @@ impl Client {
     #[inline]
     pub(crate) fn is_leader_db_with_state(&self) -> Option<&Arc<AppState>> {
         let state = self.inner.state.as_ref()?;
-        state
-            .is_leader_db
-            .load(Ordering::Acquire)
-            .then_some(state)
+        state.is_leader_db.load(Ordering::Acquire).then_some(state)
     }
 
     #[cfg(feature = "cache")]

@@ -148,7 +148,9 @@ impl AppState {
         C: openraft::RaftTypeConfig<NodeId = NodeId>,
         SM: openraft::storage::RaftStateMachine<C>,
     {
-        Arc::new(AtomicBool::new(raft.current_leader().await == Some(node_id)))
+        Arc::new(AtomicBool::new(
+            raft.current_leader().await == Some(node_id),
+        ))
     }
 
     /// Keep an atomic flag set while this node leads one Raft group, fed by openraft's
