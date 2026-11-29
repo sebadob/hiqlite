@@ -34,14 +34,22 @@ fn node(id: u64, port_api: u16) -> Node {
 }
 
 fn config(node_id: u64, nodes: Vec<Node>, dir: &str) -> NodeConfig {
-    NodeConfig {
+    let c = NodeConfig {
         node_id,
         nodes,
         data_dir: dir.to_string().into(),
         secret_raft: "SuperSecureSecret1337".to_string(),
         secret_api: "SuperSecureSecret1337".to_string(),
         ..Default::default()
-    }
+    };
+    #[cfg(any(feature = "s3", feature = "dashboard"))]
+    let c = {
+        let mut c = c;
+        c.enc_keys.enc_key_active = "k1".into();
+        c.enc_keys.enc_keys = vec![("k1".into(), vec![7u8; 32])];
+        c
+    };
+    c
 }
 
 async fn count(client: &hiqlite::Client) -> i64 {

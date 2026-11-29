@@ -194,8 +194,9 @@ impl StateRaftDB {
     /// starts at ID 1 again afterward. Then a node that joins later always receives the snapshot
     /// instead of replaying the log from ID 1, and the WAL log ID can roll over.
     ///
-    /// This node must be the leader, otherwise the logs are not written and this waits forever.
-    /// The purge is retried until it succeeds, because the log must not keep its first ID.
+    /// It returns once the purge is done. This node must be the leader, otherwise the logs are not
+    /// written and this waits forever, and so it does while the leader has no quorum. The purge
+    /// is retried until it succeeds, because the log must not keep its first ID.
     pub(crate) async fn snapshot_purge_logs(&self) -> Result<(), crate::Error> {
         use crate::store::state_machine::sqlite::state_machine::QueryWrite;
         use openraft::type_config::async_runtime::watch::WatchReceiver;
@@ -257,6 +258,18 @@ impl StateRaftDB {
             // WAL logs entry MUST NOT start fresh. Otherwise, it would screw up the backup logic.
             // -> retry until success, which will usually succeed instantly
             error!("Error during logs purge: {}", err);
+            time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // openraft only schedules the purge, e.g. a leader waits for a running replication
+        while self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .purged
+            .is_none_or(|id| id.index < last_log)
+        {
+            debug!("Waiting for the logs purge to finish");
             time::sleep(Duration::from_millis(100)).await;
         }
 
