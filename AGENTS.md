@@ -67,14 +67,17 @@ one. A pile of allows is a pile of lint-blind spots.
         - `hiqlite/src/client/mgmt.rs` the cluster-control calls: election state, promote, demote,
           leadership handover, and the leader-following retry they run through
     - `hiqlite/src/network/` API + Raft cluster setup and operations
-        - `hiqlite/src/network/raft_client.rs` the leader's Raft transport: one WebSocket per peer,
-          unary RPCs and the pipelined append stream, which keeps a connection's unanswered requests
-          in its reorder buffer until each one can be handed back in send order
+        - `hiqlite/src/network/raft_client.rs` the leader's Raft transport: a pipelined WebSocket
+          per peer for the unary RPCs and the append stream, which keeps a connection's unanswered
+          requests in its reorder buffer until each one can be handed back in send order, plus one
+          sequential socket per peer that carries nothing but the heartbeats of its group
         - `hiqlite/src/network/raft_server.rs` the follower side: the socket reader that answers
-          every request, pipelined appends included, in the order it received them
+          every request, pipelined appends included, in the order it received them, and the
+          heartbeat endpoint that answers one heartbeat at a time on its own socket
         - `hiqlite/src/network/management.rs` the `/cluster/*` endpoints behind those calls
         - `hiqlite/src/network/mod.rs` the API secret header (`Authorization` bearer token) and its
-          validation, shared by the node router and the proxy router
+          validation, shared by the node router and the proxy router, and the Raft wire envelope
+          with the chunk split a message bigger than one frame travels through
     - `hiqlite/src/query/` Query engine and helpers when using the sqlite state machine
     - `hiqlite/src/reader.rs` the read actors: one OS thread per read connection, the query
       travelling to the thread that owns it as a closure; serves the sqlite and the external state

@@ -43,6 +43,11 @@ const MIMIC_NETWORK_LATENCY: std::time::Duration = std::time::Duration::from_mic
 /// answer pays it for each one.
 pub(crate) struct WriteQueue<'q, M> {
     rx: &'q flume::Receiver<M>,
+    /// A message this poll took out of the channel and has not handed out yet. The latency the
+    /// mimic feature simulates is an await inside `next`, and a caller that polls `next` against a
+    /// timer drops that poll, so the message lives here between polls and cannot be lost.
+    #[cfg(feature = "__mimic_network_latency")]
+    pending: Option<M>,
     #[cfg(feature = "__mimic_network_latency")]
     batch: std::collections::VecDeque<M>,
 }
@@ -52,26 +57,34 @@ impl<M> WriteQueue<'_, M> {
         WriteQueue {
             rx,
             #[cfg(feature = "__mimic_network_latency")]
+            pending: None,
+            #[cfg(feature = "__mimic_network_latency")]
             batch: std::collections::VecDeque::new(),
         }
     }
 
     /// The next message to write, `None` once the queue is closed.
+    ///
+    /// Cancel safe: a poll that is dropped mid-way keeps its message in the queue, and the next
+    /// poll hands it out.
+    #[inline]
     pub(crate) async fn next(&mut self) -> Option<M> {
         #[cfg(feature = "__mimic_network_latency")]
         {
-            if let Some(msg) = self.batch.pop_front() {
+            if let Some(msg) = self.pending.take().or_else(|| self.batch.pop_front()) {
                 return Some(msg);
             }
             let msg = self.rx.recv_async().await.ok()?;
+            self.pending = Some(msg);
             tokio::time::sleep(MIMIC_NETWORK_LATENCY).await;
             while let Ok(msg) = self.rx.try_recv() {
                 self.batch.push_back(msg);
             }
-            Some(msg)
+            self.pending.take()
         }
         #[cfg(not(feature = "__mimic_network_latency"))]
         {
+            // `recv_async` gives the message back to the channel when a poll is cancelled.
             self.rx.recv_async().await.ok()
         }
     }

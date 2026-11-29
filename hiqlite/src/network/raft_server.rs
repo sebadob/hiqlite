@@ -4,10 +4,11 @@ use crate::network::{
     AppStateExt, ChunkAssembler, Error, WIRE_CHUNK_BYTES, WireChunk, WireEnvelope, WriteQueue,
 };
 use axum::response::IntoResponse;
-use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, Payload, upgrade};
+use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, Payload, WebSocketWrite, upgrade};
 use openraft::errors::{Fatal, RaftError, StreamingError, Unreachable};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
+use tokio::select;
 use tokio::task;
 use tracing::{debug, error, warn};
 
@@ -292,6 +293,306 @@ pub async fn stream_sqlite(
     Ok(response)
 }
 
+/// The socket of a peer's heartbeat worker: read the request, answer it, in one task.
+///
+/// `Trigger::heartbeat()` reaches openraft's heartbeat worker, and the worker sends its ack request
+/// on the socket of this endpoint, so a request here is an append without entries. The answer goes
+/// out on the same socket, which is the traffic that tells the leader its peer is alive.
+async fn handle_heartbeat_socket(
+    state: AppStateExt,
+    socket: upgrade::UpgradeFut,
+) -> Result<(), fastwebsockets::WebSocketError> {
+    let mut ws = socket.await?;
+    ws.set_auto_close(true);
+
+    // The peer opens this socket the way it opens every Raft socket, handshake included.
+    if let Err(err) = HandshakeSecret::server(&mut ws, state.secret_raft.as_bytes()).await {
+        error!("Error during the heartbeat socket handshake: {}", err);
+        ws.write_frame(Frame::close(1000, b"Invalid Handshake"))
+            .await?;
+        return Ok(());
+    }
+
+    loop {
+        let frame = match ws.read_frame().await {
+            Ok(frame) => frame,
+            Err(err) => {
+                debug!("Raft heartbeat socket closed: {}", err);
+                break;
+            }
+        };
+
+        // A heartbeat request is small by construction, so one binary frame is the whole request.
+        let req = match frame.opcode {
+            OpCode::Binary => {
+                match deserialize_serde::<WireEnvelope<RaftStreamRequest>>(&frame.payload) {
+                    Ok(WireEnvelope::Message(req)) => req,
+                    Ok(WireEnvelope::Chunk(_)) => {
+                        warn!("A chunked request on a heartbeat socket is a bug in the transport");
+                        continue;
+                    }
+                    Err(err) => {
+                        error!("Error deserializing a heartbeat request: {}", err);
+                        break;
+                    }
+                }
+            }
+            OpCode::Close => break,
+            _ => continue,
+        };
+
+        let Some((request_id, payload)) = handle_request(&state, req).await else {
+            break;
+        };
+
+        ws.write_frame(Frame::binary(Payload::from(serialize_serde(
+            &WireEnvelope::Message(RaftStreamResponse {
+                request_id,
+                payload,
+            }),
+        ))))
+        .await?;
+    }
+
+    Ok(())
+}
+
+pub async fn stream_cache_heartbeat(
+    state: AppStateExt,
+    ws: upgrade::IncomingUpgrade,
+) -> Result<impl IntoResponse, Error> {
+    tracing::info!("Incoming heartbeat socket for Cache");
+
+    #[cfg(feature = "cache")]
+    {
+        if !state.raft_cache.is_startup_finished.load(Ordering::Relaxed) {
+            warn!("Cache Raft still starting up - rejecting the heartbeat socket");
+            return Err(Error::BadRequest("Raft is still starting up".into()));
+        }
+        if state.raft_cache.is_raft_stopped.load(Ordering::Relaxed) {
+            warn!("Cache Raft has been stopped - rejecting the heartbeat socket");
+            return Err(Error::BadRequest("Raft has been stopped".into()));
+        }
+    }
+
+    let (response, socket) = ws.upgrade()?;
+    tokio::task::spawn(Box::pin(async move {
+        if let Err(err) = handle_heartbeat_socket(state, socket).await {
+            debug!("Cache heartbeat socket closed: {}", err);
+        }
+    }));
+
+    Ok(response)
+}
+
+pub async fn stream_sqlite_heartbeat(
+    state: AppStateExt,
+    ws: upgrade::IncomingUpgrade,
+) -> Result<impl IntoResponse, Error> {
+    tracing::info!("Incoming heartbeat socket for SQLite");
+
+    #[cfg(feature = "sqlite")]
+    {
+        if !state.raft_db.is_startup_finished.load(Ordering::Relaxed) {
+            warn!("Sqlite Raft still starting up - rejecting the heartbeat socket");
+            return Err(Error::BadRequest("Raft is still starting up".into()));
+        }
+        if state.raft_db.is_raft_stopped.load(Ordering::Relaxed) {
+            warn!("Sqlite Raft has been stopped - rejecting the heartbeat socket");
+            return Err(Error::BadRequest("Raft has been stopped".into()));
+        }
+    }
+
+    let (response, socket) = ws.upgrade()?;
+    tokio::task::spawn(Box::pin(async move {
+        if let Err(err) = handle_heartbeat_socket(state, socket).await {
+            debug!("SQLite heartbeat socket closed: {}", err);
+        }
+    }));
+
+    Ok(response)
+}
+
+/// One request of a peer answered, and the answer's id with it.
+///
+/// `None` is the connection ending: the node's Raft has stopped, which every route answers the same
+/// way. Requests run in the order a peer sent them, because openraft takes the answers of a
+/// connection in that order.
+async fn handle_request(
+    state: &AppStateExt,
+    req: RaftStreamRequest,
+) -> Option<(usize, RaftStreamResponsePayload)> {
+    let (request_id, payload) = match req {
+        #[cfg(feature = "sqlite")]
+        RaftStreamRequest::AppendDB((request_id, req)) => {
+            let res = state
+                .raft_db
+                .raft
+                .append_entries(req)
+                .await
+                .map(AppendEntriesResponse::from);
+            if let Err(RaftError::Fatal(Fatal::Stopped)) = &res {
+                debug!("Raft DB stopped - exiting");
+                state.raft_db.is_raft_stopped.store(true, Ordering::Relaxed);
+                return None;
+            }
+            (request_id, RaftStreamResponsePayload::AppendDB(res))
+        }
+        #[cfg(feature = "sqlite")]
+        RaftStreamRequest::SnapshotDB(req) => {
+            let request_id = req.request_id;
+            let res = snapshot_chunk_db(state, req).await;
+            (request_id, RaftStreamResponsePayload::SnapshotDB(res))
+        }
+
+        #[cfg(feature = "cache")]
+        RaftStreamRequest::AppendCache((request_id, req)) => {
+            let res = state
+                .raft_cache
+                .raft
+                .append_entries(req)
+                .await
+                .map(AppendEntriesResponse::from);
+            if let Err(RaftError::Fatal(Fatal::Stopped)) = &res {
+                debug!("Raft Cache stopped - exiting");
+                state
+                    .raft_cache
+                    .is_raft_stopped
+                    .store(true, Ordering::Relaxed);
+                return None;
+            }
+            (request_id, RaftStreamResponsePayload::AppendCache(res))
+        }
+        #[cfg(feature = "cache")]
+        RaftStreamRequest::SnapshotCache(req) => {
+            let request_id = req.request_id;
+            let res = snapshot_chunk_cache(state, req).await;
+            (request_id, RaftStreamResponsePayload::SnapshotCache(res))
+        }
+
+        #[cfg(feature = "sqlite")]
+        RaftStreamRequest::VoteDB((request_id, req)) => (
+            request_id,
+            RaftStreamResponsePayload::VoteDB(state.raft_db.raft.vote(req).await),
+        ),
+        #[cfg(feature = "sqlite")]
+        RaftStreamRequest::TransferLeaderDB((request_id, req)) => {
+            let res = state
+                .raft_db
+                .raft
+                .handle_transfer_leader(req)
+                .await
+                .map_err(RaftError::Fatal);
+            (request_id, RaftStreamResponsePayload::TransferLeaderDB(res))
+        }
+
+        #[cfg(feature = "cache")]
+        RaftStreamRequest::VoteCache((request_id, req)) => (
+            request_id,
+            RaftStreamResponsePayload::VoteCache(state.raft_cache.raft.vote(req).await),
+        ),
+        #[cfg(feature = "cache")]
+        RaftStreamRequest::TransferLeaderCache((request_id, req)) => {
+            let res = state
+                .raft_cache
+                .raft
+                .handle_transfer_leader(req)
+                .await
+                .map_err(RaftError::Fatal);
+            (
+                request_id,
+                RaftStreamResponsePayload::TransferLeaderCache(res),
+            )
+        }
+    };
+    Some((request_id, payload))
+}
+
+/// One answer onto a Raft socket, in pieces when it is bigger than one chunk.
+/// What one frame of a peer leaves us with: a finished request, a frame with nothing to answer, or
+/// the socket having ended.
+enum Inbound {
+    Request(RaftStreamRequest),
+    Nothing,
+    End,
+}
+
+/// One frame of a peer sorted into its request, chunks assembled. A peer sends a request that is
+/// bigger than one chunk in pieces, and only the finished one goes on to the state machine.
+fn decode_request(chunks: &mut ChunkAssembler, frame: &Frame) -> Inbound {
+    match frame.opcode {
+        OpCode::Close => {
+            debug!("received Close frame in server stream");
+            Inbound::End
+        }
+        OpCode::Binary => {
+            let bytes = &*frame.payload;
+            match deserialize_serde::<WireEnvelope<RaftStreamRequest>>(bytes) {
+                Ok(WireEnvelope::Message(req)) => Inbound::Request(req),
+                Ok(WireEnvelope::Chunk(chunk)) => {
+                    let Some(bytes) = chunks.take(&chunk) else {
+                        return Inbound::Nothing;
+                    };
+                    match deserialize_serde::<WireEnvelope<RaftStreamRequest>>(&bytes) {
+                        Ok(WireEnvelope::Message(req)) => Inbound::Request(req),
+                        Ok(WireEnvelope::Chunk(_)) => {
+                            error!("A reassembled request carries chunks again: {bytes:?}");
+                            Inbound::End
+                        }
+                        Err(err) => {
+                            error!("Error deserializing a reassembled request: {err:?}");
+                            Inbound::End
+                        }
+                    }
+                }
+                Err(err) => {
+                    error!("Error deserializing RaftStreamRequest: {:?}", err);
+                    Inbound::End
+                }
+            }
+        }
+        _ => {
+            warn!("Non binary payload received - exiting");
+            Inbound::End
+        }
+    }
+}
+
+async fn write_answer<W>(
+    write: &mut WebSocketWrite<W>,
+    bytes: Vec<u8>,
+    id: usize,
+) -> Result<(), fastwebsockets::WebSocketError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if bytes.len() > WIRE_CHUNK_BYTES {
+        // An answer bigger than one chunk goes out in pieces, which the leader puts back together
+        // before openraft sees it.
+        let last = bytes.len().div_ceil(WIRE_CHUNK_BYTES);
+        warn!(
+            "Raft answer to request {id} is {} bytes, sending {last} chunks",
+            bytes.len()
+        );
+        for (seq, data) in bytes.chunks(WIRE_CHUNK_BYTES).enumerate() {
+            let env = WireEnvelope::<RaftStreamResponse>::Chunk(WireChunk {
+                group: id,
+                seq: seq as u32,
+                last: seq + 1 == last,
+                data: data.to_vec(),
+            });
+            write
+                .write_frame(Frame::binary(Payload::from(serialize_serde(&env))))
+                .await?;
+        }
+        return Ok(());
+    }
+
+    write
+        .write_frame(Frame::binary(Payload::Owned(bytes)))
+        .await
+}
+
 async fn handle_socket(
     state: AppStateExt,
     socket: upgrade::UpgradeFut,
@@ -316,60 +617,37 @@ async fn handle_socket(
     task::spawn(async move {
         let mut queue = WriteQueue::new(&rx_write);
 
-        while let Some(req) = queue.next().await {
-            match req {
-                WsWriteMsg::Payload(id, bytes) => {
-                    // An answer bigger than one chunk goes out in pieces, which the leader puts back
-                    // together before openraft sees it.
-                    if bytes.len() > WIRE_CHUNK_BYTES {
-                        let last = bytes.len().div_ceil(WIRE_CHUNK_BYTES);
-                        warn!(
-                            "Raft answer to request {id} is {} bytes, sending {last} chunks",
-                            bytes.len()
-                        );
-                        let mut broken = false;
-                        for (seq, data) in bytes.chunks(WIRE_CHUNK_BYTES).enumerate() {
-                            let env = WireEnvelope::<RaftStreamResponse>::Chunk(WireChunk {
-                                group: id,
-                                seq: seq as u32,
-                                last: seq + 1 == last,
-                                data: data.to_vec(),
-                            });
-                            let frame = Frame::binary(Payload::from(serialize_serde(&env)));
-                            if let Err(err) = write.write_frame(frame).await {
+        loop {
+            select! {
+                req = queue.next() => {
+                    let Some(req) = req else {
+                        break;
+                    };
+                    match req {
+                        WsWriteMsg::Payload(id, bytes) => {
+                            if let Err(err) = write_answer(&mut write, bytes, id).await {
                                 error!("Error during WebSocket write: {}", err);
-                                broken = true;
                                 break;
                             }
                         }
-                        if broken {
+                        WsWriteMsg::ObligatedSend { opcode, payload } => {
+                            // The library generated this frame and expects us to send it verbatim.
+                            let frame = if opcode == OpCode::Pong {
+                                Frame::pong(Payload::Owned(payload))
+                            } else {
+                                // The only other obligated send the library produces is the Close echo.
+                                Frame::close_raw(Payload::Owned(payload))
+                            };
+                            if let Err(err) = write.write_frame(frame).await {
+                                error!("Error writing obligated WebSocket frame: {}", err);
+                                break;
+                            }
+                        }
+                        WsWriteMsg::Break => {
+                            debug!("handle_socket -> server stream break message");
                             break;
                         }
-                        continue;
                     }
-
-                    let frame = Frame::binary(Payload::Owned(bytes));
-                    if let Err(err) = write.write_frame(frame).await {
-                        error!("Error during WebSocket write: {}", err);
-                        break;
-                    }
-                }
-                WsWriteMsg::ObligatedSend { opcode, payload } => {
-                    // The library generated this frame and expects us to send it verbatim.
-                    let frame = if opcode == OpCode::Pong {
-                        Frame::pong(Payload::Owned(payload))
-                    } else {
-                        // The only other obligated send the library produces is the Close echo.
-                        Frame::close_raw(Payload::Owned(payload))
-                    };
-                    if let Err(err) = write.write_frame(frame).await {
-                        error!("Error writing obligated WebSocket frame: {}", err);
-                        break;
-                    }
-                }
-                WsWriteMsg::Break => {
-                    debug!("handle_socket -> server stream break message");
-                    break;
                 }
             }
         }
@@ -411,131 +689,18 @@ async fn handle_socket(
                 break;
             }
         };
-        let req = match frame.opcode {
-            OpCode::Close => {
-                debug!("received Close frame in server stream");
-                break;
-            }
-            OpCode::Binary => {
-                let bytes = &*frame.payload;
-                match deserialize_serde::<WireEnvelope<RaftStreamRequest>>(bytes) {
-                    Ok(WireEnvelope::Message(req)) => req,
-                    // A request the leader sent in pieces is put back together here, and only the
-                    // finished one goes on to the state machine.
-                    Ok(WireEnvelope::Chunk(chunk)) => {
-                        let Some(bytes) = chunks.take(&chunk) else {
-                            continue;
-                        };
-                        match deserialize_serde::<WireEnvelope<RaftStreamRequest>>(&bytes) {
-                            Ok(WireEnvelope::Message(req)) => req,
-                            Ok(WireEnvelope::Chunk(_)) => {
-                                error!("A reassembled request carries chunks again: {bytes:?}");
-                                break;
-                            }
-                            Err(err) => {
-                                error!("Error deserializing a reassembled request: {err:?}");
-                                break;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        error!("Error deserializing RaftStreamRequest: {:?}", err);
-                        break;
-                    }
-                }
-            }
-            _ => {
-                warn!("Non binary payload received - exiting");
-                break;
-            }
+        let req = match decode_request(&mut chunks, &frame) {
+            Inbound::Request(req) => req,
+            Inbound::Nothing => continue,
+            Inbound::End => break,
         };
 
         // Note: This was wrapped inside a `tokio::task` before just in case we would be able
         // to achieve higher throughput. After in depth testing, at least with openraft 0.9, it
         // has no benefit at all to do the extra work. Instead, it is actually a tiny performance
         // penalty if we spawn a task each time - requests are coming in in-order anyway.
-        let (request_id, payload) = match req {
-            #[cfg(feature = "sqlite")]
-            RaftStreamRequest::AppendDB((request_id, req)) => {
-                let res = state
-                    .raft_db
-                    .raft
-                    .append_entries(req)
-                    .await
-                    .map(AppendEntriesResponse::from);
-                if let Err(RaftError::Fatal(Fatal::Stopped)) = &res {
-                    debug!("Raft DB stopped - exiting");
-                    state.raft_db.is_raft_stopped.store(true, Ordering::Relaxed);
-                    break;
-                }
-                (request_id, RaftStreamResponsePayload::AppendDB(res))
-            }
-            #[cfg(feature = "sqlite")]
-            RaftStreamRequest::SnapshotDB(req) => {
-                let request_id = req.request_id;
-                let res = snapshot_chunk_db(&state, req).await;
-                (request_id, RaftStreamResponsePayload::SnapshotDB(res))
-            }
-
-            #[cfg(feature = "cache")]
-            RaftStreamRequest::AppendCache((request_id, req)) => {
-                let res = state
-                    .raft_cache
-                    .raft
-                    .append_entries(req)
-                    .await
-                    .map(AppendEntriesResponse::from);
-                if let Err(RaftError::Fatal(Fatal::Stopped)) = &res {
-                    debug!("Raft Cache stopped - exiting");
-                    state
-                        .raft_cache
-                        .is_raft_stopped
-                        .store(true, Ordering::Relaxed);
-                    break;
-                }
-                (request_id, RaftStreamResponsePayload::AppendCache(res))
-            }
-            #[cfg(feature = "cache")]
-            RaftStreamRequest::SnapshotCache(req) => {
-                let request_id = req.request_id;
-                let res = snapshot_chunk_cache(&state, req).await;
-                (request_id, RaftStreamResponsePayload::SnapshotCache(res))
-            }
-
-            #[cfg(feature = "sqlite")]
-            RaftStreamRequest::VoteDB((request_id, req)) => (
-                request_id,
-                RaftStreamResponsePayload::VoteDB(state.raft_db.raft.vote(req).await),
-            ),
-            #[cfg(feature = "sqlite")]
-            RaftStreamRequest::TransferLeaderDB((request_id, req)) => {
-                let res = state
-                    .raft_db
-                    .raft
-                    .handle_transfer_leader(req)
-                    .await
-                    .map_err(RaftError::Fatal);
-                (request_id, RaftStreamResponsePayload::TransferLeaderDB(res))
-            }
-
-            #[cfg(feature = "cache")]
-            RaftStreamRequest::VoteCache((request_id, req)) => (
-                request_id,
-                RaftStreamResponsePayload::VoteCache(state.raft_cache.raft.vote(req).await),
-            ),
-            #[cfg(feature = "cache")]
-            RaftStreamRequest::TransferLeaderCache((request_id, req)) => {
-                let res = state
-                    .raft_cache
-                    .raft
-                    .handle_transfer_leader(req)
-                    .await
-                    .map_err(RaftError::Fatal);
-                (
-                    request_id,
-                    RaftStreamResponsePayload::TransferLeaderCache(res),
-                )
-            }
+        let Some((request_id, payload)) = handle_request(&state, req).await else {
+            break;
         };
 
         if let Err(err) = tx_write

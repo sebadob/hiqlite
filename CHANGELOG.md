@@ -848,8 +848,14 @@ yet, but a good starting point.
 
 ### Bugfix
 
-- A Raft append bigger than one WebSocket message was refused by the peer and the stall it caused was
-  invisible.
+- A Raft append bigger than one WebSocket message was refused by the peer and the stall it caused
+  was invisible.
+- A leader lost its leadership under heavy write traffic while its replication was healthy. A
+  heartbeat is the request a follower's election timer waits for, and it shares the connection that
+  replicates a leader's entries, so a heartbeat that is delayed behind fat appends reads as a leader
+  that stopped talking: the follower calls an election, and writes come back as a forward to a
+  leader that is not there. Heartbeats travel on a connection of their own per peer and Raft group
+  now, apart from replication, so replication load cannot delay one.
 - `/ready` answered `400 Bad Request` while a node was replaying its log, while it had no leader
   yet, while it was not a member of a healthy group, and while it was shutting down. All four are
   "not usable right now, ask again later", which is `503`, and `docs/operations.md` has always said

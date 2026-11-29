@@ -21,7 +21,6 @@ use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use openraft::errors::RPCError;
 use openraft::errors::Unreachable;
-use std::fmt::Write;
 use std::future::Future;
 use std::sync::Arc;
 #[cfg(not(feature = "sequential-raft-network"))]
@@ -44,7 +43,6 @@ use crate::store::state_machine::sqlite::TypeConfigSqlite;
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use crate::Error;
 #[cfg(not(feature = "sequential-raft-network"))]
-#[cfg(any(feature = "cache", feature = "sqlite"))]
 use openraft::base::{BoxFuture, BoxStream};
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use openraft::entry::RaftEntry;
@@ -212,11 +210,6 @@ static MAX_INFLIGHT_APPENDS: LazyLock<usize> = LazyLock::new(|| {
         .unwrap_or(8)
 });
 
-/// Names a stall report prints from the reorder buffer, and the string capacity that fits them.
-/// The longest kind name is `TransferLeaderCache` at 19 bytes, plus its space.
-const KINDS_LOG_NAMES: usize = 8;
-const KINDS_LOG_CAPACITY: usize = KINDS_LOG_NAMES * 20;
-
 /// The reorder buffer of one connection.
 ///
 /// The socket answers a connection in the order it received its requests, and openraft wants the
@@ -289,11 +282,9 @@ impl InFlight {
                 // The peer did its job: the request is committed and answered. The caller that sent
                 // it is gone, so the answer has nowhere to go, which is a caller-side timeout, not
                 // a network fault, and it is worth a line that names the request.
-                let kind = kind
-                    .map(|kind| format!("{kind:?}"))
-                    .unwrap_or_else(|| "?".to_string());
                 warn!(
-                    "Raft stream answer for request {id} ({kind}) has no caller left: the peer                      committed it and the caller had given up"
+                    "Raft stream answer for request {id} ({kind:?}) has no caller left: the peer
+                    committed it and the caller had given up"
                 );
             }
         }
@@ -304,17 +295,6 @@ impl InFlight {
     /// Requests sent and not answered yet.
     fn len(&self) -> usize {
         self.targets.len()
-    }
-
-    /// The lowest and highest id the buffer waits for, `(0, 0)` when it waits for nothing.
-    fn ids(&self) -> (usize, usize) {
-        let mut low = usize::MAX;
-        let mut high = 0;
-        for id in self.targets.keys() {
-            low = low.min(*id);
-            high = high.max(*id);
-        }
-        (low.min(high), high)
     }
 
     fn is_empty(&self) -> bool {
@@ -330,30 +310,6 @@ impl InFlight {
         }
         self.ready.clear();
         self.kinds.clear();
-    }
-
-    /// The kinds the buffer waits for, lowest ids first, at most `KINDS_LOG_NAMES` of them.
-    ///
-    /// A code this build does not compile prints a `?`, which is the honest answer for a code that
-    /// came from a build with a feature this one does not have.
-    fn kinds(&self) -> String {
-        let mut ids: Vec<usize> = self.targets.keys().copied().collect();
-        ids.sort_unstable();
-        let mut out = String::with_capacity(KINDS_LOG_CAPACITY);
-        for id in ids.into_iter().take(KINDS_LOG_NAMES) {
-            match self
-                .kinds
-                .get(&id)
-                .copied()
-                .and_then(RequestKind::from_code)
-            {
-                Some(kind) => {
-                    let _ = write!(out, "{kind:?} ");
-                }
-                None => out.push_str("? "),
-            }
-        }
-        out
     }
 }
 
@@ -514,7 +470,6 @@ pub struct NetworkStreaming {
     pub heartbeat_interval: u64,
     pub is_raft_stopped: Arc<AtomicBool>,
     pub is_startup_finished: Arc<AtomicBool>,
-    // pub sender: flume::Sender<RaftRequest>,
 }
 
 #[cfg(feature = "cache")]
@@ -548,6 +503,36 @@ impl RaftNetworkFactory<TypeConfigCache> for NetworkStreaming {
             task: Some(task),
         }
     }
+
+    /// openraft's heartbeat worker gets a socket of its own, and one task on it.
+    ///
+    /// A heartbeat is a single entry-less append and its answer, on a socket that carries nothing
+    /// else, so this path has no queue, no window of unanswered appends and no reorder buffer: it
+    /// writes the request and reads the answer inline. The worker is how a leader renews its lease,
+    /// and a heartbeat that times out is the leader reading a healthy peer as one it cannot reach.
+    #[tracing::instrument(level = "debug", skip_all)]
+    async fn new_heartbeat_client(&mut self, _target: NodeId, node: &Node) -> Self::Network {
+        debug!("Building new Raft Cache heartbeat socket with target {node:?}");
+        // Unbounded for the same reason as the data connection: `Drop` signals shutdown with a
+        // `try_send`, which must never fail.
+        let (sender, rx) = flume::unbounded();
+        let task = tokio::task::spawn(Box::pin(Self::ws_handler_heartbeat(
+            self.node_id,
+            self.raft_type.clone(),
+            node.clone(),
+            self.tls_config.clone(),
+            self.secret_raft.clone(),
+            rx,
+            self.heartbeat_interval,
+            self.is_raft_stopped.clone(),
+        )));
+
+        NetworkConnectionStreaming {
+            node: node.clone(),
+            sender,
+            task: Some(task),
+        }
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -572,6 +557,31 @@ impl RaftNetworkFactory<TypeConfigSqlite> for NetworkStreaming {
             self.heartbeat_interval,
             self.is_raft_stopped.clone(),
             self.is_startup_finished.clone(),
+        )));
+
+        NetworkConnectionStreaming {
+            node: node.clone(),
+            sender,
+            task: Some(task),
+        }
+    }
+
+    /// The Cache group's heartbeat socket above, for the DB group.
+    #[tracing::instrument(level = "debug", skip_all)]
+    async fn new_heartbeat_client(&mut self, _target: NodeId, node: &Node) -> Self::Network {
+        debug!("Building new Raft DB heartbeat socket with target {node:?}");
+        // Unbounded for the same reason as the data connection: `Drop` signals shutdown with a
+        // `try_send`, which must never fail.
+        let (sender, rx) = flume::unbounded();
+        let task = tokio::task::spawn(Box::pin(Self::ws_handler_heartbeat(
+            self.node_id,
+            self.raft_type.clone(),
+            node.clone(),
+            self.tls_config.clone(),
+            self.secret_raft.clone(),
+            rx,
+            self.heartbeat_interval,
+            self.is_raft_stopped.clone(),
         )));
 
         NetworkConnectionStreaming {
@@ -769,6 +779,7 @@ impl NetworkStreaming {
                                     Some(AckTarget::Call(ack))
                                 }
                                 RaftRequest::StreamResponse(_) => None,
+
                                 RaftRequest::ReaderExit => {
                                     continue;
                                 }
@@ -820,42 +831,16 @@ impl NetworkStreaming {
                 debug!("Dropping a frame of the previous raft connection: {req:?}");
             }
 
-            // Watchdog: the buffer delivers in send order, so one answer that never arrives parks
-            // every answer behind it, and the replication behind those. Log the buffer when it
-            // stops shrinking.
-            let mut stall_tick = time::interval(Duration::from_secs(2));
-            let mut last_len = 0;
-
             loop {
                 let res = select! {
-                    res = rx_read.recv_async() => Some(res),
-                    res = rx.recv_async() => Some(res),
-                    _ = stall_tick.tick() => None,
-                };
 
-                let Some(res) = res else {
-                    let len = in_flight.len();
-                    if len > 0 && len == last_len {
-                        let (low, high) = in_flight.ids();
-                        warn!(
-                            "Raft {} connection to node {} stalled: {len} unanswered, ids \
-                             {low}..{high}, expected {}, {} answers parked, waiting for {}",
-                            raft_type.as_str(),
-                            node.id,
-                            in_flight.expected,
-                            in_flight.ready.len(),
-                            in_flight.kinds(),
-                        );
-                    }
-                    last_len = len;
-                    continue;
+                    res = rx_read.recv_async() => res,
+                    res = rx.recv_async() => res,
                 };
-
                 let req = match res {
                     Ok(r) => r,
                     Err(err) => {
                         error!("Client stream reader error: {}", err,);
-
                         if rx.is_disconnected() {
                             debug!("Raft tx dropped - exiting Stream Reader");
                             shutdown = true;
@@ -863,7 +848,6 @@ impl NetworkStreaming {
                         if rx_read.is_disconnected() {
                             debug!("Client Stream reader exited - initiating shutdown + reconnect");
                         }
-
                         break;
                     }
                 };
@@ -976,6 +960,190 @@ impl NetworkStreaming {
         debug!("Raft Client shut down, tx closed, exiting WsHandler");
     }
 
+    /// The socket of a peer's heartbeat worker: one task, one request at a time, answered inline.
+    ///
+    /// `Trigger::heartbeat()` reaches openraft's heartbeat worker, and the worker sends its ack
+    /// request over this socket, so the requests here are appends without entries. The task writes
+    /// one, reads its answer, and hands it to the caller that waits on it, which is the whole
+    /// protocol: no queue, no window of unanswered appends, no reorder buffer, no chunk split, the
+    /// payloads of this socket are small by construction.
+    #[allow(clippy::too_many_arguments)]
+    async fn ws_handler_heartbeat(
+        this_node: NodeId,
+        raft_type: RaftType,
+        node: Node,
+        tls_config: Option<Arc<rustls::ClientConfig>>,
+        secret: Vec<u8>,
+        rx: flume::Receiver<RaftRequest>,
+        heartbeat_interval: u64,
+        is_raft_stopped: Arc<AtomicBool>,
+    ) {
+        let path = format!("/stream/{}/heartbeat", raft_type.as_str());
+        let mut request_id = 0usize;
+
+        'outer: loop {
+            // A node starts stopped, and its endpoints reject a socket until startup is finished, so
+            // a stopped node has to keep polling this flag rather than leave on its first read.
+            if is_raft_stopped.load(Ordering::Relaxed) {
+                time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+
+            let Ok(mut socket) = web_socket_connect::try_connect(
+                this_node,
+                &node.addr_raft,
+                &path,
+                tls_config.clone(),
+                &secret,
+            )
+            .await
+            else {
+                debug!("Raft heartbeat socket to node {} is not open yet", node.id);
+                time::sleep(Duration::from_millis(heartbeat_interval)).await;
+                continue;
+            };
+
+            debug!("Raft heartbeat socket to node {} is open", node.id);
+
+            loop {
+                let Ok(req) = rx.recv_async().await else {
+                    break 'outer;
+                };
+
+                let (target, payload) = match req {
+                    #[cfg(feature = "sqlite")]
+                    RaftRequest::AppendDB((target, req)) => {
+                        (target, RaftStreamRequest::AppendDB((request_id, req)))
+                    }
+                    #[cfg(feature = "cache")]
+                    RaftRequest::AppendCache((target, req)) => {
+                        (target, RaftStreamRequest::AppendCache((request_id, req)))
+                    }
+
+                    RaftRequest::Shutdown => break 'outer,
+
+                    req => {
+                        warn!(
+                            "Raft heartbeat socket got a request that is not a heartbeat: {req:?}"
+                        );
+                        Self::fail_heartbeat_request(
+                            req,
+                            "the heartbeat socket carries heartbeats only",
+                        );
+                        continue;
+                    }
+                };
+
+                let id = request_id;
+                request_id += 1;
+
+                let write = socket.write_frame(Frame::binary(Payload::from(serialize_serde(
+                    &WireEnvelope::Message(payload),
+                ))));
+                if write.await.is_err() {
+                    target.fail(Error::Connect(
+                        "the peer stopped reading the heartbeat".into(),
+                    ));
+                    break;
+                }
+
+                let Ok(frame) = socket.read_frame().await else {
+                    target.fail(Error::Connect(
+                        "the peer did not answer the heartbeat".into(),
+                    ));
+                    break;
+                };
+
+                // The answer of the request just sent, on a socket that carries one at a time.
+                let mut chunks = ChunkAssembler::new();
+                let Some(answer) = Self::decode_answer(&mut chunks, &frame) else {
+                    target.fail(Error::Connect(
+                        "the peer answered the heartbeat with nothing".into(),
+                    ));
+                    break;
+                };
+                if answer.request_id != id {
+                    target.fail(Error::Connect(format!(
+                        "the peer answered heartbeat request {id} with {}",
+                        answer.request_id
+                    )));
+                    continue;
+                }
+                target.deliver(answer.payload);
+            }
+
+            warn!("Raft heartbeat socket to node {} is gone", node.id);
+            time::sleep(Duration::from_millis(heartbeat_interval)).await;
+        }
+    }
+
+    /// The caller of a request the heartbeat socket cannot deliver.
+    fn fail_heartbeat_request(req: RaftRequest, msg: &str) {
+        let target = match req {
+            #[cfg(feature = "sqlite")]
+            RaftRequest::AppendDB((target, _)) => Some(target),
+            #[cfg(feature = "sqlite")]
+            RaftRequest::VoteDB((ack, _))
+            | RaftRequest::SnapshotDB((ack, _))
+            | RaftRequest::TransferLeaderDB((ack, _)) => Some(AckTarget::Call(ack)),
+
+            #[cfg(feature = "cache")]
+            RaftRequest::AppendCache((target, _)) => Some(target),
+            #[cfg(feature = "cache")]
+            RaftRequest::VoteCache((ack, _))
+            | RaftRequest::SnapshotCache((ack, _))
+            | RaftRequest::TransferLeaderCache((ack, _)) => Some(AckTarget::Call(ack)),
+
+            RaftRequest::StreamResponse(_) | RaftRequest::ReaderExit => None,
+            RaftRequest::Shutdown => None,
+        };
+
+        if let Some(target) = target {
+            target.fail(Error::Connect(msg.to_string()));
+        }
+    }
+
+    /// One response frame of a peer into its answer, chunks assembled.
+    ///
+    /// `None` when the frame carries no answer: a control frame, a chunk still missing its pieces,
+    /// or a payload that does not decode. `Err` is the connection ending, which a caller answers by
+    /// reconnecting.
+    fn decode_answer(chunks: &mut ChunkAssembler, frame: &Frame) -> Option<RaftStreamResponse> {
+        match frame.opcode {
+            OpCode::Continuation | OpCode::Text | OpCode::Ping | OpCode::Pong | OpCode::Close => {
+                None
+            }
+            OpCode::Binary => {
+                let bytes = &*frame.payload;
+                match deserialize_serde::<WireEnvelope<RaftStreamResponse>>(bytes) {
+                    Ok(WireEnvelope::Message(payload)) => Some(payload),
+                    // A peer sends a big response in pieces, and only the assembled one goes on
+                    // to openraft.
+                    Ok(WireEnvelope::Chunk(chunk)) => {
+                        let bytes = chunks.take(&chunk)?;
+                        match deserialize_serde::<WireEnvelope<RaftStreamResponse>>(&bytes) {
+                            Ok(WireEnvelope::Message(payload)) => Some(payload),
+                            Ok(WireEnvelope::Chunk(_)) => {
+                                error!("A reassembled response carries chunks again");
+                                None
+                            }
+                            Err(err) => {
+                                error!("Error deserializing a reassembled response: {err:?}");
+                                None
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        // corrupt frame from a cluster member: drop the connection instead of
+                        // panicking the raft client task
+                        error!("Error deserializing raft response from member: {err:?}");
+                        None
+                    }
+                }
+            }
+        }
+    }
+
     async fn stream_reader(
         mut read: FragmentCollectorRead<ReadHalf<TokioIo<Upgraded>>>,
         tx: flume::Sender<RaftRequest>,
@@ -986,7 +1154,6 @@ impl NetworkStreaming {
         loop {
             let frame = match read
                 .read_frame(&mut |frame| async move {
-                    // TODO obligated sends should be auto ping / pong / close ? -> verify!
                     debug!(
                         "Received obligated send in stream client: OpCode: {:?}: {:?}",
                         frame.opcode.clone(),
@@ -1004,46 +1171,18 @@ impl NetworkStreaming {
                     break;
                 }
             };
-            match frame.opcode {
-                OpCode::Continuation | OpCode::Text | OpCode::Ping | OpCode::Pong => {}
-                OpCode::Binary => {
-                    let bytes = &*frame.payload;
-                    let payload = match deserialize_serde::<WireEnvelope<RaftStreamResponse>>(bytes)
-                    {
-                        Ok(WireEnvelope::Message(payload)) => payload,
-                        // A peer sends a big response in pieces, and only the assembled one goes on
-                        // to openraft.
-                        Ok(WireEnvelope::Chunk(chunk)) => {
-                            let Some(bytes) = chunks.take(&chunk) else {
-                                continue;
-                            };
-                            match deserialize_serde::<WireEnvelope<RaftStreamResponse>>(&bytes) {
-                                Ok(WireEnvelope::Message(payload)) => payload,
-                                Ok(WireEnvelope::Chunk(_)) => {
-                                    error!("A reassembled response carries chunks again");
-                                    break;
-                                }
-                                Err(err) => {
-                                    error!("Error deserializing a reassembled response: {err:?}");
-                                    break;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            // corrupt frame from a cluster member: drop the connection instead
-                            // of panicking the raft client task
-                            error!("Error deserializing raft response from member: {err:?}");
-                            break;
-                        }
-                    };
-                    if let Err(err) = tx.send_async(RaftRequest::StreamResponse(payload)).await {
-                        error!(
-                            "Error sending Response to Raft client stream manager: {:?}",
-                            err
-                        );
-                    }
+            let Some(payload) = Self::decode_answer(&mut chunks, &frame) else {
+                if frame.opcode == OpCode::Close {
+                    break;
                 }
-                OpCode::Close => break,
+                continue;
+            };
+
+            if let Err(err) = tx.send_async(RaftRequest::StreamResponse(payload)).await {
+                error!(
+                    "Error sending Response to Raft client stream manager: {:?}",
+                    err
+                );
             }
         }
 
@@ -1190,9 +1329,10 @@ impl NetworkConnectionStreaming {
     /// polled, and the answers of the session come back on their own channel in request order, each
     /// carrying the log range of the request it answers.
     ///
-    /// The session never has more than `MAX_INFLIGHT_APPENDS` requests on the socket at once: when
-    /// the window is full it takes answers only, which is the backpressure openraft leaves to the
-    /// transport.
+    /// The session never has more than `MAX_INFLIGHT_APPENDS` data appends on the socket at once:
+    /// when the window is full it takes answers only, which is the backpressure openraft leaves to
+    /// the transport, and an append that arrives with the window full waits for a slot. The requests
+    /// of a session keep their send order, which is what openraft takes back from a stream.
     #[cfg(not(feature = "sequential-raft-network"))]
     fn append_stream<'s, S, W>(&self, input: S) -> BoxFuture<'s, OpenAppendStream<'s, W::Config>>
     where
