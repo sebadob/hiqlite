@@ -178,6 +178,58 @@ const _: () = assert!(
         == align_of::<WireMetrics>()
 );
 
+/// Bytes of payload per message chunk on the Raft socket: the snapshot chunks, and the pieces of a
+/// message that is too big to travel as one. The WebSocket reader refuses a message at 64 MiB, and a
+/// message anywhere near that is a stall on both ends already, so nothing bigger than this leaves a
+/// writer as a single frame.
+pub(crate) const WIRE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// One chunk of a message that is too big for a single socket message.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WireChunk {
+    /// Groups the chunks of one message: the id of the request or response they rebuild.
+    pub group: usize,
+    /// Position of this chunk in the message, starting at zero.
+    pub seq: u32,
+    /// The end of the message. Only then is it handed on.
+    pub last: bool,
+    pub data: Vec<u8>,
+}
+
+/// What travels on the Raft socket in one message: a whole request towards a peer, a whole response
+/// back, or one chunk of a message that is too big for a single frame. A receiver reassembles the
+/// chunks and only then hands the message to openraft.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum WireEnvelope<T> {
+    Message(T),
+    Chunk(WireChunk),
+}
+
+/// Puts back together the messages a peer sent as `WireEnvelope::Chunk` pieces.
+pub(crate) struct ChunkAssembler {
+    parts: rustc_hash::FxHashMap<usize, Vec<u8>>,
+}
+
+impl ChunkAssembler {
+    fn new() -> Self {
+        Self {
+            parts: rustc_hash::FxHashMap::default(),
+        }
+    }
+
+    /// Add one chunk, and return the finished message when its last chunk arrives. The chunks of a
+    /// message come from one writer over one socket, so they arrive in order.
+    fn take(&mut self, chunk: &WireChunk) -> Option<Vec<u8>> {
+        let entry = self.parts.entry(chunk.group).or_default();
+        entry.extend_from_slice(&chunk.data);
+        if chunk.last {
+            self.parts.remove(&chunk.group)
+        } else {
+            None
+        }
+    }
+}
+
 /// The name of the header that carries a node's API secret.
 ///
 /// The value is always a bearer token:

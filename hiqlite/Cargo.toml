@@ -67,23 +67,14 @@ aws_lc_rs = [
   "rustls/prefer-post-quantum",
   "tokio-rustls/aws_lc_rs",
 ]
-ring = [
-  "cryptr?/ring",
-  "rcgen/ring",
-  "rustls/ring",
-  "tokio-rustls/ring",
-]
-fips = [
-  "aws_lc_rs",
-  "rcgen/fips",
-  "rustls/fips",
-  "tokio-rustls/fips",
-]
+ring = ["cryptr?/ring", "rcgen/ring", "rustls/ring", "tokio-rustls/ring"]
+fips = ["aws_lc_rs", "rcgen/fips", "rustls/fips", "tokio-rustls/fips"]
 
 auto-heal = ["hiqlite-wal/auto-heal"]
-# Opt-in: pipeline the leader's AppendEntries stream onto its connection. Off by default, which
-# leaves openraft's own sequential `stream_append` in place.
-experimental-network = []
+# Opt-out: use openraft's own sequential `stream_append` for the leader's AppendEntries stream.
+# This flag only exists to to compare against the sequential form. The concurrent network is always
+# faster over a real network with latency.
+sequential-raft-network = []
 # Testing only: stall a Raft WebSocket after each batch of answers so a run has a LAN-like latency
 # instead of a localhost one.
 __mimic_network_latency = []
@@ -157,11 +148,7 @@ server = [
 shutdown-handle = ["dep:ctrlc"]
 # Opt-in: run the compile-time checks of `sql!()`, `sql_map!()` and `sql_batch!()` in release
 # builds as well. Debug builds always check; without this a release build is untouched by them.
-sql-check-release = [
-  "macros",
-  "sqlite",
-  "hiqlite-derive/sql-check-release",
-]
+sql-check-release = ["macros", "sqlite", "hiqlite-derive/sql-check-release"]
 sqlite = [
   "__cluster",
   "dep:hex",

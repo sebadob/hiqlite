@@ -57,6 +57,34 @@ higher it is, the longer snapshots and logs purging will take when it happens.
 
 The biggest gains can be made when you can batch inserts into transactions, as you can see from executing the benchmark.
 
+## Concurrent Replication Requests
+
+The Raft transport is pipelined. A replication stream may keep several requests on its connection to a peer before
+it waits for answers, and `HIQLITE_MAX_INFLIGHT_APPENDS` sets that window. The default is `8`, and the value is read
+once at process start, so set it in the environment before you launch. It applies to each peer connection on its
+own, and the unary RPCs of a group ride the same connection as its stream.
+
+```bash
+HIQLITE_MAX_INFLIGHT_APPENDS=16 cargo run --release -- cluster -c 128 -r 1000000
+```
+
+The value is a trade against your network, not a throughput dial. Every request inside the window is a request that
+does not wait for an answer, so a slower network wants a bigger window: more requests in flight cover the round
+trip, and the bandwidth stays used while a single round trip takes longer. A fast local network wants a small one,
+because answers come back quickly, and a big window only moves work into the reorder buffer of the leader and
+delays the heartbeats that ride the same connection.
+
+The numbers are in `MEASUREMENTS.md`. On this machine, with no added latency, window `1` is the fastest of the
+values we swept. With a 50 µs stall per direction, which the `__mimic_network_latency` feature puts on every Raft
+socket write, window `8` is the peak and `16` and `32` collapse:
+
+```bash
+cargo run --release --features hiqlite/__mimic_network_latency -- cluster -c 128 -r 1000000
+```
+
+We keep `8` as the default. It is the value that behaves in both setups, and a real slow network is not measured
+yet.
+
 ## Rate-Limiting
 
 Hiqlite comes with rate-limiting for all Raft-write actions. This means things like cache PUTs or `.execute*` calls,

@@ -26,7 +26,6 @@ hiqlite = { path = "../../hiqlite", features = [
   "listen_notify",
   "macros",
   "shutdown-handle",
-  "experimental-network",
 ] }
 
 chrono = "0.4.38"

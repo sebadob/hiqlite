@@ -50,6 +50,10 @@ only ever called from that type's methods - is an associated function of that `i
 hide behavior from everyone who reads the type. A helper with no owner type, one that serves a
 module, stays a free function.
 
+**Pre-existing lints are fair game:** if clippy fires while you work on a file, fix it, even when the
+line that fires is not yours. A clean `just clippy` is a property of the tree and not of your commit,
+and a warning you walk past is one the next person has to step over as well.
+
 **MUST FOLLOW - never `#[allow(...)]` a lint because you can:** change the code so the lint does not
 fire. Take `&str` where a closure can hand a `String` over, split a function whose "unnecessary"
 `Result` only exists to match a shared function-pointer type, return what the caller wants. An allow

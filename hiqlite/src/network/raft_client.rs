@@ -3,23 +3,28 @@ use crate::NodeId;
 use crate::app_state::RaftType;
 use crate::helpers::{deserialize_serde, serialize_serde};
 use crate::network::raft_server::{
-    RaftStreamRequest, RaftStreamResponse, RaftStreamResponsePayload, SnapshotWireRequest,
+    RaftStreamRequest, RaftStreamResponse, RaftStreamResponsePayload, RequestKind,
+    SnapshotWireRequest,
 };
-use crate::network::{WireSnapshotMeta, WireVote, WriteQueue, web_socket_connect};
+use crate::network::{
+    ChunkAssembler, WIRE_CHUNK_BYTES, WireChunk, WireEnvelope, WireSnapshotMeta, WireVote,
+    WriteQueue, web_socket_connect,
+};
 use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, Payload, WebSocketWrite};
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 use futures_util::Stream;
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 use futures_util::StreamExt;
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 use futures_util::stream;
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use openraft::errors::RPCError;
 use openraft::errors::Unreachable;
+use std::fmt::Write;
 use std::future::Future;
 use std::sync::Arc;
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -38,7 +43,7 @@ use crate::store::state_machine::sqlite::TypeConfigSqlite;
 
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use crate::Error;
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use openraft::base::{BoxFuture, BoxStream};
 #[cfg(any(feature = "cache", feature = "sqlite"))]
@@ -56,16 +61,13 @@ use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, AppendResult, SnapshotResponse,
     TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
 };
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use openraft::type_config::alias::LogIdOf;
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use openraft::type_config::alias::{SnapshotOf, VoteOf};
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use openraft::{OptionalSend, RaftTypeConfig};
-
-#[cfg(any(feature = "cache", feature = "sqlite"))]
-const SNAPSHOT_CHUNK_SIZE_FALLBACK: usize = 4 * 1024 * 1024;
 
 /// The answer of one group's `AppendEntries` RPC, as it travels back over the wire.
 type AppendAnswer<C> = Result<AppendEntriesResponse<C>, RaftError<C>>;
@@ -74,21 +76,21 @@ type AppendAnswer<C> = Result<AppendEntriesResponse<C>, RaftError<C>>;
 type Ack = oneshot::Sender<Result<RaftStreamResponsePayload, Error>>;
 
 /// The boxed answer stream openraft's `stream_append` expects from a transport.
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 type AppendStream<'s, C> = BoxStream<'s, Result<AppendResult<C>, RPCError<C>>>;
 
 /// What opening that stream answers: the stream itself, or the reason it never opened.
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 type OpenAppendStream<'s, C> = Result<AppendStream<'s, C>, RPCError<C>>;
 
 /// One answer of a replication stream, and whether it acknowledges the whole request it answers.
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 type StreamAnswerOf<C> = (Result<AppendResult<C>, RPCError<C>>, bool);
 
 /// The answer of one request of a replication stream, together with the log range the request
 /// carried. The range travels with the answer because openraft's acknowledgement is the range's end,
 /// and the stream pairs nothing: the connection hands the answers over in request order.
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 pub(crate) struct StreamAnswer<C: RaftTypeConfig> {
     payload: Result<RaftStreamResponsePayload, Error>,
     prev_log_id: Option<LogIdOf<C>>,
@@ -96,14 +98,14 @@ pub(crate) struct StreamAnswer<C: RaftTypeConfig> {
 }
 
 /// The answer channel of one replication stream, plus the log range of the request it belongs to.
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 pub(crate) struct StreamAck<C: RaftTypeConfig> {
     sender: flume::Sender<StreamAnswer<C>>,
     prev_log_id: Option<LogIdOf<C>>,
     last_log_id: Option<LogIdOf<C>>,
 }
 
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 impl<C: RaftTypeConfig> StreamAck<C> {
     /// Hand over the answer of the request this ack belongs to.
     #[inline]
@@ -123,11 +125,11 @@ pub(crate) enum AckTarget {
     /// A single RPC caller waiting for exactly this answer.
     Call(Ack),
     /// The replication stream that sent this `AppendEntries` to the DB group.
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     #[cfg(feature = "sqlite")]
     AppendDb(StreamAck<TypeConfigSqlite>),
     /// The replication stream that sent this `AppendEntries` to the cache group.
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     #[cfg(feature = "cache")]
     AppendCache(StreamAck<TypeConfigCache>),
 }
@@ -138,10 +140,10 @@ impl std::fmt::Debug for AckTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Call(_) => f.write_str("ack caller"),
-            #[cfg(feature = "experimental-network")]
+            #[cfg(not(feature = "sequential-raft-network"))]
             #[cfg(feature = "sqlite")]
             Self::AppendDb(_) => f.write_str("ack append stream"),
-            #[cfg(feature = "experimental-network")]
+            #[cfg(not(feature = "sequential-raft-network"))]
             #[cfg(feature = "cache")]
             Self::AppendCache(_) => f.write_str("ack append stream"),
         }
@@ -155,10 +157,10 @@ impl AckTarget {
     fn deliver(self, payload: RaftStreamResponsePayload) -> bool {
         match self {
             AckTarget::Call(ack) => ack.send(Ok(payload)).is_ok(),
-            #[cfg(feature = "experimental-network")]
+            #[cfg(not(feature = "sequential-raft-network"))]
             #[cfg(feature = "sqlite")]
             AckTarget::AppendDb(ack) => ack.answer(Ok(payload)),
-            #[cfg(feature = "experimental-network")]
+            #[cfg(not(feature = "sequential-raft-network"))]
             #[cfg(feature = "cache")]
             AckTarget::AppendCache(ack) => ack.answer(Ok(payload)),
         }
@@ -171,12 +173,12 @@ impl AckTarget {
             AckTarget::Call(ack) => {
                 let _ = ack.send(Err(err));
             }
-            #[cfg(feature = "experimental-network")]
+            #[cfg(not(feature = "sequential-raft-network"))]
             #[cfg(feature = "sqlite")]
             AckTarget::AppendDb(ack) => {
                 let _ = ack.answer(Err(err));
             }
-            #[cfg(feature = "experimental-network")]
+            #[cfg(not(feature = "sequential-raft-network"))]
             #[cfg(feature = "cache")]
             AckTarget::AppendCache(ack) => {
                 let _ = ack.answer(Err(err));
@@ -202,13 +204,18 @@ const INFLIGHT_CAPACITY: usize = 16;
 /// of the leader's heartbeats, which are stream requests of their own.
 ///
 /// `HIQLITE_MAX_INFLIGHT_APPENDS` overrides the window for measurements.
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 static MAX_INFLIGHT_APPENDS: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("HIQLITE_MAX_INFLIGHT_APPENDS")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(8)
 });
+
+/// Names a stall report prints from the reorder buffer, and the string capacity that fits them.
+/// The longest kind name is `TransferLeaderCache` at 19 bytes, plus its space.
+const KINDS_LOG_NAMES: usize = 8;
+const KINDS_LOG_CAPACITY: usize = KINDS_LOG_NAMES * 20;
 
 /// The reorder buffer of one connection.
 ///
@@ -226,6 +233,9 @@ struct InFlight {
     targets: rustc_hash::FxHashMap<usize, AckTarget>,
     /// Answered, not delivered.
     ready: rustc_hash::FxHashMap<usize, RaftStreamResponsePayload>,
+    /// The request kind of every id in here as its `u8` code, so a stall can name what it waits
+    /// for without keeping a name per request.
+    kinds: rustc_hash::FxHashMap<usize, u8>,
 }
 
 impl InFlight {
@@ -242,17 +252,19 @@ impl InFlight {
             expected: 0,
             targets: Self::map(),
             ready: Self::map(),
+            kinds: Self::map(),
         }
     }
 
     /// Register a request that goes onto the socket. The id is the connection's own send counter, so
     /// a queue that has just emptied starts expecting this one.
     #[inline]
-    fn push(&mut self, id: usize, target: AckTarget) {
+    fn push(&mut self, id: usize, target: AckTarget, kind: RequestKind) {
         if self.targets.is_empty() {
             self.expected = id;
         }
         self.targets.insert(id, target);
+        self.kinds.insert(id, kind as u8);
     }
 
     /// Deliver one answer, together with everything that had queued up behind it. `false` for an id
@@ -270,6 +282,7 @@ impl InFlight {
                 .targets
                 .remove(&self.expected)
                 .expect("an answer in the reorder buffer always has the target it was sent with");
+            self.kinds.remove(&self.expected);
             self.expected += 1;
             if !target.deliver(payload) {
                 error!("sending back stream response from raft server");
@@ -284,6 +297,17 @@ impl InFlight {
         self.targets.len()
     }
 
+    /// The lowest and highest id the buffer waits for, `(0, 0)` when it waits for nothing.
+    fn ids(&self) -> (usize, usize) {
+        let mut low = usize::MAX;
+        let mut high = 0;
+        for id in self.targets.keys() {
+            low = low.min(*id);
+            high = high.max(*id);
+        }
+        (low.min(high), high)
+    }
+
     fn is_empty(&self) -> bool {
         self.targets.is_empty()
     }
@@ -296,6 +320,31 @@ impl InFlight {
             target.fail(Error::Connect(err.into()));
         }
         self.ready.clear();
+        self.kinds.clear();
+    }
+
+    /// The kinds the buffer waits for, lowest ids first, at most `KINDS_LOG_NAMES` of them.
+    ///
+    /// A code this build does not compile prints a `?`, which is the honest answer for a code that
+    /// came from a build with a feature this one does not have.
+    fn kinds(&self) -> String {
+        let mut ids: Vec<usize> = self.targets.keys().copied().collect();
+        ids.sort_unstable();
+        let mut out = String::with_capacity(KINDS_LOG_CAPACITY);
+        for id in ids.into_iter().take(KINDS_LOG_NAMES) {
+            match self
+                .kinds
+                .get(&id)
+                .copied()
+                .and_then(RequestKind::from_code)
+            {
+                Some(kind) => {
+                    let _ = write!(out, "{kind:?} ");
+                }
+                None => out.push_str("? "),
+            }
+        }
+        out
     }
 }
 
@@ -313,7 +362,7 @@ pub(crate) trait AppendWire: Copy + 'static {
     fn request(ack: AckTarget, req: AppendEntriesRequest<Self::Config>) -> RaftRequest;
 
     /// Wraps the answer channel of a replication stream and the log range of one of its requests.
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     fn stream_ack(
         sender: flume::Sender<StreamAnswer<Self::Config>>,
         prev_log_id: Option<LogIdOf<Self::Config>>,
@@ -337,7 +386,7 @@ impl AppendWire for AppendDb {
         RaftRequest::AppendDB((ack, req))
     }
 
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     #[inline]
     fn stream_ack(
         sender: flume::Sender<StreamAnswer<Self::Config>>,
@@ -373,7 +422,7 @@ impl AppendWire for AppendCache {
         RaftRequest::AppendCache((ack, req))
     }
 
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     #[inline]
     fn stream_ack(
         sender: flume::Sender<StreamAnswer<Self::Config>>,
@@ -408,19 +457,33 @@ impl AppendWire for AppendCache {
 /// application's call, so this is the loud marker that one got away too big.
 pub(crate) const WARN_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
-/// Warns when a serialized Raft request is over `WARN_REQUEST_BYTES`. The writer has the bytes in
-/// hand already, so this measures the request exactly as it goes onto the socket, at no cost.
+/// Warns when a serialized Raft request is over `WARN_REQUEST_BYTES`, and shows what the payload is
+/// made of. Only the over-budget path pays for measuring.
 #[inline]
-fn warn_if_request_is_huge(bytes: usize) {
+fn warn_if_request_is_huge(req: &RaftStreamRequest, id: usize) {
+    let bytes = serialize_serde(req).len();
     if bytes > WARN_REQUEST_BYTES {
+        let mut sizes = req.entry_sizes();
+        sizes.sort_unstable();
+        sizes.reverse();
+        let top: Vec<usize> = sizes.into_iter().take(3).collect();
+        let entries = req.append_entries();
         warn!(
             r"
-    Raft request is {} bytes, over the {} byte budget: it travels the network as a single
-    message, the follower has to collect and decode it as a single message, and everything
-    else on this connection queues up behind it. Split the payload in the application.
-    This may work, but it can trigger Raft issues on slower networks.
+    Raft request {:?} (id {}) carries {} entries and is {} bytes, over the {} byte budget: it
+    travels the network as a single message, the follower has to collect and decode it as a
+    single message, and everything else on this connection queues up behind it. Split the
+    payload in the application. This may work, but it can trigger Raft issues on slower
+    networks. Largest entries: {:?}
+    Sample of the payload: {}
             ",
-            bytes, WARN_REQUEST_BYTES,
+            req.kind(),
+            id,
+            entries,
+            bytes,
+            WARN_REQUEST_BYTES,
+            top,
+            req.entry_sample(),
         );
     }
 }
@@ -568,7 +631,9 @@ pub(crate) enum RaftRequest {
 
 #[derive(Debug)]
 enum WritePayload {
-    Payload(Vec<u8>),
+    /// Serialized [`WireEnvelope`] for the socket, with the id of the request it carries. The id is
+    /// what the pieces of an oversized message are tagged with.
+    Payload(usize, Vec<u8>),
     Close,
 }
 
@@ -603,7 +668,7 @@ impl NetworkStreaming {
     /// The transport this build compiles in, logged when a connection to a peer opens, so a run
     /// says out loud which networking it exercised.
     fn log_stream_mode(raft_type: &RaftType, node: &Node) {
-        let mode = if cfg!(feature = "experimental-network") {
+        let mode = if cfg!(not(feature = "sequential-raft-network")) {
             "pipelined"
         } else {
             "sequential"
@@ -723,10 +788,7 @@ impl NetworkStreaming {
             // the socket writer before it routes the next request, and an answer arriving behind
             // that wait would stall the stream that is waiting for it, so both carry the full
             // pipeline. Their size is bounded by openraft's own replication buffers, not by here.
-            // The writer drains `control` before `data`, which is what keeps a heartbeat from being
-            // queued behind the append window.
-            let (tx_write_data, rx_write_data) = flume::unbounded();
-            let (tx_write_control, rx_write_control) = flume::unbounded();
+            let (tx_write, rx_write) = flume::unbounded();
             let (tx_read, rx_read) = flume::unbounded();
 
             // TODO splitting needs `unstable-split` feature right now but is about to be stabilized soon
@@ -738,11 +800,8 @@ impl NetworkStreaming {
             // aborts below, and these must then cancel and not detach.
             let handle_read =
                 AbortOnDrop(task::spawn(Box::pin(Self::stream_reader(read, tx_read))));
-            let handle_write = AbortOnDrop(task::spawn(Box::pin(Self::stream_writer(
-                write,
-                rx_write_control,
-                rx_write_data,
-            ))));
+            let handle_write =
+                AbortOnDrop(task::spawn(Box::pin(Self::stream_writer(write, rx_write))));
 
             // Frames the previous connection's reader had already queued belong to requests that
             // path failed when it broke the connection. Drop them rather than matching them
@@ -752,10 +811,35 @@ impl NetworkStreaming {
                 debug!("Dropping a frame of the previous raft connection: {req:?}");
             }
 
+            // Watchdog: the buffer delivers in send order, so one answer that never arrives parks
+            // every answer behind it, and the replication behind those. Log the buffer when it
+            // stops shrinking.
+            let mut stall_tick = time::interval(Duration::from_secs(2));
+            let mut last_len = 0;
+
             loop {
                 let res = select! {
-                    res = rx_read.recv_async() => res,
-                    res = rx.recv_async() => res,
+                    res = rx_read.recv_async() => Some(res),
+                    res = rx.recv_async() => Some(res),
+                    _ = stall_tick.tick() => None,
+                };
+
+                let Some(res) = res else {
+                    let len = in_flight.len();
+                    if len > 0 && len == last_len {
+                        let (low, high) = in_flight.ids();
+                        warn!(
+                            "Raft {} connection to node {} stalled: {len} unanswered, ids \
+                             {low}..{high}, expected {}, {} answers parked, waiting for {}",
+                            raft_type.as_str(),
+                            node.id,
+                            in_flight.expected,
+                            in_flight.ready.len(),
+                            in_flight.kinds(),
+                        );
+                    }
+                    last_len = len;
+                    continue;
                 };
 
                 let req = match res {
@@ -843,29 +927,26 @@ impl NetworkStreaming {
                 };
 
                 if let Some((target, payload)) = stream_req {
-                    let bytes = serialize_serde(&payload);
-                    warn_if_request_is_huge(bytes.len());
+                    warn_if_request_is_huge(&payload, request_id);
+                    let kind = payload.kind();
 
-                    let tx_write = if payload.is_control() {
-                        &tx_write_control
-                    } else {
-                        &tx_write_data
-                    };
-                    if let Err(err) = tx_write.send_async(WritePayload::Payload(bytes)).await {
+                    let bytes = serialize_serde(&WireEnvelope::Message(payload));
+                    if let Err(err) = tx_write
+                        .send_async(WritePayload::Payload(request_id, bytes))
+                        .await
+                    {
                         target.fail(Error::Connect(format!(
                             "Error sending Write Request to WebSocket writer: {err}"
                         )));
                         break;
                     }
 
-                    in_flight.push(request_id, target);
+                    in_flight.push(request_id, target, kind);
                     request_id += 1;
                 }
             }
 
-            let _ = tx_write_control
-                .send_async(WritePayload::Close)
-                .await;
+            let _ = tx_write.send_async(WritePayload::Close).await;
 
             // A response for a request sent on the dead socket can never arrive on the next one:
             // the server answers every request on the connection it received it on.
@@ -890,24 +971,55 @@ impl NetworkStreaming {
         mut read: FragmentCollectorRead<ReadHalf<TokioIo<Upgraded>>>,
         tx: flume::Sender<RaftRequest>,
     ) {
-        while let Ok(frame) = read
-            .read_frame(&mut |frame| async move {
-                // TODO obligated sends should be auto ping / pong / close ? -> verify!
-                debug!(
-                    "Received obligated send in stream client: OpCode: {:?}: {:?}",
-                    frame.opcode.clone(),
-                    frame.payload
-                );
-                Ok::<(), Error>(())
-            })
-            .await
-        {
+        // A peer sends a response that is bigger than one chunk in pieces, which are assembled here.
+        let mut chunks = ChunkAssembler::new();
+
+        loop {
+            let frame = match read
+                .read_frame(&mut |frame| async move {
+                    // TODO obligated sends should be auto ping / pong / close ? -> verify!
+                    debug!(
+                        "Received obligated send in stream client: OpCode: {:?}: {:?}",
+                        frame.opcode.clone(),
+                        frame.payload
+                    );
+                    Ok::<(), Error>(())
+                })
+                .await
+            {
+                Ok(frame) => frame,
+                // The same silent exit as on the server side: a read error used to end the reader
+                // with no log, so a refused oversized message left nothing behind.
+                Err(err) => {
+                    error!("Raft client stream read error: {err:?} - the reader stops");
+                    break;
+                }
+            };
             match frame.opcode {
                 OpCode::Continuation | OpCode::Text | OpCode::Ping | OpCode::Pong => {}
                 OpCode::Binary => {
                     let bytes = &*frame.payload;
-                    let payload = match deserialize_serde::<RaftStreamResponse>(bytes) {
-                        Ok(payload) => payload,
+                    let payload = match deserialize_serde::<WireEnvelope<RaftStreamResponse>>(bytes)
+                    {
+                        Ok(WireEnvelope::Message(payload)) => payload,
+                        // A peer sends a big response in pieces, and only the assembled one goes on
+                        // to openraft.
+                        Ok(WireEnvelope::Chunk(chunk)) => {
+                            let Some(bytes) = chunks.take(&chunk) else {
+                                continue;
+                            };
+                            match deserialize_serde::<WireEnvelope<RaftStreamResponse>>(&bytes) {
+                                Ok(WireEnvelope::Message(payload)) => payload,
+                                Ok(WireEnvelope::Chunk(_)) => {
+                                    error!("A reassembled response carries chunks again");
+                                    break;
+                                }
+                                Err(err) => {
+                                    error!("Error deserializing a reassembled response: {err:?}");
+                                    break;
+                                }
+                            }
+                        }
                         Err(err) => {
                             // corrupt frame from a cluster member: drop the connection instead
                             // of panicking the raft client task
@@ -932,37 +1044,46 @@ impl NetworkStreaming {
 
     async fn stream_writer(
         mut write: WebSocketWrite<WriteHalf<TokioIo<Upgraded>>>,
-        control: flume::Receiver<WritePayload>,
-        data: flume::Receiver<WritePayload>,
+        rx: flume::Receiver<WritePayload>,
     ) {
-        // The control plane is drained first, so an append window on this socket never delays a
-        // heartbeat. A closed lane stops being polled, and the writer exits once both are closed.
-        let mut control = WriteQueue::new(&control);
-        let mut data = WriteQueue::new(&data);
-        let (mut control_open, mut data_open) = (true, true);
+        let mut queue = WriteQueue::new(&rx);
 
-        loop {
-            let msg = select! {
-                biased;
-                msg = control.next(), if control_open => {
-                    control_open = msg.is_some();
-                    msg
-                }
-                msg = data.next(), if data_open => {
-                    data_open = msg.is_some();
-                    msg
-                }
-                else => None,
-            };
-            let Some(payload) = msg else {
-                break;
-            };
-
+        while let Some(payload) = queue.next().await {
             match payload {
-                WritePayload::Payload(bytes) => {
-                    let frame = Frame::binary(Payload::from(bytes));
-                    if let Err(err) = write.write_frame(frame).await {
-                        error!("Client Stream error: {:?}", err);
+                WritePayload::Payload(id, bytes) => {
+                    // Over one chunk of payload the message goes out in pieces, which the peer
+                    // reassembles before it hands the request to openraft. A single frame of a few
+                    // hundred MB is refused by the WebSocket reader outright.
+                    if bytes.len() <= WIRE_CHUNK_BYTES {
+                        let frame = Frame::binary(Payload::from(bytes));
+                        if let Err(err) = write.write_frame(frame).await {
+                            error!("Client Stream error: {:?}", err);
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let last = bytes.len().div_ceil(WIRE_CHUNK_BYTES);
+                    warn!(
+                        "Raft request {id} is {} bytes, sending it as {last} chunks",
+                        bytes.len()
+                    );
+                    let mut broken = false;
+                    for (seq, data) in bytes.chunks(WIRE_CHUNK_BYTES).enumerate() {
+                        let env = WireEnvelope::<RaftStreamRequest>::Chunk(WireChunk {
+                            group: id,
+                            seq: seq as u32,
+                            last: seq + 1 == last,
+                            data: data.to_vec(),
+                        });
+                        let frame = Frame::binary(Payload::from(serialize_serde(&env)));
+                        if let Err(err) = write.write_frame(frame).await {
+                            error!("Client Stream error: {:?}", err);
+                            broken = true;
+                            break;
+                        }
+                    }
+                    if broken {
                         break;
                     }
                 }
@@ -1063,7 +1184,7 @@ impl NetworkConnectionStreaming {
     /// The session never has more than `MAX_INFLIGHT_APPENDS` requests on the socket at once: when
     /// the window is full it takes answers only, which is the backpressure openraft leaves to the
     /// transport.
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     fn append_stream<'s, S, W>(&self, input: S) -> BoxFuture<'s, OpenAppendStream<'s, W::Config>>
     where
         S: Stream<Item = AppendEntriesRequest<W::Config>> + OptionalSend + Unpin + 'static,
@@ -1119,7 +1240,7 @@ impl NetworkConnectionStreaming {
 
     /// One answer of a replication stream as openraft wants it, and whether it acknowledges the
     /// whole request it answers.
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     fn stream_answer<W>(answer: StreamAnswer<W::Config>) -> StreamAnswerOf<W::Config>
     where
         W: AppendWire,
@@ -1150,10 +1271,10 @@ impl NetworkConnectionStreaming {
 }
 
 /// The answers of one replication session, in request order.
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 struct SessionAnswers<C: RaftTypeConfig>(flume::Receiver<StreamAnswer<C>>);
 
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 impl<C: RaftTypeConfig> SessionAnswers<C> {
     /// The next answer of the session. The borrow is of this field alone, which is what lets the
     /// answer stream poll for the next request and for the next answer in the same `select!`.
@@ -1168,7 +1289,7 @@ impl<C: RaftTypeConfig> SessionAnswers<C> {
 /// Only an acknowledgement of the whole request lets the stream go on. Everything behind the answer
 /// that is not one is dropped: the leader rebuilds this replication from the point that answer
 /// names.
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 struct AppendSession<S, C>
 where
     C: RaftTypeConfig,
@@ -1188,7 +1309,7 @@ where
 }
 
 /// What one step of a replication session produced for openraft's answer stream.
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 enum SessionOutcome<C: RaftTypeConfig> {
     /// Nothing to hand over yet: poll the session again.
     Poll,
@@ -1198,7 +1319,7 @@ enum SessionOutcome<C: RaftTypeConfig> {
     End,
 }
 
-#[cfg(feature = "experimental-network")]
+#[cfg(not(feature = "sequential-raft-network"))]
 impl<S, C> AppendSession<S, C>
 where
     C: RaftTypeConfig,
@@ -1269,8 +1390,7 @@ where
             }
             Ok(answer) => {
                 state.inflight -= 1;
-                let (res, fully_acked) =
-                    NetworkConnectionStreaming::stream_answer::<W>(answer);
+                let (res, fully_acked) = NetworkConnectionStreaming::stream_answer::<W>(answer);
                 state.done = !fully_acked;
                 SessionOutcome::Yield(res)
             }
@@ -1291,9 +1411,9 @@ impl RaftNetworkV2<TypeConfigSqlite> for NetworkConnectionStreaming {
         self.append_entries_wire::<AppendDb>(req).await
     }
 
-    /// Pipelined onto the connection - see `append_stream`. Without `experimental-network` this
+    /// Pipelined onto the connection - see `append_stream`. With `sequential-raft-network` this
     /// override is not compiled and openraft's sequential `stream_append` answers the group.
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     fn stream_append<S>(
         &mut self,
         input: S,
@@ -1387,9 +1507,9 @@ impl RaftNetworkV2<TypeConfigCache> for NetworkConnectionStreaming {
         self.append_entries_wire::<AppendCache>(rpc).await
     }
 
-    /// Pipelined onto the connection - see `append_stream`. Without `experimental-network` this
+    /// Pipelined onto the connection - see `append_stream`. With `sequential-raft-network` this
     /// override is not compiled and openraft's sequential `stream_append` answers the group.
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     fn stream_append<S>(
         &mut self,
         input: S,
@@ -1487,9 +1607,7 @@ impl NetworkConnectionStreaming {
     {
         use tokio::io::AsyncReadExt;
 
-        let chunk_size = option
-            .snapshot_chunk_size()
-            .unwrap_or(SNAPSHOT_CHUNK_SIZE_FALLBACK);
+        let chunk_size = option.snapshot_chunk_size().unwrap_or(WIRE_CHUNK_BYTES);
         let mut buf = vec![0u8; chunk_size];
         let mut first = true;
 
@@ -1527,13 +1645,13 @@ impl NetworkConnectionStreaming {
 
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     use openraft::type_config::alias::EntryOf;
 
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     use crate::store::state_machine::sqlite::state_machine::{Query, QueryWrite};
 
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     fn log_id_of(index: u64) -> LogIdOf<TypeConfigSqlite> {
         LogIdOf::<TypeConfigSqlite>::from(LogId {
             leader_id: LeaderId {
@@ -1546,7 +1664,7 @@ mod tests {
 
     /// One append request carrying a single entry, which is what a replication stream produces for
     /// a write.
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     fn append_with_entry(index: u64) -> AppendEntriesRequest<TypeConfigSqlite> {
         AppendEntriesRequest::<TypeConfigSqlite> {
             vote: VoteOf::<TypeConfigSqlite>::from(Vote::new_committed(1, 1)),
@@ -1563,27 +1681,27 @@ mod tests {
     }
     use super::*;
     use crate::store::state_machine::sqlite::TypeConfigSqlite;
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     use futures_util::StreamExt;
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     use futures_util::stream;
     use openraft::Vote;
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     use openraft::entry::RaftEntry;
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     use openraft::impls::leader_id_adv::LeaderId;
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     use openraft::log_id::LogId;
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     use openraft::type_config::alias::LogIdOf;
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     use openraft::type_config::alias::VoteOf;
 
     /// A replication stream is pipelined: every request openraft produces goes onto the socket
     /// while the answers of the ones before it are still outstanding. A stream that waited for an
     /// answer before it sent the next request would run at one round trip per append, which is what
     /// the throughput of a whole cluster is decided by.
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     #[tokio::test]
     async fn append_stream_sends_every_request_before_it_answers_any() {
         let (tx, rx) = flume::unbounded();
@@ -1653,7 +1771,7 @@ mod tests {
 
     /// An answer that is not the whole request ends the session: everything behind it is dropped
     /// and the leader rebuilds the replication from the point that answer names.
-    #[cfg(feature = "experimental-network")]
+    #[cfg(not(feature = "sequential-raft-network"))]
     #[tokio::test]
     async fn append_stream_stops_after_an_answer_that_is_not_the_whole_request() {
         let (tx, rx) = flume::unbounded();
@@ -1715,9 +1833,10 @@ mod tests {
         let (ack_1, mut rx_1) = oneshot::channel();
         let (ack_2, mut rx_2) = oneshot::channel();
         let (ack_3, mut rx_3) = oneshot::channel();
-        in_flight.push(10, AckTarget::Call(ack_1));
-        in_flight.push(11, AckTarget::Call(ack_2));
-        in_flight.push(12, AckTarget::Call(ack_3));
+        // The answers below are `VoteDB` payloads, which is the request kind the report has to name.
+        in_flight.push(10, AckTarget::Call(ack_1), RequestKind::VoteDB);
+        in_flight.push(11, AckTarget::Call(ack_2), RequestKind::VoteDB);
+        in_flight.push(12, AckTarget::Call(ack_3), RequestKind::VoteDB);
 
         let vote = |term| {
             RaftStreamResponsePayload::VoteDB(Ok(VoteResponse::new(

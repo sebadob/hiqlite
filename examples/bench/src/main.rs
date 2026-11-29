@@ -142,9 +142,22 @@ async fn node_config(nodes: Vec<Node>, options: &Options) -> NodeConfig {
     // implementation if the `heartbeat_interval` is too short. In the next iteration, we will be
     // able to get rid of this, but this is unstable right now. You may see this especially with
     // the `bench` example when writing lots of data concurrently.
-    raft_config.heartbeat_interval = 500;
-    raft_config.election_timeout_min = 1500;
-    raft_config.election_timeout_max = 2500;
+    // `HEARTBEAT_MS` overrides the interval for measurements, which also sets openraft's timeout
+    // for an AppendEntries RPC.
+    raft_config.heartbeat_interval = std::env::var("HEARTBEAT_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(500);
+    // Both must stay above `heartbeat_interval`, which openraft also uses as the timeout of a
+    // single AppendEntries RPC.
+    raft_config.election_timeout_min = std::env::var("ELECTION_MIN_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1500);
+    raft_config.election_timeout_max = std::env::var("ELECTION_MAX_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(2500);
 
     // This value may be interesting when you are able to execute high amounts of batched writes.
     // `MAX_PAYLOAD_ENTRIES` overrides it for measurements against the append window.
@@ -203,7 +216,13 @@ async fn node_config(nodes: Vec<Node>, options: &Options) -> NodeConfig {
     // biggest query size. If a query does not fit inside a single WAL, you will get a panic at
     // runtime. Usually, this should never be any issue at all, as long as you're not writing very
     // huge batch queries for instance.
-    config.wal_size = 8 * 1024 * 1024;
+    // `WAL_SIZE_MB` overrides it for measurements (in megabytes).
+    config.wal_size = std::env::var("WAL_SIZE_MB")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(8)
+        * 1024
+        * 1024;
 
     // `hiqlite::LogSync::Immediate` will sync immediately after a chunk of logs to append has
     // been written, but with a huge performance penalty. `hiqlite::LogSync::ImmediateAsync` will
@@ -212,7 +231,14 @@ async fn node_config(nodes: Vec<Node>, options: &Options) -> NodeConfig {
     // However, both `hiqlite::LogSync::Immediate` + `hiqlite::LogSync::ImmediateAsync` will put
     // a lot of stress on your SSD in case of high traffic. The default is to sync every 200ms.
     //
-    config.wal_sync = hiqlite::LogSync::IntervalMillis(200);
+    // `WAL_SYNC_MS` overrides the sync interval in milliseconds for measurements.
+    config.wal_sync = match std::env::var("WAL_SYNC_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        Some(millis) => hiqlite::LogSync::IntervalMillis(millis),
+        None => hiqlite::LogSync::IntervalMillis(200),
+    };
 
     config
 }
@@ -235,7 +261,11 @@ async fn main() -> Result<(), Error> {
     tracing_subscriber::fmt()
         .with_target(true)
         .with_level(true)
-        .with_env_filter(tracing_subscriber::EnvFilter::from("error"))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::builder()
+                .with_default_directive(tracing_subscriber::filter::LevelFilter::ERROR.into())
+                .from_env_lossy(),
+        )
         .init();
 
     if let Args::Remote(opts) = args {
@@ -379,6 +409,23 @@ async fn start_cluster(
     }
 
     log("All Cluster Members online");
+
+    // `METRICS_WATCH=1` prints the Raft metrics of node 1 once per second: leader, last log index,
+    // commit, applied, and the per-follower replication lines. A stall shows as indexes that stop
+    // moving while the load keeps running.
+    if std::env::var("METRICS_WATCH").is_ok_and(|value| value == "1") {
+        let watch = client_1.clone();
+        task::spawn(async move {
+            let mut tick = time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let db = watch.metrics_db().await.unwrap();
+                let cache = watch.metrics_cache().await.unwrap();
+                println!("[db   ] {db}");
+                println!("[cache] {cache}");
+            }
+        });
+    }
 
     Ok((client_1, client_2, client_3))
 }

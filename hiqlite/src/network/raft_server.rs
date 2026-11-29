@@ -1,12 +1,14 @@
 use crate::helpers::{deserialize_serde, serialize_serde};
 use crate::network::handshake::HandshakeSecret;
-use crate::network::{AppStateExt, Error, WriteQueue};
+use crate::network::{
+    AppStateExt, ChunkAssembler, Error, WIRE_CHUNK_BYTES, WireChunk, WireEnvelope, WriteQueue,
+};
 use axum::response::IntoResponse;
 use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, Payload, upgrade};
 use openraft::errors::{Fatal, RaftError, StreamingError, Unreachable};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
-use tokio::{select, task};
+use tokio::task;
 use tracing::{debug, error, warn};
 
 use crate::network::{WireSnapshotMeta, WireVote};
@@ -46,22 +48,129 @@ pub enum RaftStreamRequest {
 }
 
 impl RaftStreamRequest {
-    /// Requests of the control plane: the leader's heartbeats and its leadership handovers.
-    ///
-    /// They travel on their own lane and are answered on their own lane, so a queued
-    /// `AppendEntries` stream can never delay a heartbeat, on the sending socket or on the
-    /// follower. Appends and snapshots are the data plane, and their answers must come back in the
-    /// order their requests went out.
-    pub(crate) fn is_control(&self) -> bool {
+    /// The first entry of a data plane append, printed by the huge request warning to show what
+    /// the payload actually is.
+    pub(crate) fn entry_sample(&self) -> String {
         match self {
             #[cfg(feature = "sqlite")]
-            Self::VoteDB(_) | Self::TransferLeaderDB(_) => true,
+            Self::AppendDB((_, req)) => sample_entry(&req.entries),
             #[cfg(feature = "cache")]
-            Self::VoteCache(_) | Self::TransferLeaderCache(_) => true,
+            Self::AppendCache((_, req)) => sample_entry(&req.entries),
             #[cfg(feature = "sqlite")]
-            Self::AppendDB(_) | Self::SnapshotDB(_) => false,
+            Self::VoteDB(_) | Self::SnapshotDB(_) | Self::TransferLeaderDB(_) => {
+                String::from("not an append")
+            }
             #[cfg(feature = "cache")]
-            Self::AppendCache(_) | Self::SnapshotCache(_) => false,
+            Self::VoteCache(_) | Self::SnapshotCache(_) | Self::TransferLeaderCache(_) => {
+                String::from("not an append")
+            }
+        }
+    }
+
+    /// The serialized size of every entry in a data plane append, empty for the other requests.
+    /// Only built by the huge request warning, which is already an alarm.
+    pub(crate) fn entry_sizes(&self) -> Vec<usize> {
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::AppendDB((_, req)) => req
+                .entries
+                .iter()
+                .map(|e| serialize_serde(e).len())
+                .collect(),
+            #[cfg(feature = "cache")]
+            Self::AppendCache((_, req)) => req
+                .entries
+                .iter()
+                .map(|e| serialize_serde(e).len())
+                .collect(),
+            #[cfg(feature = "sqlite")]
+            Self::VoteDB(_) | Self::SnapshotDB(_) | Self::TransferLeaderDB(_) => Vec::new(),
+            #[cfg(feature = "cache")]
+            Self::VoteCache(_) | Self::SnapshotCache(_) | Self::TransferLeaderCache(_) => {
+                Vec::new()
+            }
+        }
+    }
+
+    /// The number of entries in a data plane append, `0` for every other request.
+    pub(crate) fn append_entries(&self) -> usize {
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::AppendDB((_, req)) => req.entries.len(),
+            #[cfg(feature = "cache")]
+            Self::AppendCache((_, req)) => req.entries.len(),
+            #[cfg(feature = "sqlite")]
+            Self::VoteDB(_) | Self::SnapshotDB(_) | Self::TransferLeaderDB(_) => 0,
+            #[cfg(feature = "cache")]
+            Self::VoteCache(_) | Self::SnapshotCache(_) | Self::TransferLeaderCache(_) => 0,
+        }
+    }
+
+    /// The request kind, for the log lines that have to name a request a connection is waiting on.
+    pub(crate) fn kind(&self) -> RequestKind {
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::AppendDB(_) => RequestKind::AppendDB,
+            #[cfg(feature = "sqlite")]
+            Self::VoteDB(_) => RequestKind::VoteDB,
+            #[cfg(feature = "sqlite")]
+            Self::SnapshotDB(_) => RequestKind::SnapshotDB,
+            #[cfg(feature = "sqlite")]
+            Self::TransferLeaderDB(_) => RequestKind::TransferLeaderDB,
+            #[cfg(feature = "cache")]
+            Self::AppendCache(_) => RequestKind::AppendCache,
+            #[cfg(feature = "cache")]
+            Self::VoteCache(_) => RequestKind::VoteCache,
+            #[cfg(feature = "cache")]
+            Self::SnapshotCache(_) => RequestKind::SnapshotCache,
+            #[cfg(feature = "cache")]
+            Self::TransferLeaderCache(_) => RequestKind::TransferLeaderCache,
+        }
+    }
+}
+
+/// The kind of a Raft request, as the code a transport buffers with the request id.
+///
+/// A stall report has to name what a connection waits for, and the reorder buffer keeps one of
+/// these per request in flight. `#[repr(u8)]` makes the variant its own code, so the buffer stores
+/// a byte and not a name, and `Debug` prints the name of the variant when the report is built.
+/// Codes are stable across releases, because they are written into log lines people compare.
+// The variant names are the log names: each one is the request enum variant of the group it names,
+// so a stall report reads exactly like the request it waits for. `RaftStreamRequest` carries the
+// same allow for the same reason.
+#[allow(clippy::enum_variant_names)]
+// Network types should be stable across selected features
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RequestKind {
+    AppendDB = 0,
+    VoteDB = 1,
+    SnapshotDB = 2,
+    TransferLeaderDB = 3,
+    AppendCache = 4,
+    VoteCache = 5,
+    SnapshotCache = 6,
+    TransferLeaderCache = 7,
+}
+
+impl RequestKind {
+    /// The kind a stored code stands for, `None` for a code no kind uses.
+    ///
+    /// Codes are stable, so a code read back from a log line of any build decodes the same kind. A
+    /// code above the last one is a corrupt value, and the caller prints a `?` for it instead of
+    /// guessing a kind.
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::AppendDB),
+            1 => Some(Self::VoteDB),
+            2 => Some(Self::SnapshotDB),
+            3 => Some(Self::TransferLeaderDB),
+            4 => Some(Self::AppendCache),
+            5 => Some(Self::VoteCache),
+            6 => Some(Self::SnapshotCache),
+            7 => Some(Self::TransferLeaderCache),
+            _ => None,
         }
     }
 }
@@ -110,7 +219,9 @@ pub enum RaftStreamResponsePayload {
 
 #[derive(Debug)]
 pub(crate) enum WsWriteMsg {
-    Payload(Vec<u8>),
+    /// Serialized [`WireEnvelope`] of a response, with the id of the request it answers. The id is
+    /// what the pieces of an oversized answer are tagged with.
+    Payload(usize, Vec<u8>),
     /// A frame the WebSocket library generated and obligates us to send back to the peer:
     /// a Pong in response to a Ping, or the echo of a Close frame. `payload` is the raw
     /// payload of the corresponding inbound frame, `opcode` tells us which one it was.
@@ -119,94 +230,6 @@ pub(crate) enum WsWriteMsg {
         payload: Vec<u8>,
     },
     Break,
-}
-
-/// A request of the control plane, ready for the task that owns that lane.
-#[derive(Debug)]
-enum ControlRequest {
-    #[cfg(feature = "sqlite")]
-    VoteDb(VoteRequest<TypeConfigSqlite>),
-    #[cfg(feature = "sqlite")]
-    TransferLeaderDb(TransferLeaderRequest<TypeConfigSqlite>),
-    #[cfg(feature = "cache")]
-    VoteCache(VoteRequest<TypeConfigCache>),
-    #[cfg(feature = "cache")]
-    TransferLeaderCache(TransferLeaderRequest<TypeConfigCache>),
-}
-
-impl ControlRequest {
-    /// The control plane request inside `req`, with the id its answer has to echo. `None` for a
-    /// request of the data plane, the only case `is_control` never claims.
-    fn from_request(req: RaftStreamRequest) -> Option<(usize, Self)> {
-        match req {
-            #[cfg(feature = "sqlite")]
-            RaftStreamRequest::VoteDB((request_id, req)) => Some((request_id, Self::VoteDb(req))),
-            #[cfg(feature = "sqlite")]
-            RaftStreamRequest::TransferLeaderDB((request_id, req)) => {
-                Some((request_id, Self::TransferLeaderDb(req)))
-            }
-            #[cfg(feature = "cache")]
-            RaftStreamRequest::VoteCache((request_id, req)) => Some((request_id, Self::VoteCache(req))),
-            #[cfg(feature = "cache")]
-            RaftStreamRequest::TransferLeaderCache((request_id, req)) => {
-                Some((request_id, Self::TransferLeaderCache(req)))
-            }
-            #[cfg(feature = "sqlite")]
-            RaftStreamRequest::AppendDB(_) | RaftStreamRequest::SnapshotDB(_) => None,
-            #[cfg(feature = "cache")]
-            RaftStreamRequest::AppendCache(_) | RaftStreamRequest::SnapshotCache(_) => None,
-        }
-    }
-}
-
-/// Answers the control plane of one connection: the leader's heartbeats and its handovers.
-///
-/// The task drains its lane in arrival order, so the answers of the lane keep that order, and a
-/// pending `append_entries` of the data plane cannot delay a heartbeat.
-async fn handle_control(
-    state: AppStateExt,
-    rx: flume::Receiver<(usize, ControlRequest)>,
-    tx: flume::Sender<WsWriteMsg>,
-) {
-    while let Ok((request_id, req)) = rx.recv_async().await {
-        let payload = match req {
-            #[cfg(feature = "sqlite")]
-            ControlRequest::VoteDb(req) => {
-                RaftStreamResponsePayload::VoteDB(state.raft_db.raft.vote(req).await)
-            }
-            #[cfg(feature = "sqlite")]
-            ControlRequest::TransferLeaderDb(req) => RaftStreamResponsePayload::TransferLeaderDB(
-                state
-                    .raft_db
-                    .raft
-                    .handle_transfer_leader(req)
-                    .await
-                    .map_err(RaftError::Fatal),
-            ),
-            #[cfg(feature = "cache")]
-            ControlRequest::VoteCache(req) => {
-                RaftStreamResponsePayload::VoteCache(state.raft_cache.raft.vote(req).await)
-            }
-            #[cfg(feature = "cache")]
-            ControlRequest::TransferLeaderCache(req) => RaftStreamResponsePayload::TransferLeaderCache(
-                state
-                    .raft_cache
-                    .raft
-                    .handle_transfer_leader(req)
-                    .await
-                    .map_err(RaftError::Fatal),
-            ),
-        };
-
-        let msg = WsWriteMsg::Payload(serialize_serde(&RaftStreamResponse {
-            request_id,
-            payload,
-        }));
-        if tx.send_async(msg).await.is_err() {
-            debug!("Raft server control plane writer is gone - exiting");
-            break;
-        }
-    }
 }
 
 pub async fn stream_cache(
@@ -283,49 +306,48 @@ async fn handle_socket(
         return Ok(());
     }
 
-    // Two write lanes. Answers of the control plane go out before an answer of a queued append
-    // stream, which is what stops a heartbeat from inheriting the append window's delay.
-    let (tx_write_data, rx_write_data) = flume::bounded::<WsWriteMsg>(1);
-    let (tx_write_control, rx_write_control) = flume::bounded::<WsWriteMsg>(1);
-    // Heartbeats and leadership handovers are answered by a task of their own, so a pending
-    // `append_entries` on this reader cannot delay them. Each lane keeps the order its requests
-    // arrived in, which is the only order the leader's reorder buffer needs.
-    let (tx_control, rx_control) = flume::unbounded::<(usize, ControlRequest)>();
+    let (tx_write, rx_write) = flume::bounded::<WsWriteMsg>(1);
     let (rx, mut write) = ws.split(tokio::io::split);
     // IMPORTANT: the reader is NOT CANCEL SAFE in v0.8!
     let mut read = FragmentCollectorRead::new(rx);
-
-    let control_state = state.clone();
-    task::spawn(Box::pin(handle_control(
-        control_state,
-        rx_control,
-        tx_write_control.clone(),
-    )));
+    // Requests bigger than one socket chunk are reassembled here before the state machine sees them.
+    let mut chunks = ChunkAssembler::new();
 
     task::spawn(async move {
-        let mut control = WriteQueue::new(&rx_write_control);
-        let mut data = WriteQueue::new(&rx_write_data);
-        let (mut control_open, mut data_open) = (true, true);
+        let mut queue = WriteQueue::new(&rx_write);
 
-        loop {
-            let msg = select! {
-                biased;
-                msg = control.next(), if control_open => {
-                    control_open = msg.is_some();
-                    msg
-                }
-                msg = data.next(), if data_open => {
-                    data_open = msg.is_some();
-                    msg
-                }
-                else => None,
-            };
-            let Some(req) = msg else {
-                break;
-            };
-
+        while let Some(req) = queue.next().await {
             match req {
-                WsWriteMsg::Payload(bytes) => {
+                WsWriteMsg::Payload(id, bytes) => {
+                    // An answer bigger than one chunk goes out in pieces, which the leader puts back
+                    // together before openraft sees it.
+                    if bytes.len() > WIRE_CHUNK_BYTES {
+                        let last = bytes.len().div_ceil(WIRE_CHUNK_BYTES);
+                        warn!(
+                            "Raft answer to request {id} is {} bytes, sending {last} chunks",
+                            bytes.len()
+                        );
+                        let mut broken = false;
+                        for (seq, data) in bytes.chunks(WIRE_CHUNK_BYTES).enumerate() {
+                            let env = WireEnvelope::<RaftStreamResponse>::Chunk(WireChunk {
+                                group: id,
+                                seq: seq as u32,
+                                last: seq + 1 == last,
+                                data: data.to_vec(),
+                            });
+                            let frame = Frame::binary(Payload::from(serialize_serde(&env)));
+                            if let Err(err) = write.write_frame(frame).await {
+                                error!("Error during WebSocket write: {}", err);
+                                broken = true;
+                                break;
+                            }
+                        }
+                        if broken {
+                            break;
+                        }
+                        continue;
+                    }
+
                     let frame = Frame::binary(Payload::Owned(bytes));
                     if let Err(err) = write.write_frame(frame).await {
                         error!("Error during WebSocket write: {}", err);
@@ -356,11 +378,12 @@ async fn handle_socket(
         let _ = write.write_frame(Frame::close(1000, b"go away")).await;
     });
 
-    while let Ok(frame) = read
-        .read_frame(&mut |frame| {
+    loop {
+        let frame = match read
+            .read_frame(&mut |frame| {
             // The library generates the obligated frame (Pong for Ping, Close echo) and
             // expects us to send it back on the socket - forward it to the writer task.
-            let tx_write = tx_write_control.clone();
+            let tx_write = tx_write.clone();
             async move {
                 if let Err(err) = tx_write
                     .send_async(WsWriteMsg::ObligatedSend {
@@ -378,7 +401,16 @@ async fn handle_socket(
             }
         })
         .await
-    {
+        {
+            Ok(frame) => frame,
+            // A read error ends this connection, and the `while let Ok(..)` shape used to swallow it
+            // without a single log line. That is how a refused oversized message stayed invisible:
+            // the peer's reader just stopped, and only the write side noticed a dead stream.
+            Err(err) => {
+                error!("Raft server stream read error: {err:?} - the reader stops");
+                break;
+            }
+        };
         let req = match frame.opcode {
             OpCode::Close => {
                 debug!("received Close frame in server stream");
@@ -386,8 +418,26 @@ async fn handle_socket(
             }
             OpCode::Binary => {
                 let bytes = &*frame.payload;
-                match deserialize_serde::<RaftStreamRequest>(bytes) {
-                    Ok(req) => req,
+                match deserialize_serde::<WireEnvelope<RaftStreamRequest>>(bytes) {
+                    Ok(WireEnvelope::Message(req)) => req,
+                    // A request the leader sent in pieces is put back together here, and only the
+                    // finished one goes on to the state machine.
+                    Ok(WireEnvelope::Chunk(chunk)) => {
+                        let Some(bytes) = chunks.take(&chunk) else {
+                            continue;
+                        };
+                        match deserialize_serde::<WireEnvelope<RaftStreamRequest>>(&bytes) {
+                            Ok(WireEnvelope::Message(req)) => req,
+                            Ok(WireEnvelope::Chunk(_)) => {
+                                error!("A reassembled request carries chunks again: {bytes:?}");
+                                break;
+                            }
+                            Err(err) => {
+                                error!("Error deserializing a reassembled request: {err:?}");
+                                break;
+                            }
+                        }
+                    }
                     Err(err) => {
                         error!("Error deserializing RaftStreamRequest: {:?}", err);
                         break;
@@ -399,21 +449,6 @@ async fn handle_socket(
                 break;
             }
         };
-
-        // The control plane never waits behind a pending `append_entries`: hand it to its own task
-        // and keep reading. Its answers go out on the control write lane.
-        if req.is_control() {
-            let msg = ControlRequest::from_request(req);
-            let Some(msg) = msg else {
-                warn!("Control plane request without a handler - exiting");
-                break;
-            };
-            if tx_control.send(msg).is_err() {
-                error!("Raft server control plane task is gone - exiting");
-                break;
-            }
-            continue;
-        }
 
         // Note: This was wrapped inside a `tokio::task` before just in case we would be able
         // to achieve higher throughput. After in depth testing, at least with openraft 0.9, it
@@ -467,23 +502,50 @@ async fn handle_socket(
                 (request_id, RaftStreamResponsePayload::SnapshotCache(res))
             }
 
-            // The reader hands every request of the control plane to its own task above, so the
-            // data plane never sees one.
             #[cfg(feature = "sqlite")]
-            RaftStreamRequest::VoteDB(_) | RaftStreamRequest::TransferLeaderDB(_) => {
-                unreachable!("the control plane is answered by its own task")
+            RaftStreamRequest::VoteDB((request_id, req)) => (
+                request_id,
+                RaftStreamResponsePayload::VoteDB(state.raft_db.raft.vote(req).await),
+            ),
+            #[cfg(feature = "sqlite")]
+            RaftStreamRequest::TransferLeaderDB((request_id, req)) => {
+                let res = state
+                    .raft_db
+                    .raft
+                    .handle_transfer_leader(req)
+                    .await
+                    .map_err(RaftError::Fatal);
+                (request_id, RaftStreamResponsePayload::TransferLeaderDB(res))
             }
+
             #[cfg(feature = "cache")]
-            RaftStreamRequest::VoteCache(_) | RaftStreamRequest::TransferLeaderCache(_) => {
-                unreachable!("the control plane is answered by its own task")
+            RaftStreamRequest::VoteCache((request_id, req)) => (
+                request_id,
+                RaftStreamResponsePayload::VoteCache(state.raft_cache.raft.vote(req).await),
+            ),
+            #[cfg(feature = "cache")]
+            RaftStreamRequest::TransferLeaderCache((request_id, req)) => {
+                let res = state
+                    .raft_cache
+                    .raft
+                    .handle_transfer_leader(req)
+                    .await
+                    .map_err(RaftError::Fatal);
+                (
+                    request_id,
+                    RaftStreamResponsePayload::TransferLeaderCache(res),
+                )
             }
         };
 
-        if let Err(err) = tx_write_data
-            .send_async(WsWriteMsg::Payload(serialize_serde(&RaftStreamResponse {
+        if let Err(err) = tx_write
+            .send_async(WsWriteMsg::Payload(
                 request_id,
-                payload,
-            })))
+                serialize_serde(&WireEnvelope::Message(RaftStreamResponse {
+                    request_id,
+                    payload,
+                })),
+            ))
             .await
         {
             error!(
@@ -494,7 +556,7 @@ async fn handle_socket(
     }
 
     // try to close the writer if it should still be running
-    let _ = tx_write_control.send_async(WsWriteMsg::Break).await;
+    let _ = tx_write.send_async(WsWriteMsg::Break).await;
 
     debug!("handle_socket exiting");
 
@@ -608,5 +670,86 @@ where
         // A stopped or panicked Raft has no streaming-level meaning, so the sender sees a closed
         // replication stream and retries, which is what the old InstallSnapshotError did.
         other => StreamingError::Closed(openraft::errors::ReplicationClosed::new(other)),
+    }
+}
+
+/// The first entry of a payload, truncated in debug form, for the huge request warning.
+fn sample_entry<E: std::fmt::Debug>(entries: &[E]) -> String {
+    let Some(first) = entries.first() else {
+        return String::from("empty payload");
+    };
+    let text = format!("{first:?}");
+    let cut: String = text.chars().take(300).collect();
+    format!("{cut} (debug form {} chars)", text.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RequestKind;
+
+    /// Every kind, in every build.
+    fn all_kinds() -> Vec<RequestKind> {
+        [
+            RequestKind::AppendDB,
+            RequestKind::VoteDB,
+            RequestKind::SnapshotDB,
+            RequestKind::TransferLeaderDB,
+            RequestKind::AppendCache,
+            RequestKind::VoteCache,
+            RequestKind::SnapshotCache,
+            RequestKind::TransferLeaderCache,
+        ]
+        .to_vec()
+    }
+
+    /// The reorder buffer stores the code, and a stall report decodes it again. A code that maps to
+    /// the wrong kind would name the wrong request in the report.
+    #[test]
+    fn every_kind_round_trips_through_its_code() {
+        let kinds = all_kinds();
+        let codes: Vec<u8> = kinds.iter().map(|kind| *kind as u8).collect();
+        let mut sorted = codes.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            codes.len(),
+            "two kinds share a code: {codes:?}"
+        );
+
+        for kind in kinds {
+            let code = kind as u8;
+            assert_eq!(
+                RequestKind::from_code(code),
+                Some(kind),
+                "code {code} does not decode {kind:?}"
+            );
+        }
+
+        assert_eq!(
+            RequestKind::from_code(200),
+            None,
+            "a code no kind uses decoded a kind"
+        );
+    }
+
+    /// The stall report prints the variant name, which is what an operator reads in a log.
+    #[test]
+    fn kinds_print_their_names() {
+        for kind in all_kinds() {
+            let name = format!("{kind:?}");
+            assert!(
+                name.starts_with("Append")
+                    || name.starts_with("Vote")
+                    || name.starts_with("Snapshot")
+                    || name.starts_with("TransferLeader"),
+                "kind {kind:?} printed {name}"
+            );
+            assert!(
+                name.len() <= 19,
+                "the stall report budget assumes a name of at most 19 bytes, {name} is {}",
+                name.len()
+            );
+        }
     }
 }

@@ -20,6 +20,12 @@ requests for the Raft layer. If this gives you a performance boost depends on yo
 Slower networks or very high traffic benefit the most. In some test cases, I saw an ~2.5x throughput
 increase, and in the worst case it had no effect at all.
 
+That transport is the default now. `sequential-raft-network` puts openraft's own sequential
+`stream_append` back if you want to compare the two forms, and `HIQLITE_MAX_INFLIGHT_APPENDS`
+(default `8`) is the window of a stream: how many requests it may keep on its connection before it
+waits for answers. A slow network wants a bigger window, a fast local one a smaller, and the
+measurements for both are in `examples/bench/MEASUREMENTS.md`.
+
 We also dropped `deadpool` and a blocking task spawn for each query to the DB in favor of a custom
 read pool based on channels and actors. Performance was improved by almost 3x in some cases in
 combination with the also improved `query_map*` functions.
@@ -842,6 +848,8 @@ yet, but a good starting point.
 
 ### Bugfix
 
+- A Raft append bigger than one WebSocket message was refused by the peer and the stall it caused was
+  invisible.
 - `/ready` answered `400 Bad Request` while a node was replaying its log, while it had no leader
   yet, while it was not a member of a healthy group, and while it was shutting down. All four are
   "not usable right now, ask again later", which is `503`, and `docs/operations.md` has always said
