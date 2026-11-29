@@ -1224,8 +1224,7 @@ where
             }
             Ok(answer) => {
                 state.inflight -= 1;
-                let (res, fully_acked) =
-                    NetworkConnectionStreaming::stream_answer::<W>(answer);
+                let (res, fully_acked) = NetworkConnectionStreaming::stream_answer::<W>(answer);
                 state.done = !fully_acked;
                 SessionOutcome::Yield(res)
             }
