@@ -1,3 +1,4 @@
+use crate::codec::EntryCodec;
 use crate::{LogStore, LogStoreReader, error, reader, writer};
 use bincode_next::error::{DecodeError, EncodeError};
 use openraft::entry::RaftEntry;
@@ -35,15 +36,16 @@ fn lock_poisoned<T>(err: &PoisonError<T>) -> io::Error {
     io::Error::other(format!("log store lock poisoned: {err}"))
 }
 
-impl<T> RaftLogReader<T> for LogStore<T>
+impl<T, C> RaftLogReader<T> for LogStore<T, C>
 where
     T: RaftTypeConfig,
+    C: EntryCodec<T> + 'static,
 {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
     ) -> Result<Vec<EntryOf<T>>, io::Error> {
-        try_get_log_entries::<T, _>(&self.reader, &self.reader_closed, range).await
+        try_get_log_entries::<T, C, _>(&self.reader, &self.reader_closed, range).await
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
@@ -54,15 +56,16 @@ where
     }
 }
 
-impl<T> RaftLogReader<T> for LogStoreReader<T>
+impl<T, C> RaftLogReader<T> for LogStoreReader<T, C>
 where
     T: RaftTypeConfig,
+    C: EntryCodec<T> + 'static,
 {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
     ) -> Result<Vec<EntryOf<T>>, io::Error> {
-        try_get_log_entries::<T, _>(&self.tx, &self.closed, range).await
+        try_get_log_entries::<T, C, _>(&self.tx, &self.closed, range).await
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
@@ -119,6 +122,7 @@ pub(crate) async fn response_or_stopped<T>(
 #[inline]
 async fn try_get_log_entries<
     T: RaftTypeConfig,
+    C: EntryCodec<T> + 'static,
     RB: RangeBounds<u64> + Clone + Debug + OptionalSend,
 >(
     tx: &flume::Sender<reader::Action>,
@@ -160,8 +164,7 @@ async fn try_get_log_entries<
     response_or_stopped(closed, READER_STOPPED, async {
         while let Some(data_res) = rx.recv_async().await.map_err(io::Error::other)? {
             let data = data_res.map_err(io::Error::from)?;
-            let entry = deserialize::<EntryOf<T>>(&data)
-                .map_err(|err| io::Error::from(error::Error::from(err)))?;
+            let entry = C::decode(&data).map_err(|err| io::Error::from(error::Error::from(err)))?;
             res.push(entry);
         }
         Ok(res)
@@ -169,12 +172,13 @@ async fn try_get_log_entries<
     .await
 }
 
-impl<T> RaftLogStorage<T> for LogStore<T>
+impl<T, C> RaftLogStorage<T> for LogStore<T, C>
 where
     T: RaftTypeConfig,
+    C: EntryCodec<T> + 'static,
     LogIdOf<T>: Serialize + DeserializeOwned,
 {
-    type LogReader = LogStoreReader<T>;
+    type LogReader = LogStoreReader<T, C>;
 
     #[tracing::instrument(skip_all)]
     async fn get_log_state(&mut self) -> Result<LogState<T>, io::Error> {
@@ -302,12 +306,11 @@ where
         // channel. The reason for that is in the ack, so a failed send must not hide it.
         let sent = response_or_stopped(&self.writer_closed, WRITER_STOPPED, async {
             for entry in entries {
-                let data = serialize(&entry).unwrap();
-                if tx
-                    .send_async(Some((entry.log_id().index, data)))
-                    .await
-                    .is_err()
-                {
+                // The index comes off the entry before the codec takes it, so no codec has to
+                // clone the payload on the way to the disk.
+                let index = entry.log_id().index;
+                let data = C::encode(entry).unwrap();
+                if tx.send_async(Some((index, data))).await.is_err() {
                     return Ok(false);
                 }
             }
@@ -365,9 +368,10 @@ where
     }
 }
 
-impl<T> LogStore<T>
+impl<T, C> LogStore<T, C>
 where
     T: RaftTypeConfig,
+    C: EntryCodec<T> + 'static,
 {
     async fn send_to_writer(&self, action: writer::Action) -> io::Result<()> {
         self.writer

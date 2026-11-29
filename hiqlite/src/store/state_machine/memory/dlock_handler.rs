@@ -45,13 +45,13 @@ pub enum LockRequest {
 }
 
 pub struct LockRequestPayload {
-    pub key: Cow<'static, str>,
+    pub key: String,
     pub log_id: u64,
     pub ack: oneshot::Sender<LockState>,
 }
 
 pub struct LockReleasePayload {
-    pub key: Cow<'static, str>,
+    pub key: String,
     pub id: u64,
     /// Set when the leader expires the lease: the release only applies while the lease
     /// generation is unchanged. A holder's own release has none and always applies.
@@ -59,13 +59,13 @@ pub struct LockReleasePayload {
 }
 
 pub struct LockAwaitPayload {
-    pub key: Cow<'static, str>,
+    pub key: String,
     pub id: u64,
     pub ack: oneshot::Sender<LockState>,
 }
 
 pub struct LockAlivePayload {
-    pub key: Cow<'static, str>,
+    pub key: String,
     pub id: u64,
     pub ack: oneshot::Sender<LockState>,
 }
@@ -174,7 +174,7 @@ pub fn spawn_expiry(
 
             for (key, id, generation) in expired {
                 debug!("DLock: lease of {key} / {id} expired, releasing it");
-                let req = CacheRequest::LockRelease((key.clone().into(), id, Some(generation)));
+                let req = CacheRequest::LockRelease((key.clone(), id, Some(generation)));
                 if let Err(err) = Client::client_write_local(&raft, req).await {
                     // The next tick retries, on whichever node is the leader by then.
                     warn!("DLock: cannot release expired lock {key} / {id}: {err}");
@@ -290,7 +290,7 @@ fn handle_lock(
     waiters: &mut Waiters,
     p: LockRequestPayload,
 ) {
-    let key = p.key.as_ref();
+    let key = p.key.as_str();
 
     // A first try always carries a fresh ticket (the raft log index of this entry), which is
     // larger than every existing ticket. It never cuts in line: if the lock is free and clients
@@ -319,7 +319,7 @@ fn handle_acquire(
     waiters: &mut Waiters,
     p: LockRequestPayload,
 ) {
-    let key = p.key.as_ref();
+    let key = p.key.as_str();
 
     // The client claims a ticket it was told to wait for (or that it already holds). If the
     // lock is free and clients are queued, the front waiter is promoted first.
@@ -358,7 +358,7 @@ fn handle_release(
     waiters: &mut Waiters,
     p: &LockReleasePayload,
 ) {
-    let key = p.key.as_ref();
+    let key = p.key.as_str();
     let mut full_remove = false;
 
     if let Some(lock) = locks.get_mut(key) {
@@ -413,7 +413,7 @@ fn handle_release(
 /// so that release is ignored. Alive never touches the queue or waiters: it promotes nothing and
 /// wakes nothing.
 fn handle_alive(locks: &mut HashMap<String, LockQueue>, p: LockAlivePayload) {
-    let key = p.key.as_ref();
+    let key = p.key.as_str();
 
     let state = match locks.get_mut(key) {
         Some(lock) if lock.current_ticket == Some(p.id) => {
@@ -434,7 +434,7 @@ fn handle_await(
     waiters: &mut Waiters,
     p: LockAwaitPayload,
 ) {
-    let key = p.key.as_ref();
+    let key = p.key.as_str();
 
     let state = match locks.get(key) {
         // The lock was promoted to us (or granted directly): go claim it.
@@ -479,7 +479,7 @@ mod tests {
         send(
             tx,
             LockRequest::Lock(LockRequestPayload {
-                key: Cow::Owned(key.to_string()),
+                key: key.to_string(),
                 log_id,
                 ack,
             }),
@@ -492,7 +492,7 @@ mod tests {
         send(
             tx,
             LockRequest::Acquire(LockRequestPayload {
-                key: Cow::Owned(key.to_string()),
+                key: key.to_string(),
                 log_id,
                 ack,
             }),
@@ -511,7 +511,7 @@ mod tests {
         send(
             tx,
             LockRequest::Await(LockAwaitPayload {
-                key: Cow::Owned(key.to_string()),
+                key: key.to_string(),
                 id,
                 ack,
             }),
@@ -527,7 +527,7 @@ mod tests {
         send(
             tx,
             LockRequest::Release(LockReleasePayload {
-                key: Cow::Owned(key.to_string()),
+                key: key.to_string(),
                 id,
                 generation: None,
             }),
@@ -539,7 +539,7 @@ mod tests {
         send(
             tx,
             LockRequest::Release(LockReleasePayload {
-                key: Cow::Owned(key),
+                key,
                 id,
                 generation: Some(generation),
             }),
@@ -551,7 +551,7 @@ mod tests {
         send(
             tx,
             LockRequest::Alive(LockAlivePayload {
-                key: Cow::Owned(key.to_string()),
+                key: key.to_string(),
                 id,
                 ack,
             }),

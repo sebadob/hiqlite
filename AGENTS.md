@@ -50,6 +50,10 @@ only ever called from that type's methods - is an associated function of that `i
 hide behavior from everyone who reads the type. A helper with no owner type, one that serves a
 module, stays a free function.
 
+**Pre-existing lints are fair game:** if clippy fires while you work on a file, fix it, even when the
+line that fires is not yours. A clean `just clippy` is a property of the tree and not of your commit,
+and a warning you walk past is one the next person has to step over as well.
+
 **MUST FOLLOW - never `#[allow(...)]` a lint because you can:** change the code so the lint does not
 fire. Take `&str` where a closure can hand a `String` over, split a function whose "unnecessary"
 `Result` only exists to match a shared function-pointer type, return what the caller wants. An allow
@@ -63,14 +67,22 @@ one. A pile of allows is a pile of lint-blind spots.
         - `hiqlite/src/client/mgmt.rs` the cluster-control calls: election state, promote, demote,
           leadership handover, and the leader-following retry they run through
     - `hiqlite/src/network/` API + Raft cluster setup and operations
-        - `hiqlite/src/network/raft_client.rs` the leader's Raft transport: one WebSocket per peer,
-          unary RPCs and the pipelined append stream, which keeps a connection's unanswered requests
-          in its reorder buffer until each one can be handed back in send order
+        - `hiqlite/src/network/raft_client.rs` the leader's Raft transport: a pipelined WebSocket
+          per peer for the unary RPCs and the append stream, which keeps a connection's unanswered
+          requests in its reorder buffer until each one can be handed back in send order, plus one
+          sequential socket per peer that carries nothing but the heartbeats of its group
         - `hiqlite/src/network/raft_server.rs` the follower side: the socket reader that answers
-          every request, pipelined appends included, in the order it received them
+          every request, pipelined appends included, in the order it received them, and the
+          heartbeat endpoint that answers one heartbeat at a time on its own socket
         - `hiqlite/src/network/management.rs` the `/cluster/*` endpoints behind those calls
         - `hiqlite/src/network/mod.rs` the API secret header (`Authorization` bearer token) and its
-          validation, shared by the node router and the proxy router
+          validation, shared by the node router and the proxy router, and the Raft wire envelope
+          with the chunk split a message bigger than one frame travels through
+    - `hiqlite/src/dto.rs` the data transfer objects of the peer network: our own shape of each
+      openraft message and of the membership answer, converted to and from openraft's public fields,
+      so the sockets run on bincode-next's derived `Encode` / `Decode` and not on its serde adapter.
+      Its `DtoEntryCodec` is the codec the WAL writes its log entries with. The wire goldens in
+      `store/state_machine/sqlite/state_machine.rs` compare both codecs on the same message
     - `hiqlite/src/query/` Query engine and helpers when using the sqlite state machine
     - `hiqlite/src/reader.rs` the read actors: one OS thread per read connection, the query
       travelling to the thread that owns it as a closure; serves the sqlite and the external state
@@ -95,7 +107,9 @@ one. A pile of allows is a pile of lint-blind spots.
     - `hiqlite-derive/src/shape.rs` the `SqlShape` derive: the column names a type publishes for the
       `sql_map!()` check, for the types whose row mapping is hand-written. `shape_impl` in
       `hiqlite-derive/src/indexed.rs` is the one codegen both derives share.
-- `hiqlite-wal/` WAL file implementation for `openraft`
+- `hiqlite-wal/` WAL file implementation for `openraft`, with a `codec::EntryCodec` a host supplies
+  for the bytes of its log entries; the default is the serde adapter, hiqlite passes its DTO codec,
+  which writes the same bytes through the derived encoder
 - `docs/` operator-facing guides (setup, playbooks, things to watch out for); no code, links to it
 - `dashboard/` dashboard to query the DB (`sqlite` feature only); Svelte file during development, but compiled into
   static HTML for a release

@@ -169,7 +169,15 @@ where
     let router_internal = Router::new()
         // .route("/stream", get(raft_server_split::stream))
         .route("/stream/sqlite", get(raft_server::stream_sqlite))
+        .route(
+            "/stream/sqlite/heartbeat",
+            get(raft_server::stream_sqlite_heartbeat),
+        )
         .route("/stream/cache", get(raft_server::stream_cache))
+        .route(
+            "/stream/cache/heartbeat",
+            get(raft_server::stream_cache_heartbeat),
+        )
         .route("/health", get(api::health))
         .route("/ping", get(api::ping))
         .route("/version", get(api::get_version))

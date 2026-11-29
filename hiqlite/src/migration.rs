@@ -92,7 +92,7 @@ impl Migrations {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct Migration {
     pub id: u32,
     pub name: String,

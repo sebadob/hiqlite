@@ -49,13 +49,54 @@ cargo run --release -- cluster -c 16 -r 100000
 cargo run --release -- cluster -c 64 -r 100000 -l 100000
 ```
 
-The throughput you can achieve here depends highly on your disk and the snapshot threshold for logs.  
-For instance, by default Hiqlite will trigger a DB snapshot every 10_000 logs which provides a good balance between disk
-space used and throughput. If you require higher throughput though, you can trade disk space for it and for instance
-increase the threshold to 100_000 logs. Keep in mind that there is a limit to this value which makes sense, because the
-higher it is, the longer snapshots and logs purging will take when it happens.
+The throughput you can achieve here depends highly on your disk and the snapshot threshold for logs.
+The example runs with `-l 1000000` and a 64 MB WAL. Hiqlite itself defaults to a 8 MiB WAL and
+`logs_until_snapshot` 100_000, which is a sane balance for an application. Higher thresholds trade
+disk space for throughput, and a very high one means a long snapshot and a long log purge when it
+happens.
 
 The biggest gains can be made when you can batch inserts into transactions, as you can see from executing the benchmark.
+
+## Tuning the Snapshot Threshold and the WAL Size
+
+Both numbers are best derived from the write rate of a run, and the bench prints that rate. Start
+from a run with the defaults, take the inserts per second it reports, and work from there.
+
+- Aim for at most one snapshot per minute. `logs_until_snapshot` is a count of log entries, so the
+  number is your entry rate times 60. A run at 200k inserts / s wants 12_000_000, a run at 20k
+  wants 1_200_000.
+- Aim for at most five WAL files around at any time, and a new file at most every 30 s. A WAL file
+  is full of log entries, so the size is 30 s of your write volume in bytes. Measure it rather than
+  guess it: the node logs count roll-overs in their `wal_no` counter, and `WAL_SIZE_MB` moves the
+  size for the next run.
+- Tune the two together, because the log a node keeps is the log since its last snapshot. A snapshot
+  every minute and a new WAL every 30 s is what leaves a node two live files and room for the
+  restart of a peer, and a threshold that is ten times too small is what makes a run spend its time
+  copying the whole database.
+
+## Concurrent Replication Requests
+
+The Raft transport is pipelined. A replication stream may keep several requests on its connection to a peer before
+it waits for answers, and `HIQLITE_MAX_INFLIGHT_APPENDS` sets that window. The default is `8`, `1` runs the stream
+one request at a time, and the value is read once at process start, so set it in the environment before you launch.
+It applies to each peer connection on its own, and the unary RPCs of a group ride the same connection as its stream.
+
+```bash
+HIQLITE_MAX_INFLIGHT_APPENDS=16 cargo run --release -- cluster -c 128 -r 1000000
+```
+
+The value is a trade against your network, not a throughput dial. Every request inside the window is a request that
+does not wait for an answer, so a slower network wants a bigger window: more requests in flight cover the round
+trip, and the bandwidth stays used while a single round trip takes longer. A fast local network wants a small one,
+because answers come back quickly, and a big window only moves work into the reorder buffer of the leader and
+delays the heartbeats that ride the same connection.
+
+On this machine, over loopback, window `1` was the fastest of the values swept - a localhost run is the
+fastest shape there is. On a link with a real round trip the peak moves up, so sweep the window on your
+own network: it comes from the environment, so a sweep is one env var per run.
+
+We keep `8` as the default. It is the value that behaves in both setups, and a real slow network is not measured
+yet.
 
 ## Rate-Limiting
 
@@ -79,7 +120,7 @@ cargo run --release -- single -c 1 -r 1000 \
     --cache-rps 100 \
     --cache-burst 200 \
     --db-rps 100 \
-    --db-burst 200 
+    --db-burst 200
 ```
 
 ```bash
@@ -87,6 +128,28 @@ cargo run --release -- cluster -c 64 -r 1000000 \
     --cache-rps 20000 \
     --db-rps 20000
 ```
+
+Rate limits in this example come from its flags only. No flag is unlimited, `--cache-rps 0` is
+unlimited, `--cache-rps 20000` is 20k writes per second with the burst defaulting to the same number,
+and `--db-rps` and `--db-burst` do the same for the DB layer. The limits of `hiqlite.toml` at the repo
+root are overwritten right after that file is parsed, so a run that sets nothing measures the machine.
+When a limit is active the run says so once at startup:
+
+```
+Rate limits for this run: cache 20000 rps, 20000 burst, db none
+```
+
+A cache phase that pushes past a limit is not a failure. The Raft layer answers `RateLimit`, the
+benchmark backs off and retries until the bucket refills, so the phase measures the rate the limiter
+allows and not the rate the caller asked for.
+
+```
+200000 single cache PUTs with concurrency 128 took:
+702 ms -> 284900 inserts / s
+```
+
+With a 50k limit in place the same machine lands near 65k puts / s, so a cache rate that sits on your
+configured rps means you measured the limit and not the disk.
 
 > Note: When you test with rate-limiting, the transactional inserts in this basic benchmark are disabled.
 > The reason is that you might want to test for stability with a very high number of rows to insert, so that the test
@@ -108,10 +171,7 @@ mean ~300 RPS for the whole cluster (assuming even load balancing).
 
 ### Note
 
-If you are doing huge amounts of concurrent INSERTs, you may encounter raft heartbeat timeouts. This is due to a
-limitation that the heartbeats are sent with the replication logs and may get delayed too much with very high amounts of
-writes. If you need such a throughput, take a look at the example code `node_config()`. You should increase the values
-for `heartbeat_interval`, `election_timeout_min` and `election_timeout_max`.
-
-This limitation will go away with the next release of `openraft`, when heartbeats will be sent async and not be included
-in the replication anymore.
+Heartbeats travel on a connection of their own per peer and Raft group, apart from the socket that
+replicates, so a huge amount of concurrent INSERTs cannot delay one any more. A run does not need
+wider `heartbeat_interval`, `election_timeout_min` and `election_timeout_max` values to survive its
+own write load. A leader that loses its seat under load is a bug.
