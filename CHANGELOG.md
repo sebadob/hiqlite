@@ -811,7 +811,7 @@ one, together with the memory state machine.
 - `PUT`: with `{ "enable_elect": true|false }` changes it for all groups of that node in one call
 - `POST`: makes the node campaign for the leadership of all its groups. openraft runs its Pre-Vote
   round first, so the term is untouched when the node cannot win, and a node whose own elections are
-  disabled is refused by its own gate. A learner is refused on `POST`, it can never win an election.
+  disabled is refused before it probes. A learner is refused on `POST`, it can never win an election.
   A runtime change is in-memory only: a restart applies the node line's marker again, and every
   change is logged.
 
