@@ -169,9 +169,19 @@ pub fn set_enable_elect(state: &Arc<AppState>, raft_type: &RaftType, enable: boo
 /// Make this node campaign for the leadership of the given group.
 ///
 /// openraft always runs its Pre-Vote round first, so the term is untouched when this node cannot
-/// win, and a node with `enable_elect` off is refused by its own gate. There is no way to bypass
-/// either: a leader change that must happen is a leadership transfer, asked for by the node that
-/// holds the seat, and a campaign is only ever a request a healthy cluster can refuse.
+/// win: a live leader's lease is refused by every peer that follows it, and by this node itself
+/// while it follows that leader. The campaign is therefore a request a healthy cluster answers
+/// with a refusal. A leader change that must happen is a leadership transfer, asked for by the
+/// node that holds the seat.
+///
+/// This call is not gated by `enable_elect`: openraft gates the automatic election with that
+/// switch, and an explicit campaign from the application is its override, by design. What the
+/// switch does hold is the node's own automatic campaign. A campaign asked for here makes this
+/// node a leader only the way any campaign does - by a quorum granting.
+///
+/// The `/cluster/election` endpoint refuses a node whose elections are disabled before it gets
+/// here, which is where Hiqlite enforces the `election_disable` marker. Callers inside the crate
+/// must not treat this function as the gate.
 pub async fn trigger_elect(state: &Arc<AppState>, raft_type: &RaftType) -> Result<(), Error> {
     match raft_type {
         #[cfg(feature = "sqlite")]

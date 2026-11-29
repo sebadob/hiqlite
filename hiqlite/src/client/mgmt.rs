@@ -170,9 +170,16 @@ impl Client {
     /// Make a node campaign for the leadership of all its Raft groups.
     ///
     /// openraft runs a Pre-Vote round first, so the term is untouched when the node cannot win: a
-    /// live leader holding its lease is refused, and so is a node whose own elections are disabled.
-    /// The campaign is therefore a request a healthy cluster may refuse, and it is safe as a probe.
-    /// A learner is refused, and an embedded client can elect its own node only.
+    /// live leader holding its lease is refused, by the peers that follow it and by the probing
+    /// node itself. The campaign is therefore a request a healthy cluster may refuse, and it is
+    /// safe as a probe. A learner is refused, a node whose own elections are disabled is refused,
+    /// and an embedded client can elect its own node only.
+    ///
+    /// The node with its `election_disable` marker is refused before it probes. openraft gates the
+    /// automatic election with `enable_elect` and lets an explicit campaign past that gate, so a
+    /// campaign in a window where the cluster's leases have lapsed needs only the probing node's own
+    /// vote plus one peer's grant. Switch the node on first with
+    /// [`Self::set_node_election`], and switch it back off after the takeover.
     ///
     /// There is no way to bypass the Pre-Vote. When a leader change must happen, use
     /// [`Self::transfer_leadership`], which asks the node that currently holds the seat to hand it
@@ -180,11 +187,11 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// [`Error::Error`] when an embedded client asks another node to campaign, and the
-    /// [`Error`] of the campaign itself, locally from `openraft` and remotely as
-    /// [`Error::Token`] when the client has no API secret, [`Error::Connect`] when the node
-    /// does not answer, [`Error::Bincode`] for an answer that cannot be deserialized, and the
-    /// [`Error`] the node reports back.
+    /// [`Error::Error`] when an embedded client asks another node to campaign, and when the node's
+    /// own elections are disabled, and the [`Error`] of the campaign itself, locally from
+    /// `openraft` and remotely as [`Error::Token`] when the client has no API secret,
+    /// [`Error::Connect`] when the node does not answer, [`Error::Bincode`] for an answer that
+    /// cannot be deserialized, and the [`Error`] the node reports back.
     pub async fn elect_node(&self, node_id: NodeId) -> Result<ElectionState, Error> {
         if let Some(state) = &self.inner.state {
             if node_id != state.id {

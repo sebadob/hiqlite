@@ -633,8 +633,14 @@ pub(crate) async fn local_set_enable_elect(
 /// The local counterpart of `POST /cluster/election` for an embedded client's own node.
 ///
 /// A learner is refused outright: it can never win an election, it can only inflate the term. A node
-/// with its own elections disabled is refused by openraft's gate, and the campaign is a Pre-Vote
-/// probe, so a refusal never touches the term.
+/// whose own elections are disabled is refused too, in every one of its groups and before any group
+/// campaigns. openraft gates the automatic election with `enable_elect` and lets an explicit
+/// campaign past it, so this call is where Hiqlite enforces what the `election_disable` marker
+/// promises.
+///
+/// A campaign is openraft's Pre-Vote probe, so a node that cannot win a quorum never touches the
+/// term: a live leader's lease is refused by this node itself while it follows that leader, and by
+/// every peer following it.
 pub(crate) async fn local_elect(state: &Arc<AppState>) -> Result<ElectionState, Error> {
     for raft_type in raft_types() {
         let view = helpers::get_raft_view(state, &raft_type)?;
@@ -643,6 +649,26 @@ pub(crate) async fn local_elect(state: &Arc<AppState>) -> Result<ElectionState, 
                 format!(
                     "Node {} is a learner in the {:?} group and can never become a leader",
                     state.id, raft_type
+                )
+                .into(),
+            ));
+        }
+    }
+
+    // The marker is the operator's word that this node must never lead, and openraft's explicit
+    // campaign is the one path around it: `Trigger::elect` is not gated by `enable_elect`. A
+    // campaign needs only this node's own vote plus one peer's grant, so in a window where the
+    // cluster's leases have lapsed a single API call would install the leader the whole cluster is
+    // configured to prevent, and nothing moves it off the seat afterwards. Every group is checked
+    // before the first campaign, so a group that refuses leaves none campaigning.
+    for raft_type in raft_types() {
+        if !helpers::is_elect_enabled(state, &raft_type) {
+            return Err(Error::Error(
+                format!(
+                    "Node {} has its elections disabled for the {raft_type:?} group, so it must \
+                     not campaign. Enable them first with PUT /cluster/election \
+                     {{\"enable_elect\":true}}, or set_node_election({}, true) from a client",
+                    state.id, state.id
                 )
                 .into(),
             ));
