@@ -140,7 +140,7 @@ async fn by_default_a_follower_deletes_its_state_for_the_restore() {
     plant_state(&dir);
 
     let source = BackupSource::File(format!("{dir}/does_not_exist.sqlite"));
-    let start = hiqlite::start_node_from_backup(config(2, 3, &dir, 37291), source);
+    let start = hiqlite::start_node_from_backup(config(2, 3, &dir, 37401), source);
     let res = tokio::time::timeout(Duration::from_secs(5), start).await;
     if let Ok(res) = res {
         panic!("node 2 cannot start without node 1: {:?}", res.err());
