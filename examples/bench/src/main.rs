@@ -53,7 +53,7 @@ pub struct Options {
     /// This config value has probably the biggest impact in very write heavy scenarios. Every
     /// 'logs_until_snapshot' log entries, Hiqlite will trigger a snapshot of the whole DB and purge
     /// old logs.
-    #[clap(short, long, default_value = "10000")]
+    #[clap(short, long, default_value = "1000000")]
     pub logs_until_snapshot: u64,
 }
 
@@ -131,33 +131,24 @@ async fn node_config(nodes: Vec<Node>, options: &Options) -> NodeConfig {
     // on disk is used and the faster a database can be rebuilt, but the more it will have an
     // impact for very high write scenarios, because these snapshots and purging do take time and
     // compute.
-    // By default, Hiqlite triggers a snapshot every 10k logs.
+    // By default, Hiqlite triggers a snapshot every 100k logs.
     let mut raft_config = NodeConfig::default_raft_config(options.logs_until_snapshot);
 
-    // These 3 values have a quite big impact as well.
-    // They decide how quickly a leader switch-over will happen, which means lower downtime in
-    // case of a node crash, but also higher possibility of unnecessary switches because of short
-    // term network issues.
-    // Also, if you are writing a huge amount of data, the Raft may start lagging in the current
-    // implementation if the `heartbeat_interval` is too short. In the next iteration, we will be
-    // able to get rid of this, but this is unstable right now. You may see this especially with
-    // the `bench` example when writing lots of data concurrently.
-    // `HEARTBEAT_MS` overrides the interval for measurements, which also sets openraft's timeout
-    // for an AppendEntries RPC.
-    raft_config.heartbeat_interval = std::env::var("HEARTBEAT_MS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(500);
-    // Both must stay above `heartbeat_interval`, which openraft also uses as the timeout of a
-    // single AppendEntries RPC.
-    raft_config.election_timeout_min = std::env::var("ELECTION_MIN_MS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(1500);
-    raft_config.election_timeout_max = std::env::var("ELECTION_MAX_MS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(2500);
+    // These 3 values decide how quickly a leader switch-over happens, which is lower downtime on a
+    // node crash and a higher chance of a switch over a short-term network issue. A heartbeat
+    // travels on a socket of its own now, so a heavy write run does not need wider values than the
+    // library defaults, and the `HEARTBEAT_MS`, `ELECTION_MIN_MS` and `ELECTION_MAX_MS` variables
+    // override them for a measurement. openraft uses the heartbeat interval as the timeout of a
+    // single AppendEntries RPC too, and the min must stay above it.
+    if let Ok(value) = std::env::var("HEARTBEAT_MS") {
+        raft_config.heartbeat_interval = value.parse().expect("HEARTBEAT_MS must be a number");
+    }
+    if let Ok(value) = std::env::var("ELECTION_MIN_MS") {
+        raft_config.election_timeout_min = value.parse().expect("ELECTION_MIN_MS must be a number");
+    }
+    if let Ok(value) = std::env::var("ELECTION_MAX_MS") {
+        raft_config.election_timeout_max = value.parse().expect("ELECTION_MAX_MS must be a number");
+    }
 
     // This value may be interesting when you are able to execute high amounts of batched writes.
     // `MAX_PAYLOAD_ENTRIES` overrides it for measurements against the append window.
@@ -196,14 +187,11 @@ async fn node_config(nodes: Vec<Node>, options: &Options) -> NodeConfig {
     //
     config.cache_storage_disk = false;
 
-    // The only reason we set the WAL size to 8MB here is because of the possibly huge transactional
-    // inserts with a high row count and low concurrency. At least for `hiqlite-wal`, the WAL size
-    // should not have any negative impact on performance, as long as you don't go crazy low like
-    // only a few kB. This value basically just needs tuning to each application specifically.
-    // The default value here is `2MB`. If you adjust it, you should do it in combination with
-    // `HQL_LOGS_UNTIL_SNAPSHOT` / `logs_until_snapshot`. Try to aim for having max 3-4 WAL files
-    // around at all times. Exact values cannot be given, since it depends on the size of DB
-    // queries your application uses.
+    // 64 MB keeps a run at the WAL shape the throughput numbers below are measured on: a new WAL
+    // file every 30 s at most, and no more than five of them around at any time. For `hiqlite-wal`
+    // the size itself has no negative impact on performance, as long as it is not crazy low like a
+    // few kB, so tune it together with `HQL_LOGS_UNTIL_SNAPSHOT` / `logs_until_snapshot`, and to
+    // the query size of the application.
     //
     // The only very important thing to note is, that the `wal_size` should be at least 3x your
     // biggest query size. If a query does not fit inside a single WAL, you will get a panic at
@@ -213,7 +201,7 @@ async fn node_config(nodes: Vec<Node>, options: &Options) -> NodeConfig {
     config.wal_size = std::env::var("WAL_SIZE_MB")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(8)
+        .unwrap_or(64)
         * 1024
         * 1024;
 
@@ -288,7 +276,7 @@ async fn main() -> Result<(), Error> {
             db_rps: opts.db_rps,
             db_burst: opts.db_burst,
             rows: opts.rows,
-            logs_until_snapshot: 10_000,
+            logs_until_snapshot: 1_000_000,
         };
 
         client.migrate::<Migrations>().await?;

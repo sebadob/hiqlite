@@ -49,13 +49,30 @@ cargo run --release -- cluster -c 16 -r 100000
 cargo run --release -- cluster -c 64 -r 100000 -l 100000
 ```
 
-The throughput you can achieve here depends highly on your disk and the snapshot threshold for logs.  
-For instance, by default Hiqlite will trigger a DB snapshot every 10_000 logs which provides a good balance between disk
-space used and throughput. If you require higher throughput though, you can trade disk space for it and for instance
-increase the threshold to 100_000 logs. Keep in mind that there is a limit to this value which makes sense, because the
-higher it is, the longer snapshots and logs purging will take when it happens.
+The throughput you can achieve here depends highly on your disk and the snapshot threshold for logs.
+The example runs with `-l 1000000` and a 64 MB WAL, which is the shape the throughput numbers in
+`MEASUREMENTS.md` are measured on. Hiqlite itself defaults to a 8 MiB WAL and `logs_until_snapshot`
+100_000, which is a sane balance for an application. Higher thresholds trade disk space for
+throughput, and a very high one means a long snapshot and a long log purge when it happens.
 
 The biggest gains can be made when you can batch inserts into transactions, as you can see from executing the benchmark.
+
+## Tuning the Snapshot Threshold and the WAL Size
+
+Both numbers are best derived from the write rate of a run, and the bench prints that rate. Start
+from a run with the defaults, take the inserts per second it reports, and work from there.
+
+- Aim for at most one snapshot per minute. `logs_until_snapshot` is a count of log entries, so the
+  number is your entry rate times 60. A run at 200k inserts / s wants 12_000_000, a run at 20k
+  wants 1_200_000.
+- Aim for at most five WAL files around at any time, and a new file at most every 30 s. A WAL file
+  is full of log entries, so the size is 30 s of your write volume in bytes. Measure it rather than
+  guess it: `./stability_stats.sh` counts WAL roll-overs and WAL bytes from the `wal_no` counter of
+  the node logs, and `WAL_SIZE_MB` moves it for the next run.
+- Tune the two together, because the log a node keeps is the log since its last snapshot. A snapshot
+  every minute and a new WAL every 30 s is what leaves a node two live files and room for the
+  restart of a peer, and a threshold that is ten times too small is what makes a run spend its time
+  copying the whole database.
 
 ## Mimicked Network Latency
 
@@ -142,15 +159,16 @@ Rate limits for this run: cache 20000 rps, 20000 burst, db none
 ```
 
 A cache phase that pushes past a limit is not a failure. The Raft layer answers `RateLimit`, the
-benchmark backs off and retries, and the hits are counted, so the phase reports them:
+benchmark backs off and retries until the bucket refills, so the phase measures the rate the limiter
+allows and not the rate the caller asked for.
 
 ```
 200000 single cache PUTs with concurrency 128 took:
-702 ms -> 284900 inserts / s (cache backpressure hits: 0)
+702 ms -> 284900 inserts / s
 ```
 
-With a 50k limit in place the same machine lands near 65k puts / s with the hits counted, so a cache
-rate sitting on your configured rps means you measured the limit and not the disk.
+With a 50k limit in place the same machine lands near 65k puts / s, so a cache rate that sits on your
+configured rps means you measured the limit and not the disk.
 
 > Note: When you test with rate-limiting, the transactional inserts in this basic benchmark are disabled.
 > The reason is that you might want to test for stability with a very high number of rows to insert, so that the test
@@ -172,10 +190,8 @@ mean ~300 RPS for the whole cluster (assuming even load balancing).
 
 ### Note
 
-If you are doing huge amounts of concurrent INSERTs, you may encounter raft heartbeat timeouts. This is due to a
-limitation that the heartbeats are sent with the replication logs and may get delayed too much with very high amounts of
-writes. If you need such a throughput, take a look at the example code `node_config()`. You should increase the values
-for `heartbeat_interval`, `election_timeout_min` and `election_timeout_max`.
-
-This limitation will go away with the next release of `openraft`, when heartbeats will be sent async and not be included
-in the replication anymore.
+Heartbeats travel on a connection of their own per peer and Raft group, apart from the socket that
+replicates, so a huge amount of concurrent INSERTs cannot delay one any more. A run does not need
+wider `heartbeat_interval`, `election_timeout_min` and `election_timeout_max` values to survive its
+own write load. A leader that loses its seat under load is a bug, and `STALL_FINDINGS.md` is the
+record of the one that used to do exactly that.

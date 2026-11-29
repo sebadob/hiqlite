@@ -398,15 +398,16 @@ Practical consequences:
    vote plus one peer's grant to be a quorum of three, so it can install a leader the operator has
    declared must never lead. A leader change that must happen is
    `POST /cluster/transfer_leader`, asked of the node that holds the seat.
-5. **Failover time is the election timeout, not the API call.** `election_timeout_min` is 1500 ms
-   and `election_timeout_max` is 3000 ms by default, the leader lease adds on top. A node that is
-   enabled for elections takes over within a few seconds, not instantly.
+5. **Failover time is the election timeout, not the API call.** `election_timeout_min` is 250 ms
+   and `election_timeout_max` is 500 ms by default, the leader lease adds on top. A node that is
+   enabled for elections takes over in well under a second, not instantly.
 6. **Learners are not part of this.** A learner never wins, cannot promote itself, and `POST`
    refuses it. Use the `learner_only` marker for read replicas and for re-adding a node you wiped.
-7. **Keep the geo node's latency out of the tuning knobs.** Defaults (heartbeat 500 ms, election
-   1500-3000 ms, snapshot install timeout 10 s) work for a geo voter. If you shorten the election
-   timeouts, you get unnecessary leader switches over a far link; the geo node also needs the
-   snapshot transfer to fit into `install_snapshot_timeout`.
+7. **Put the geo node's latency into the tuning knobs.** The defaults (heartbeat 100 ms, election
+   250-500 ms) are tuned for a LAN, and a window that a far link can overrun switches leaders on
+   latency alone. On a geo link raise `election_timeout_min` and `election_timeout_max` well above
+   four times the round trip, keep `heartbeat_interval` below the min, and make sure a full snapshot
+   transfer fits into `install_snapshot_timeout`.
 8. **The marker does not change what the geo node stores.** Its WAL, snapshots and state machine
    are identical to any other voter's, so disk sizing, backup and restore behave the same
    everywhere.

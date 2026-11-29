@@ -422,37 +422,6 @@ impl AppendWire for AppendCache {
 /// application's call, so this is the loud marker that one got away too big.
 pub(crate) const WARN_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
-/// Warns when a serialized Raft request is over `WARN_REQUEST_BYTES`, and shows what the payload is
-/// made of. Only the over-budget path pays for measuring.
-#[inline]
-fn warn_if_request_is_huge(req: &RaftStreamRequest, id: usize) {
-    let bytes = serialize_serde(req).len();
-    if bytes > WARN_REQUEST_BYTES {
-        let mut sizes = req.entry_sizes();
-        sizes.sort_unstable();
-        sizes.reverse();
-        let top: Vec<usize> = sizes.into_iter().take(3).collect();
-        let entries = req.append_entries();
-        warn!(
-            r"
-    Raft request {:?} (id {}) carries {} entries and is {} bytes, over the {} byte budget: it
-    travels the network as a single message, the follower has to collect and decode it as a
-    single message, and everything else on this connection queues up behind it. Split the
-    payload in the application. This may work, but it can trigger Raft issues on slower
-    networks. Largest entries: {:?}
-    Sample of the payload: {}
-            ",
-            req.kind(),
-            id,
-            entries,
-            bytes,
-            WARN_REQUEST_BYTES,
-            top,
-            req.entry_sample(),
-        );
-    }
-}
-
 /// The wire's snapshot message builder, so the chunk helper stays generic over both groups.
 type SnapshotRequestFn = fn(
     (
@@ -920,7 +889,6 @@ impl NetworkStreaming {
                 };
 
                 if let Some((target, payload)) = stream_req {
-                    warn_if_request_is_huge(&payload, request_id);
                     let kind = payload.kind();
 
                     let bytes = serialize_serde(&WireEnvelope::Message(payload));
@@ -982,6 +950,13 @@ impl NetworkStreaming {
         let mut request_id = 0usize;
 
         'outer: loop {
+            // Nothing can leave before the next socket is open, and openraft gives up on a
+            // heartbeat at its own interval, so whatever queued up during an outage is stale by the
+            // time there is a connection again. Sending it then answers requests nobody waits for.
+            if Self::drain_stale_heartbeats(&rx) {
+                break 'outer;
+            }
+
             // A node starts stopped, and its endpoints reject a socket until startup is finished, so
             // a stopped node has to keep polling this flag rather than leave on its first read.
             if is_raft_stopped.load(Ordering::Relaxed) {
@@ -1004,6 +979,7 @@ impl NetworkStreaming {
             };
 
             debug!("Raft heartbeat socket to node {} is open", node.id);
+            let read_timeout = Duration::from_millis(heartbeat_interval);
 
             loop {
                 let Ok(req) = rx.recv_async().await else {
@@ -1047,20 +1023,33 @@ impl NetworkStreaming {
                     break;
                 }
 
-                let Ok(frame) = socket.read_frame().await else {
+                // openraft gives up on a heartbeat at its own interval, so waiting far past that
+                // only keeps this socket busy while the leader already moved on. The floor keeps a
+                // zero interval, which openraft accepts, from turning this into a spin loop.
+                let read = time::timeout(read_timeout, socket.read_frame()).await;
+                let Ok(Ok(frame)) = read else {
                     target.fail(Error::Connect(
-                        "the peer did not answer the heartbeat".into(),
+                        "the peer did not answer the heartbeat in time".into(),
                     ));
                     break;
                 };
 
                 // The answer of the request just sent, on a socket that carries one at a time.
                 let mut chunks = ChunkAssembler::new();
-                let Some(answer) = Self::decode_answer(&mut chunks, &frame) else {
-                    target.fail(Error::Connect(
-                        "the peer answered the heartbeat with nothing".into(),
-                    ));
-                    break;
+                let answer = match Self::decode_answer(&mut chunks, &frame) {
+                    Ok(Some(answer)) => answer,
+                    Ok(None) => {
+                        target.fail(Error::Connect(
+                            "the peer answered the heartbeat with nothing".into(),
+                        ));
+                        break;
+                    }
+                    Err(_) => {
+                        target.fail(Error::Connect(
+                            "the peer answered the heartbeat with a broken payload".into(),
+                        ));
+                        break;
+                    }
                 };
                 if answer.request_id != id {
                     target.fail(Error::Connect(format!(
@@ -1075,6 +1064,29 @@ impl NetworkStreaming {
             warn!("Raft heartbeat socket to node {} is gone", node.id);
             time::sleep(Duration::from_millis(heartbeat_interval)).await;
         }
+    }
+
+    /// Fails the heartbeats that queued up while this socket had no connection to send them on.
+    /// openraft gives up on a heartbeat at its own interval, so a queue carried through an outage
+    /// holds requests whose caller stopped waiting long ago, and a reconnect must not answer a burst
+    /// of them. Same treatment as the data path's drain: each caller gets its transport error.
+    /// `true` when a shutdown request was among the drained ones.
+    fn drain_stale_heartbeats(rx: &flume::Receiver<RaftRequest>) -> bool {
+        let mut dropped = 0usize;
+        let mut shutdown = false;
+        while let Ok(req) = rx.try_recv() {
+            match req {
+                RaftRequest::Shutdown => shutdown = true,
+                req => {
+                    dropped += 1;
+                    Self::fail_heartbeat_request(req, "no heartbeat socket was open for it");
+                }
+            }
+        }
+        if dropped > 0 {
+            debug!("failed {dropped} heartbeat requests that had no socket to travel on");
+        }
+        shutdown
     }
 
     /// The caller of a request the heartbeat socket cannot deliver.
@@ -1105,31 +1117,39 @@ impl NetworkStreaming {
 
     /// One response frame of a peer into its answer, chunks assembled.
     ///
-    /// `None` when the frame carries no answer: a control frame, a chunk still missing its pieces,
-    /// or a payload that does not decode. `Err` is the connection ending, which a caller answers by
-    /// reconnecting.
-    fn decode_answer(chunks: &mut ChunkAssembler, frame: &Frame) -> Option<RaftStreamResponse> {
+    /// `Ok(None)` when the frame carries no answer: a control frame, or a chunk still missing its
+    /// pieces. `Err` is a payload that does not decode, and the caller has to drop that connection:
+    /// the reorder buffer delivers strictly by request id, so one answer that is thrown away leaves
+    /// every later answer of that connection waiting inside it, and nothing would reconnect.
+    fn decode_answer(
+        chunks: &mut ChunkAssembler,
+        frame: &Frame,
+    ) -> Result<Option<RaftStreamResponse>, Error> {
         match frame.opcode {
             OpCode::Continuation | OpCode::Text | OpCode::Ping | OpCode::Pong | OpCode::Close => {
-                None
+                Ok(None)
             }
             OpCode::Binary => {
                 let bytes = &*frame.payload;
                 match deserialize_serde::<WireEnvelope<RaftStreamResponse>>(bytes) {
-                    Ok(WireEnvelope::Message(payload)) => Some(payload),
+                    Ok(WireEnvelope::Message(payload)) => Ok(Some(payload)),
                     // A peer sends a big response in pieces, and only the assembled one goes on
                     // to openraft.
                     Ok(WireEnvelope::Chunk(chunk)) => {
-                        let bytes = chunks.take(&chunk)?;
+                        let Some(bytes) = chunks.take(&chunk) else {
+                            return Ok(None);
+                        };
                         match deserialize_serde::<WireEnvelope<RaftStreamResponse>>(&bytes) {
-                            Ok(WireEnvelope::Message(payload)) => Some(payload),
+                            Ok(WireEnvelope::Message(payload)) => Ok(Some(payload)),
                             Ok(WireEnvelope::Chunk(_)) => {
                                 error!("A reassembled response carries chunks again");
-                                None
+                                Err(Error::Connect(
+                                    "a reassembled raft response carries chunks again".into(),
+                                ))
                             }
                             Err(err) => {
                                 error!("Error deserializing a reassembled response: {err:?}");
-                                None
+                                Err(Error::Bincode(err.to_string()))
                             }
                         }
                     }
@@ -1137,7 +1157,7 @@ impl NetworkStreaming {
                         // corrupt frame from a cluster member: drop the connection instead of
                         // panicking the raft client task
                         error!("Error deserializing raft response from member: {err:?}");
-                        None
+                        Err(Error::Bincode(err.to_string()))
                     }
                 }
             }
@@ -1171,18 +1191,27 @@ impl NetworkStreaming {
                     break;
                 }
             };
-            let Some(payload) = Self::decode_answer(&mut chunks, &frame) else {
-                if frame.opcode == OpCode::Close {
+            match Self::decode_answer(&mut chunks, &frame) {
+                Ok(Some(payload)) => {
+                    if let Err(err) = tx.send_async(RaftRequest::StreamResponse(payload)).await {
+                        error!(
+                            "Error sending Response to Raft client stream manager: {:?}",
+                            err
+                        );
+                    }
+                }
+                Ok(None) => {
+                    if frame.opcode == OpCode::Close {
+                        break;
+                    }
+                }
+                // One answer is lost for good, and the reorder buffer hands out strictly in send
+                // order, so every answer behind it would wait inside it on a connection that nobody
+                // reconnects. Ending the reader is what makes the client task reconnect.
+                Err(_) => {
+                    error!("Raft client stream reader drops the connection after a bad response");
                     break;
                 }
-                continue;
-            };
-
-            if let Err(err) = tx.send_async(RaftRequest::StreamResponse(payload)).await {
-                error!(
-                    "Error sending Response to Raft client stream manager: {:?}",
-                    err
-                );
             }
         }
 
@@ -1199,39 +1228,53 @@ impl NetworkStreaming {
         while let Some(payload) = queue.next().await {
             match payload {
                 WritePayload::Payload(id, bytes) => {
-                    // Over one chunk of payload the message goes out in pieces, which the peer
-                    // reassembles before it hands the request to openraft. A single frame of a few
-                    // hundred MB is refused by the WebSocket reader outright.
-                    if bytes.len() <= WIRE_CHUNK_BYTES {
-                        let frame = Frame::binary(Payload::from(bytes));
-                        if let Err(err) = write.write_frame(frame).await {
-                            error!("Client Stream error: {:?}", err);
-                            break;
-                        }
-                        continue;
+                    // The writer is the one place that holds the finished wire bytes of a request,
+                    // and this task has nothing else to do with them, so the size is looked at here
+                    // and not on the task that produced them. Over one chunk of payload the message
+                    // goes out in pieces, which the peer reassembles before it hands the request to
+                    // openraft. A single frame of a few hundred MB is refused by the WebSocket
+                    // reader outright.
+                    let len = bytes.len();
+                    let chunks = len.div_ceil(WIRE_CHUNK_BYTES);
+                    if len > WARN_REQUEST_BYTES {
+                        warn!(
+                            r"
+    Raft request {id} is {len} bytes on the wire, over the {WARN_REQUEST_BYTES} byte budget: it
+    travels as {chunks} chunks, the follower collects them into a single message before openraft
+    sees it, and everything else on this connection queues up behind it. Split the payload in the
+    application. This may work, but it can trigger Raft issues on slower networks.
+                            "
+                        );
+                    } else if chunks > 1 {
+                        warn!("Raft request {id} is {len} bytes, sending it as {chunks} chunks");
                     }
 
-                    let last = bytes.len().div_ceil(WIRE_CHUNK_BYTES);
-                    warn!(
-                        "Raft request {id} is {} bytes, sending it as {last} chunks",
-                        bytes.len()
-                    );
                     let mut broken = false;
-                    for (seq, data) in bytes.chunks(WIRE_CHUNK_BYTES).enumerate() {
-                        let env = WireEnvelope::<RaftStreamRequest>::Chunk(WireChunk {
-                            group: id,
-                            seq: seq as u32,
-                            last: seq + 1 == last,
-                            data: data.to_vec(),
-                        });
-                        let frame = Frame::binary(Payload::from(serialize_serde(&env)));
-                        if let Err(err) = write.write_frame(frame).await {
-                            error!("Client Stream error: {:?}", err);
+                    if chunks == 1 {
+                        if write
+                            .write_frame(Frame::binary(Payload::from(bytes)))
+                            .await
+                            .is_err()
+                        {
                             broken = true;
-                            break;
+                        }
+                    } else {
+                        for (seq, data) in bytes.chunks(WIRE_CHUNK_BYTES).enumerate() {
+                            let env = WireEnvelope::<RaftStreamRequest>::Chunk(WireChunk {
+                                group: id,
+                                seq: seq as u32,
+                                last: seq + 1 == chunks,
+                                data: data.to_vec(),
+                            });
+                            let frame = Frame::binary(Payload::from(serialize_serde(&env)));
+                            if write.write_frame(frame).await.is_err() {
+                                broken = true;
+                                break;
+                            }
                         }
                     }
                     if broken {
+                        error!("Client Stream error: the peer stopped reading");
                         break;
                     }
                 }

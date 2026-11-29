@@ -49,64 +49,6 @@ pub enum RaftStreamRequest {
 }
 
 impl RaftStreamRequest {
-    /// The first entry of a data plane append, printed by the huge request warning to show what
-    /// the payload actually is.
-    pub(crate) fn entry_sample(&self) -> String {
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::AppendDB((_, req)) => sample_entry(&req.entries),
-            #[cfg(feature = "cache")]
-            Self::AppendCache((_, req)) => sample_entry(&req.entries),
-            #[cfg(feature = "sqlite")]
-            Self::VoteDB(_) | Self::SnapshotDB(_) | Self::TransferLeaderDB(_) => {
-                String::from("not an append")
-            }
-            #[cfg(feature = "cache")]
-            Self::VoteCache(_) | Self::SnapshotCache(_) | Self::TransferLeaderCache(_) => {
-                String::from("not an append")
-            }
-        }
-    }
-
-    /// The serialized size of every entry in a data plane append, empty for the other requests.
-    /// Only built by the huge request warning, which is already an alarm.
-    pub(crate) fn entry_sizes(&self) -> Vec<usize> {
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::AppendDB((_, req)) => req
-                .entries
-                .iter()
-                .map(|e| serialize_serde(e).len())
-                .collect(),
-            #[cfg(feature = "cache")]
-            Self::AppendCache((_, req)) => req
-                .entries
-                .iter()
-                .map(|e| serialize_serde(e).len())
-                .collect(),
-            #[cfg(feature = "sqlite")]
-            Self::VoteDB(_) | Self::SnapshotDB(_) | Self::TransferLeaderDB(_) => Vec::new(),
-            #[cfg(feature = "cache")]
-            Self::VoteCache(_) | Self::SnapshotCache(_) | Self::TransferLeaderCache(_) => {
-                Vec::new()
-            }
-        }
-    }
-
-    /// The number of entries in a data plane append, `0` for every other request.
-    pub(crate) fn append_entries(&self) -> usize {
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::AppendDB((_, req)) => req.entries.len(),
-            #[cfg(feature = "cache")]
-            Self::AppendCache((_, req)) => req.entries.len(),
-            #[cfg(feature = "sqlite")]
-            Self::VoteDB(_) | Self::SnapshotDB(_) | Self::TransferLeaderDB(_) => 0,
-            #[cfg(feature = "cache")]
-            Self::VoteCache(_) | Self::SnapshotCache(_) | Self::TransferLeaderCache(_) => 0,
-        }
-    }
-
     /// The request kind, for the log lines that have to name a request a connection is waiting on.
     pub(crate) fn kind(&self) -> RequestKind {
         match self {
@@ -836,16 +778,6 @@ where
         // replication stream and retries, which is what the old InstallSnapshotError did.
         other => StreamingError::Closed(openraft::errors::ReplicationClosed::new(other)),
     }
-}
-
-/// The first entry of a payload, truncated in debug form, for the huge request warning.
-fn sample_entry<E: std::fmt::Debug>(entries: &[E]) -> String {
-    let Some(first) = entries.first() else {
-        return String::from("empty payload");
-    };
-    let text = format!("{first:?}");
-    let cut: String = text.chars().take(300).collect();
-    format!("{cut} (debug form {} chars)", text.len())
 }
 
 #[cfg(test)]

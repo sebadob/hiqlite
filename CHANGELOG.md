@@ -30,6 +30,15 @@ We also dropped `deadpool` and a blocking task spawn for each query to the DB in
 read pool based on channels and actors. Performance was improved by almost 3x in some cases in
 combination with the also improved `query_map*` functions.
 
+A heartbeat travels on a connection of its own per peer and Raft group now, apart from the socket
+that replicates, so replication load can never delay one. That is what lets the Raft timing defaults
+be much tighter than before: `heartbeat_interval` is 100 ms, `election_timeout_min` 250 ms and
+`election_timeout_max` 500 ms. A node starts an election a random distance inside that window after
+its last contact with the leader, which is two and a half to five heartbeats, so a leader that stops
+answering is replaced within about half a second. `wal_size` goes to 8 MiB and
+`logs_until_snapshot` to 100 000. Both were deliberately small while the transport was unstable,
+and both are throughput levers now that it is not.
+
 ### Breaking
 
 **You will not be able to downgrade from this version back to any earlier one! Create backups if you
@@ -856,6 +865,13 @@ yet, but a good starting point.
   that stopped talking: the follower calls an election, and writes come back as a forward to a
   leader that is not there. Heartbeats travel on a connection of their own per peer and Raft group
   now, apart from replication, so replication load cannot delay one.
+- A response frame that fails to decode left its request unanswered inside the reorder buffer, and
+  every answer behind it waits there on a connection that nobody reconnects. Such a frame drops its
+  connection now, which is what the reader did before the pipelined transport.
+- A heartbeat socket queues its requests while its peer is unreachable. openraft stops waiting for a
+  heartbeat at its own interval, so the queue is drained between reconnect attempts and its callers
+  get their transport errors there instead of a burst of stale requests after the reconnect. The
+  socket also gives up on an answer that never arrives, after twice the heartbeat interval.
 - `/ready` answered `400 Bad Request` while a node was replaying its log, while it had no leader
   yet, while it was not a member of a healthy group, and while it was shutting down. All four are
   "not usable right now, ask again later", which is `503`, and `docs/operations.md` has always said
