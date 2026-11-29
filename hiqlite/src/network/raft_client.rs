@@ -1,7 +1,7 @@
 use crate::Node;
 use crate::NodeId;
 use crate::app_state::RaftType;
-use crate::helpers::{deserialize_serde, serialize_serde};
+use crate::helpers::{deserialize, serialize};
 use crate::network::raft_server::{
     RaftStreamRequest, RaftStreamResponse, RaftStreamResponsePayload, RequestKind,
     SnapshotWireRequest,
@@ -368,7 +368,9 @@ impl AppendWire for AppendDb {
     #[inline]
     fn response(payload: RaftStreamResponsePayload) -> Option<AppendAnswer<Self::Config>> {
         match payload {
-            RaftStreamResponsePayload::AppendDB(res) => Some(res),
+            RaftStreamResponsePayload::AppendDB(res) => {
+                Some(res.map(Into::into).map_err(|err| err.0))
+            }
             _ => None,
         }
     }
@@ -404,7 +406,9 @@ impl AppendWire for AppendCache {
     #[inline]
     fn response(payload: RaftStreamResponsePayload) -> Option<AppendAnswer<Self::Config>> {
         match payload {
-            RaftStreamResponsePayload::AppendCache(res) => Some(res),
+            RaftStreamResponsePayload::AppendCache(res) => {
+                Some(res.map(Into::into).map_err(|err| err.0))
+            }
             _ => None,
         }
     }
@@ -823,13 +827,14 @@ impl NetworkStreaming {
 
                 let stream_req = match req {
                     #[cfg(feature = "sqlite")]
-                    RaftRequest::AppendDB((target, req)) => {
-                        Some((target, RaftStreamRequest::AppendDB((request_id, req))))
-                    }
+                    RaftRequest::AppendDB((target, req)) => Some((
+                        target,
+                        RaftStreamRequest::AppendDB((request_id, req.into())),
+                    )),
                     #[cfg(feature = "sqlite")]
                     RaftRequest::VoteDB((ack, req)) => Some((
                         AckTarget::Call(ack),
-                        RaftStreamRequest::VoteDB((request_id, req)),
+                        RaftStreamRequest::VoteDB((request_id, req.into())),
                     )),
                     #[cfg(feature = "sqlite")]
                     RaftRequest::SnapshotDB((ack, mut req)) => {
@@ -839,17 +844,18 @@ impl NetworkStreaming {
                     #[cfg(feature = "sqlite")]
                     RaftRequest::TransferLeaderDB((ack, req)) => Some((
                         AckTarget::Call(ack),
-                        RaftStreamRequest::TransferLeaderDB((request_id, req)),
+                        RaftStreamRequest::TransferLeaderDB((request_id, req.into())),
                     )),
 
                     #[cfg(feature = "cache")]
-                    RaftRequest::AppendCache((target, req)) => {
-                        Some((target, RaftStreamRequest::AppendCache((request_id, req))))
-                    }
+                    RaftRequest::AppendCache((target, req)) => Some((
+                        target,
+                        RaftStreamRequest::AppendCache((request_id, req.into())),
+                    )),
                     #[cfg(feature = "cache")]
                     RaftRequest::VoteCache((ack, req)) => Some((
                         AckTarget::Call(ack),
-                        RaftStreamRequest::VoteCache((request_id, req)),
+                        RaftStreamRequest::VoteCache((request_id, req.into())),
                     )),
                     #[cfg(feature = "cache")]
                     RaftRequest::SnapshotCache((ack, mut req)) => {
@@ -859,7 +865,7 @@ impl NetworkStreaming {
                     #[cfg(feature = "cache")]
                     RaftRequest::TransferLeaderCache((ack, req)) => Some((
                         AckTarget::Call(ack),
-                        RaftStreamRequest::TransferLeaderCache((request_id, req)),
+                        RaftStreamRequest::TransferLeaderCache((request_id, req.into())),
                     )),
 
                     RaftRequest::StreamResponse(resp) => {
@@ -891,7 +897,8 @@ impl NetworkStreaming {
                 if let Some((target, payload)) = stream_req {
                     let kind = payload.kind();
 
-                    let bytes = serialize_serde(&WireEnvelope::Message(payload));
+                    let bytes = serialize(&WireEnvelope::Message(payload))
+                        .expect("a Raft request must serialize");
                     if let Err(err) = tx_write
                         .send_async(WritePayload::Payload(request_id, bytes))
                         .await
@@ -988,13 +995,15 @@ impl NetworkStreaming {
 
                 let (target, payload) = match req {
                     #[cfg(feature = "sqlite")]
-                    RaftRequest::AppendDB((target, req)) => {
-                        (target, RaftStreamRequest::AppendDB((request_id, req)))
-                    }
+                    RaftRequest::AppendDB((target, req)) => (
+                        target,
+                        RaftStreamRequest::AppendDB((request_id, req.into())),
+                    ),
                     #[cfg(feature = "cache")]
-                    RaftRequest::AppendCache((target, req)) => {
-                        (target, RaftStreamRequest::AppendCache((request_id, req)))
-                    }
+                    RaftRequest::AppendCache((target, req)) => (
+                        target,
+                        RaftStreamRequest::AppendCache((request_id, req.into())),
+                    ),
 
                     RaftRequest::Shutdown => break 'outer,
 
@@ -1013,9 +1022,10 @@ impl NetworkStreaming {
                 let id = request_id;
                 request_id += 1;
 
-                let write = socket.write_frame(Frame::binary(Payload::from(serialize_serde(
-                    &WireEnvelope::Message(payload),
-                ))));
+                let write = socket.write_frame(Frame::binary(Payload::from(
+                    serialize(&WireEnvelope::Message(payload))
+                        .expect("a Raft heartbeat must serialize"),
+                )));
                 if write.await.is_err() {
                     target.fail(Error::Connect(
                         "the peer stopped reading the heartbeat".into(),
@@ -1131,7 +1141,7 @@ impl NetworkStreaming {
             }
             OpCode::Binary => {
                 let bytes = &*frame.payload;
-                match deserialize_serde::<WireEnvelope<RaftStreamResponse>>(bytes) {
+                match deserialize::<WireEnvelope<RaftStreamResponse>>(bytes) {
                     Ok(WireEnvelope::Message(payload)) => Ok(Some(payload)),
                     // A peer sends a big response in pieces, and only the assembled one goes on
                     // to openraft.
@@ -1139,7 +1149,7 @@ impl NetworkStreaming {
                         let Some(bytes) = chunks.take(&chunk) else {
                             return Ok(None);
                         };
-                        match deserialize_serde::<WireEnvelope<RaftStreamResponse>>(&bytes) {
+                        match deserialize::<WireEnvelope<RaftStreamResponse>>(&bytes) {
                             Ok(WireEnvelope::Message(payload)) => Ok(Some(payload)),
                             Ok(WireEnvelope::Chunk(_)) => {
                                 error!("A reassembled response carries chunks again");
@@ -1266,7 +1276,9 @@ impl NetworkStreaming {
                                 last: seq + 1 == chunks,
                                 data: data.to_vec(),
                             });
-                            let frame = Frame::binary(Payload::from(serialize_serde(&env)));
+                            let frame = Frame::binary(Payload::from(
+                                serialize(&env).expect("a Raft request chunk must serialize"),
+                            ));
                             if write.write_frame(frame).await.is_err() {
                                 broken = true;
                                 break;
@@ -1629,9 +1641,9 @@ impl RaftNetworkV2<TypeConfigSqlite> for NetworkConnectionStreaming {
             .await
             .map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))?
         {
-            RaftStreamResponsePayload::VoteDB(res) => {
-                res.map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))
-            }
+            RaftStreamResponsePayload::VoteDB(res) => res
+                .map(Into::into)
+                .map_err(|err| RPCError::Unreachable(Unreachable::new(&err.0))),
             _ => unreachable!(),
         }
     }
@@ -1648,9 +1660,9 @@ impl RaftNetworkV2<TypeConfigSqlite> for NetworkConnectionStreaming {
             .await
             .map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))?
         {
-            RaftStreamResponsePayload::TransferLeaderDB(res) => {
-                res.map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))
-            }
+            RaftStreamResponsePayload::TransferLeaderDB(res) => res
+                .map(|inner| inner.map_err(|err| err.0))
+                .map_err(|err| RPCError::Unreachable(Unreachable::new(&err.0))),
             _ => unreachable!(),
         }
     }
@@ -1677,7 +1689,7 @@ impl RaftNetworkV2<TypeConfigSqlite> for NetworkConnectionStreaming {
             )
             .await?;
         match payload {
-            RaftStreamResponsePayload::SnapshotDB(res) => res,
+            RaftStreamResponsePayload::SnapshotDB(res) => res.map(Into::into).map_err(|err| err.0),
             _ => unreachable!(),
         }
     }
@@ -1725,9 +1737,9 @@ impl RaftNetworkV2<TypeConfigCache> for NetworkConnectionStreaming {
             .await
             .map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))?
         {
-            RaftStreamResponsePayload::VoteCache(res) => {
-                res.map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))
-            }
+            RaftStreamResponsePayload::VoteCache(res) => res
+                .map(Into::into)
+                .map_err(|err| RPCError::Unreachable(Unreachable::new(&err.0))),
             _ => unreachable!(),
         }
     }
@@ -1744,9 +1756,9 @@ impl RaftNetworkV2<TypeConfigCache> for NetworkConnectionStreaming {
             .await
             .map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))?
         {
-            RaftStreamResponsePayload::TransferLeaderCache(res) => {
-                res.map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))
-            }
+            RaftStreamResponsePayload::TransferLeaderCache(res) => res
+                .map(|inner| inner.map_err(|err| err.0))
+                .map_err(|err| RPCError::Unreachable(Unreachable::new(&err.0))),
             _ => unreachable!(),
         }
     }
@@ -1773,7 +1785,9 @@ impl RaftNetworkV2<TypeConfigCache> for NetworkConnectionStreaming {
             )
             .await?;
         match payload {
-            RaftStreamResponsePayload::SnapshotCache(res) => res,
+            RaftStreamResponsePayload::SnapshotCache(res) => {
+                res.map(Into::into).map_err(|err| err.0)
+            }
             _ => unreachable!(),
         }
     }
@@ -1813,8 +1827,8 @@ impl NetworkConnectionStreaming {
             let (ack, rx) = oneshot::channel();
             let req = SnapshotWireRequest {
                 request_id: 0,
-                vote,
-                meta: meta.clone(),
+                vote: vote.into(),
+                meta: meta.clone().into(),
                 data: buf[..read].to_vec(),
                 first,
                 last,
@@ -1840,6 +1854,8 @@ mod tests {
     #[cfg(not(feature = "sequential-raft-network"))]
     use openraft::type_config::alias::EntryOf;
 
+    #[cfg(not(feature = "sequential-raft-network"))]
+    use crate::dto::{DtoAppendEntriesResponse, DtoVoteResponse};
     #[cfg(not(feature = "sequential-raft-network"))]
     use crate::store::state_machine::sqlite::state_machine::{Query, QueryWrite};
 
@@ -1948,7 +1964,7 @@ mod tests {
         for ack in acks {
             assert!(
                 ack.answer(Ok(RaftStreamResponsePayload::AppendDB(Ok(
-                    AppendEntriesResponse::Success,
+                    DtoAppendEntriesResponse::Success,
                 )))),
                 "the answer was not taken"
             );
@@ -2000,7 +2016,9 @@ mod tests {
         let partial = req.prev_log_id.expect("a fixture prev log id");
         assert!(
             ack.answer(Ok(RaftStreamResponsePayload::AppendDB(Ok(
-                AppendEntriesResponse::PartialSuccess(Some(partial)),
+                DtoAppendEntriesResponse::from(
+                    AppendEntriesResponse::<TypeConfigSqlite>::PartialSuccess(Some(partial),)
+                ),
             )))),
             "the answer was not taken"
         );
@@ -2031,11 +2049,13 @@ mod tests {
         in_flight.push(12, AckTarget::Call(ack_3), RequestKind::VoteDB);
 
         let vote = |term| {
-            RaftStreamResponsePayload::VoteDB(Ok(VoteResponse::new(
+            RaftStreamResponsePayload::VoteDB(Ok(DtoVoteResponse::from(VoteResponse::<
+                TypeConfigSqlite,
+            >::new(
                 Vote::new_committed(term, 1),
                 None,
                 true,
-            )))
+            ))))
         };
 
         // The server answered the two later requests first.

@@ -28,6 +28,10 @@ pub(crate) type WireMembership = openraft::type_config::alias::StoredMembershipO
 pub(crate) type WireVote = openraft::type_config::alias::VoteOf<TypeConfigWire>;
 pub(crate) type WireSnapshotMeta = openraft::type_config::alias::SnapshotMetaOf<TypeConfigWire>;
 
+// The socket shape of the types openraft carries in its messages. openraft 0.10 made their fields
+// public, so these are our own types and the seam to openraft is a conversion, which lets the socket
+// use the derived encoder and not the serde adapter.
+
 /// The stall `__mimic_network_latency` puts between two batches of frames on a Raft socket.
 /// 50 µs per direction sits between a fast 1G and a 10G LAN.
 #[cfg(feature = "__mimic_network_latency")]
@@ -198,7 +202,7 @@ const _: () = assert!(
 pub(crate) const WIRE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// One chunk of a message that is too big for a single socket message.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Encode, Decode)]
 pub struct WireChunk {
     /// Groups the chunks of one message: the id of the request or response they rebuild.
     pub group: usize,
@@ -212,7 +216,7 @@ pub struct WireChunk {
 /// What travels on the Raft socket in one message: a whole request towards a peer, a whole response
 /// back, or one chunk of a message that is too big for a single frame. A receiver reassembles the
 /// chunks and only then hands the message to openraft.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Encode, Decode)]
 pub enum WireEnvelope<T> {
     Message(T),
     Chunk(WireChunk),
@@ -291,9 +295,13 @@ fn fmt_ok<S: Debug + Serialize + Encode>(
     Ok(serialize_network(&payload)?.into_response())
 }
 
-// Types we don't own - openraft's - only have serde impls, so this path keeps the serde adapter,
-// which the goldens pin as byte-identical to the native one for everything carried here.
 /// Answer a `/cluster` request like `fmt_ok`, but on the serde wire format.
+///
+/// Two answers ride here, and both are openraft's own types: the metrics of a Raft group and the
+/// membership of one. They have serde impls and nothing else that can encode them, and a client can
+/// ask for JSON, which is what the serde derives on the public API types are for. The goldens in
+/// the state machine pin these bytes as identical to what the derived codecs produce for the same
+/// values.
 /// # Errors
 /// - [`Error::Bincode`] - if `payload` cannot be serialized on the serde wire format
 #[inline]

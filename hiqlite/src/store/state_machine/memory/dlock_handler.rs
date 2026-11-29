@@ -39,24 +39,24 @@ pub enum LockRequest {
 }
 
 pub struct LockRequestPayload {
-    pub key: Cow<'static, str>,
+    pub key: String,
     pub log_id: u64,
     pub ack: oneshot::Sender<LockState>,
 }
 
 pub struct LockReleasePayload {
-    pub key: Cow<'static, str>,
+    pub key: String,
     pub id: u64,
 }
 
 pub struct LockAwaitPayload {
-    pub key: Cow<'static, str>,
+    pub key: String,
     pub id: u64,
     pub ack: oneshot::Sender<LockState>,
 }
 
 pub struct LockAlivePayload {
-    pub key: Cow<'static, str>,
+    pub key: String,
     pub id: u64,
     pub ack: oneshot::Sender<LockState>,
 }
@@ -216,7 +216,7 @@ fn handle_lock(
     waiters: &mut Waiters,
     p: LockRequestPayload,
 ) {
-    let key = p.key.as_ref();
+    let key = p.key.as_str();
 
     // A first try always carries a fresh ticket (the raft log index of this entry), which is
     // larger than every existing ticket. It never cuts in line: if the lock is free and clients
@@ -253,7 +253,7 @@ fn handle_acquire(
     waiters: &mut Waiters,
     p: LockRequestPayload,
 ) {
-    let key = p.key.as_ref();
+    let key = p.key.as_str();
 
     // The client re-claims a ticket it was told to wait for (or that it already holds). If the
     // lock is free and clients are queued, the front waiter is promoted first.
@@ -298,7 +298,7 @@ fn handle_release(
     waiters: &mut Waiters,
     p: &LockReleasePayload,
 ) {
-    let key = p.key.as_ref();
+    let key = p.key.as_str();
     let mut full_remove = false;
 
     if let Some(lock) = locks.get_mut(key) {
@@ -347,7 +347,7 @@ fn handle_release(
 /// (a promotion changes `current_ticket`, making this a no-op anyway). Alive never touches the
 /// queue or waiters: it promotes nothing and wakes nothing.
 fn handle_alive(locks: &mut HashMap<String, LockQueue>, p: LockAlivePayload) {
-    let key = p.key.as_ref();
+    let key = p.key.as_str();
 
     let alive = match locks.get_mut(key) {
         Some(lock) if lock.current_ticket == Some(p.id) => {
@@ -371,7 +371,7 @@ fn handle_await(
     waiters: &mut Waiters,
     p: LockAwaitPayload,
 ) {
-    let key = p.key.as_ref();
+    let key = p.key.as_str();
 
     // If the lock is free and clients are queued, the front waiter is promoted first (it gets
     // `Locked` directly on its own pending await).
@@ -423,7 +423,7 @@ mod tests {
         send(
             tx,
             LockRequest::Lock(LockRequestPayload {
-                key: Cow::Owned(key.to_string()),
+                key: key.to_string(),
                 log_id,
                 ack,
             }),
@@ -436,7 +436,7 @@ mod tests {
         send(
             tx,
             LockRequest::Acquire(LockRequestPayload {
-                key: Cow::Owned(key.to_string()),
+                key: key.to_string(),
                 log_id,
                 ack,
             }),
@@ -455,7 +455,7 @@ mod tests {
         send(
             tx,
             LockRequest::Await(LockAwaitPayload {
-                key: Cow::Owned(key.to_string()),
+                key: key.to_string(),
                 id,
                 ack,
             }),
@@ -471,7 +471,7 @@ mod tests {
         send(
             tx,
             LockRequest::Release(LockReleasePayload {
-                key: Cow::Owned(key.to_string()),
+                key: key.to_string(),
                 id,
             }),
         );
@@ -482,7 +482,7 @@ mod tests {
         send(
             tx,
             LockRequest::Alive(LockAlivePayload {
-                key: Cow::Owned(key.to_string()),
+                key: key.to_string(),
                 id,
                 ack,
             }),

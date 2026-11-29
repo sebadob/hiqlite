@@ -7,7 +7,6 @@ use crate::store::state_machine::memory::dlock_handler::{
 use crate::store::state_machine::memory::state_machine::{CacheRequest, CacheResponse};
 use crate::{Client, Error};
 use chrono::Utc;
-use std::borrow::Cow;
 use std::ops::Sub;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +18,7 @@ use tracing::{debug, error, warn};
 /// A distributed lock with the feature `dlock`. Releases on drop automatically.
 pub struct Lock {
     id: u64,
-    key: Cow<'static, str>,
+    key: String,
     client: Client,
     cancel: flume::Sender<()>,
     is_locked: Arc<AtomicBool>,
@@ -66,7 +65,7 @@ impl Lock {
 /// re-granted), after which the lock is gone anyway, so the ticker stops with a warning.
 fn spawn_alive_ticker(
     client: &Client,
-    key: Cow<'static, str>,
+    key: String,
     id: u64,
     is_locked: Arc<AtomicBool>,
 ) -> flume::Sender<()> {
@@ -169,7 +168,7 @@ impl Client {
     /// turn.
     pub async fn lock<K>(&self, key: K) -> Result<Lock, Error>
     where
-        K: Into<Cow<'static, str>>,
+        K: Into<String>,
     {
         self.rate_limit_cache().await?;
 
@@ -214,7 +213,7 @@ impl Client {
     }
 
     /// Build a granted lock and start its heartbeat ticker.
-    fn acquired(client: &Client, key: Cow<'static, str>, id: u64) -> Lock {
+    fn acquired(client: &Client, key: String, id: u64) -> Lock {
         let is_locked = Arc::new(AtomicBool::new(true));
         Lock {
             cancel: spawn_alive_ticker(client, key.clone(), id, is_locked.clone()),
@@ -225,11 +224,7 @@ impl Client {
         }
     }
 
-    pub(crate) async fn lock_await(
-        &self,
-        key: Cow<'static, str>,
-        id: u64,
-    ) -> Result<LockState, Error> {
+    pub(crate) async fn lock_await(&self, key: String, id: u64) -> Result<LockState, Error> {
         if let Some(state) = &self.inner.state {
             let (ack, rx) = oneshot::channel();
             state

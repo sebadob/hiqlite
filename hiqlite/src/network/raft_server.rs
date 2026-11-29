@@ -1,51 +1,65 @@
-use crate::helpers::{deserialize_serde, serialize_serde};
+use crate::dto::{
+    DtoAppDataOf, DtoAppendEntriesRequest, DtoAppendEntriesResponse, DtoMembership, DtoRaftError,
+    DtoSnapshotMeta, DtoSnapshotResponse, DtoStreamingError, DtoTransferLeaderError,
+    DtoTransferLeaderRequest, DtoVote, DtoVoteRequest, DtoVoteResponse,
+};
+use crate::helpers::{deserialize, serialize};
 use crate::network::handshake::HandshakeSecret;
 use crate::network::{
     AppStateExt, ChunkAssembler, Error, WIRE_CHUNK_BYTES, WireChunk, WireEnvelope, WriteQueue,
 };
 use axum::response::IntoResponse;
+use bincode_next::{Decode, Encode};
 use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, Payload, WebSocketWrite, upgrade};
-use openraft::errors::{Fatal, RaftError, StreamingError, Unreachable};
-use serde::{Deserialize, Serialize};
+use openraft::ErrorSubject;
+use openraft::ErrorVerb;
+use openraft::StorageError;
+use openraft::errors::{ErrorSource, Fatal, NodeNotFound, RaftError, StreamingError, Unreachable};
 use std::sync::atomic::Ordering;
 use tokio::select;
 use tokio::task;
 use tracing::{debug, error, warn};
 
-use crate::network::{WireSnapshotMeta, WireVote};
 #[cfg(feature = "cache")]
 use crate::store::state_machine::memory::TypeConfigCache;
 #[cfg(feature = "sqlite")]
 use crate::store::state_machine::sqlite::TypeConfigSqlite;
 
 #[cfg(any(feature = "cache", feature = "sqlite"))]
-use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, TransferLeaderRequest,
-    TransferLeaderResponse, VoteRequest, VoteResponse,
-};
+use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse};
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use openraft::type_config::alias::SnapshotOf;
 
 #[allow(clippy::enum_variant_names)]
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Encode, Decode)]
 pub enum RaftStreamRequest {
     #[cfg(feature = "sqlite")]
-    AppendDB((usize, AppendEntriesRequest<TypeConfigSqlite>)),
+    AppendDB(
+        (
+            usize,
+            DtoAppendEntriesRequest<DtoAppDataOf<TypeConfigSqlite>, DtoMembership>,
+        ),
+    ),
     #[cfg(feature = "sqlite")]
-    VoteDB((usize, VoteRequest<TypeConfigSqlite>)),
+    VoteDB((usize, DtoVoteRequest)),
     #[cfg(feature = "sqlite")]
     SnapshotDB(SnapshotWireRequest),
     #[cfg(feature = "sqlite")]
-    TransferLeaderDB((usize, TransferLeaderRequest<TypeConfigSqlite>)),
+    TransferLeaderDB((usize, DtoTransferLeaderRequest)),
 
     #[cfg(feature = "cache")]
-    AppendCache((usize, AppendEntriesRequest<TypeConfigCache>)),
+    AppendCache(
+        (
+            usize,
+            DtoAppendEntriesRequest<DtoAppDataOf<TypeConfigCache>, DtoMembership>,
+        ),
+    ),
     #[cfg(feature = "cache")]
-    VoteCache((usize, VoteRequest<TypeConfigCache>)),
+    VoteCache((usize, DtoVoteRequest)),
     #[cfg(feature = "cache")]
     SnapshotCache(SnapshotWireRequest),
     #[cfg(feature = "cache")]
-    TransferLeaderCache((usize, TransferLeaderRequest<TypeConfigCache>)),
+    TransferLeaderCache((usize, DtoTransferLeaderRequest)),
 }
 
 impl RaftStreamRequest {
@@ -120,43 +134,48 @@ impl RequestKind {
 
 /// One chunk of a streamed snapshot. openraft hands the network the snapshot data instead
 /// of a payload, so the chunking stays ours and `vote` + `meta` travel with every chunk.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Encode, Decode)]
 pub struct SnapshotWireRequest {
     pub request_id: usize,
-    pub vote: WireVote,
-    pub meta: WireSnapshotMeta,
+    pub vote: DtoVote,
+    pub meta: DtoSnapshotMeta,
     pub data: Vec<u8>,
     pub first: bool,
     pub last: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Encode, Decode)]
 pub struct RaftStreamResponse {
     pub request_id: usize,
     pub payload: RaftStreamResponsePayload,
 }
 
 #[allow(clippy::enum_variant_names)]
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Encode, Decode)]
 pub enum RaftStreamResponsePayload {
     #[cfg(feature = "sqlite")]
-    AppendDB(Result<AppendEntriesResponse<TypeConfigSqlite>, RaftError<TypeConfigSqlite>>),
+    AppendDB(Result<DtoAppendEntriesResponse, DtoRaftError<TypeConfigSqlite>>),
     #[cfg(feature = "sqlite")]
-    VoteDB(Result<VoteResponse<TypeConfigSqlite>, RaftError<TypeConfigSqlite>>),
+    VoteDB(Result<DtoVoteResponse, DtoRaftError<TypeConfigSqlite>>),
     #[cfg(feature = "sqlite")]
-    SnapshotDB(Result<SnapshotResponse<TypeConfigSqlite>, StreamingError<TypeConfigSqlite>>),
+    SnapshotDB(Result<DtoSnapshotResponse, DtoStreamingError<TypeConfigSqlite>>),
     #[cfg(feature = "sqlite")]
-    TransferLeaderDB(Result<TransferLeaderResponse<TypeConfigSqlite>, RaftError<TypeConfigSqlite>>),
+    TransferLeaderDB(
+        Result<
+            Result<(), DtoTransferLeaderError<TypeConfigSqlite>>,
+            DtoRaftError<TypeConfigSqlite>,
+        >,
+    ),
 
     #[cfg(feature = "cache")]
-    AppendCache(Result<AppendEntriesResponse<TypeConfigCache>, RaftError<TypeConfigCache>>),
+    AppendCache(Result<DtoAppendEntriesResponse, DtoRaftError<TypeConfigCache>>),
     #[cfg(feature = "cache")]
-    VoteCache(Result<VoteResponse<TypeConfigCache>, RaftError<TypeConfigCache>>),
+    VoteCache(Result<DtoVoteResponse, DtoRaftError<TypeConfigCache>>),
     #[cfg(feature = "cache")]
-    SnapshotCache(Result<SnapshotResponse<TypeConfigCache>, StreamingError<TypeConfigCache>>),
+    SnapshotCache(Result<DtoSnapshotResponse, DtoStreamingError<TypeConfigCache>>),
     #[cfg(feature = "cache")]
     TransferLeaderCache(
-        Result<TransferLeaderResponse<TypeConfigCache>, RaftError<TypeConfigCache>>,
+        Result<Result<(), DtoTransferLeaderError<TypeConfigCache>>, DtoRaftError<TypeConfigCache>>,
     ),
 }
 
@@ -267,7 +286,7 @@ async fn handle_heartbeat_socket(
         // A heartbeat request is small by construction, so one binary frame is the whole request.
         let req = match frame.opcode {
             OpCode::Binary => {
-                match deserialize_serde::<WireEnvelope<RaftStreamRequest>>(&frame.payload) {
+                match deserialize::<WireEnvelope<RaftStreamRequest>>(&frame.payload) {
                     Ok(WireEnvelope::Message(req)) => req,
                     Ok(WireEnvelope::Chunk(_)) => {
                         warn!("A chunked request on a heartbeat socket is a bug in the transport");
@@ -287,12 +306,13 @@ async fn handle_heartbeat_socket(
             break;
         };
 
-        ws.write_frame(Frame::binary(Payload::from(serialize_serde(
-            &WireEnvelope::Message(RaftStreamResponse {
+        ws.write_frame(Frame::binary(Payload::from(
+            serialize(&WireEnvelope::Message(RaftStreamResponse {
                 request_id,
                 payload,
-            }),
-        ))))
+            }))
+            .expect("a Raft heartbeat answer must serialize"),
+        )))
         .await?;
     }
 
@@ -367,6 +387,23 @@ async fn handle_request(
     let (request_id, payload) = match req {
         #[cfg(feature = "sqlite")]
         RaftStreamRequest::AppendDB((request_id, req)) => {
+            let req = match AppendEntriesRequest::<TypeConfigSqlite>::try_from(req) {
+                Ok(req) => req,
+                Err(err) => {
+                    error!("A peer sent a membership with a voter that has no node: {err}");
+                    return Some((
+                        request_id,
+                        RaftStreamResponsePayload::AppendDB(Err(DtoRaftError(RaftError::Fatal(
+                            Fatal::StorageError(peer_membership_rejected(
+                                ErrorSubject::Logs,
+                                ErrorVerb::Read,
+                                request_id,
+                                &err,
+                            )),
+                        )))),
+                    ));
+                }
+            };
             let res = state
                 .raft_db
                 .raft
@@ -378,17 +415,46 @@ async fn handle_request(
                 state.raft_db.is_raft_stopped.store(true, Ordering::Relaxed);
                 return None;
             }
-            (request_id, RaftStreamResponsePayload::AppendDB(res))
+            (
+                request_id,
+                RaftStreamResponsePayload::AppendDB(
+                    res.map(DtoAppendEntriesResponse::from)
+                        .map_err(DtoRaftError),
+                ),
+            )
         }
         #[cfg(feature = "sqlite")]
         RaftStreamRequest::SnapshotDB(req) => {
             let request_id = req.request_id;
             let res = snapshot_chunk_db(state, req).await;
-            (request_id, RaftStreamResponsePayload::SnapshotDB(res))
+            (
+                request_id,
+                RaftStreamResponsePayload::SnapshotDB(
+                    res.map(DtoSnapshotResponse::from)
+                        .map_err(DtoStreamingError),
+                ),
+            )
         }
 
         #[cfg(feature = "cache")]
         RaftStreamRequest::AppendCache((request_id, req)) => {
+            let req = match AppendEntriesRequest::<TypeConfigCache>::try_from(req) {
+                Ok(req) => req,
+                Err(err) => {
+                    error!("A peer sent a membership with a voter that has no node: {err}");
+                    return Some((
+                        request_id,
+                        RaftStreamResponsePayload::AppendCache(Err(DtoRaftError(
+                            RaftError::Fatal(Fatal::StorageError(peer_membership_rejected(
+                                ErrorSubject::Logs,
+                                ErrorVerb::Read,
+                                request_id,
+                                &err,
+                            ))),
+                        ))),
+                    ));
+                }
+            };
             let res = state
                 .raft_cache
                 .raft
@@ -403,47 +469,84 @@ async fn handle_request(
                     .store(true, Ordering::Relaxed);
                 return None;
             }
-            (request_id, RaftStreamResponsePayload::AppendCache(res))
+            (
+                request_id,
+                RaftStreamResponsePayload::AppendCache(
+                    res.map(DtoAppendEntriesResponse::from)
+                        .map_err(DtoRaftError),
+                ),
+            )
         }
         #[cfg(feature = "cache")]
         RaftStreamRequest::SnapshotCache(req) => {
             let request_id = req.request_id;
             let res = snapshot_chunk_cache(state, req).await;
-            (request_id, RaftStreamResponsePayload::SnapshotCache(res))
+            (
+                request_id,
+                RaftStreamResponsePayload::SnapshotCache(
+                    res.map(DtoSnapshotResponse::from)
+                        .map_err(DtoStreamingError),
+                ),
+            )
         }
 
         #[cfg(feature = "sqlite")]
         RaftStreamRequest::VoteDB((request_id, req)) => (
             request_id,
-            RaftStreamResponsePayload::VoteDB(state.raft_db.raft.vote(req).await),
+            RaftStreamResponsePayload::VoteDB(
+                state
+                    .raft_db
+                    .raft
+                    .vote(req.into())
+                    .await
+                    .map(DtoVoteResponse::from)
+                    .map_err(DtoRaftError),
+            ),
         ),
         #[cfg(feature = "sqlite")]
         RaftStreamRequest::TransferLeaderDB((request_id, req)) => {
             let res = state
                 .raft_db
                 .raft
-                .handle_transfer_leader(req)
+                .handle_transfer_leader(req.into())
                 .await
                 .map_err(RaftError::Fatal);
-            (request_id, RaftStreamResponsePayload::TransferLeaderDB(res))
+            (
+                request_id,
+                RaftStreamResponsePayload::TransferLeaderDB(
+                    res.map(|inner| inner.map_err(DtoTransferLeaderError))
+                        .map_err(DtoRaftError),
+                ),
+            )
         }
 
         #[cfg(feature = "cache")]
         RaftStreamRequest::VoteCache((request_id, req)) => (
             request_id,
-            RaftStreamResponsePayload::VoteCache(state.raft_cache.raft.vote(req).await),
+            RaftStreamResponsePayload::VoteCache(
+                state
+                    .raft_cache
+                    .raft
+                    .vote(req.into())
+                    .await
+                    .map(DtoVoteResponse::from)
+                    .map_err(DtoRaftError),
+            ),
         ),
         #[cfg(feature = "cache")]
         RaftStreamRequest::TransferLeaderCache((request_id, req)) => {
             let res = state
                 .raft_cache
                 .raft
-                .handle_transfer_leader(req)
+                .handle_transfer_leader(req.into())
                 .await
                 .map_err(RaftError::Fatal);
             (
                 request_id,
-                RaftStreamResponsePayload::TransferLeaderCache(res),
+                RaftStreamResponsePayload::TransferLeaderCache(
+                    res.map(|inner| inner.map_err(DtoTransferLeaderError))
+                        .map_err(DtoRaftError),
+                ),
             )
         }
     };
@@ -469,13 +572,13 @@ fn decode_request(chunks: &mut ChunkAssembler, frame: &Frame) -> Inbound {
         }
         OpCode::Binary => {
             let bytes = &*frame.payload;
-            match deserialize_serde::<WireEnvelope<RaftStreamRequest>>(bytes) {
+            match deserialize::<WireEnvelope<RaftStreamRequest>>(bytes) {
                 Ok(WireEnvelope::Message(req)) => Inbound::Request(req),
                 Ok(WireEnvelope::Chunk(chunk)) => {
                     let Some(bytes) = chunks.take(&chunk) else {
                         return Inbound::Nothing;
                     };
-                    match deserialize_serde::<WireEnvelope<RaftStreamRequest>>(&bytes) {
+                    match deserialize::<WireEnvelope<RaftStreamRequest>>(&bytes) {
                         Ok(WireEnvelope::Message(req)) => Inbound::Request(req),
                         Ok(WireEnvelope::Chunk(_)) => {
                             error!("A reassembled request carries chunks again: {bytes:?}");
@@ -524,7 +627,9 @@ where
                 data: data.to_vec(),
             });
             write
-                .write_frame(Frame::binary(Payload::from(serialize_serde(&env))))
+                .write_frame(Frame::binary(Payload::from(
+                    serialize(&env).expect("a Raft response chunk must serialize"),
+                )))
                 .await?;
         }
         return Ok(());
@@ -648,10 +753,11 @@ async fn handle_socket(
         if let Err(err) = tx_write
             .send_async(WsWriteMsg::Payload(
                 request_id,
-                serialize_serde(&WireEnvelope::Message(RaftStreamResponse {
+                serialize(&WireEnvelope::Message(RaftStreamResponse {
                     request_id,
                     payload,
-                })),
+                }))
+                .expect("a Raft response must serialize"),
             ))
             .await
         {
@@ -683,18 +789,31 @@ async fn snapshot_chunk_db(
         .map_err(|err| StreamingError::Unreachable(Unreachable::new(&err)))?;
 
     if !req.last {
-        return Ok(SnapshotResponse::new(req.vote));
+        return Ok(SnapshotResponse::new(req.vote.into()));
     }
 
+    let meta = match req.meta.try_into() {
+        Ok(meta) => meta,
+        Err(err) => {
+            error!("A peer sent a snapshot whose membership has a voter with no node: {err}");
+            return Err(StreamingError::StorageError(peer_membership_rejected(
+                ErrorSubject::Snapshot(None),
+                ErrorVerb::Write,
+                req.request_id,
+                &err,
+            )));
+        }
+    };
+
     let snapshot = SnapshotOf::<TypeConfigSqlite, tokio::fs::File> {
-        meta: req.meta,
+        meta,
         snapshot: receiver,
     };
 
     state
         .raft_db
         .raft
-        .install_full_snapshot(req.vote, snapshot)
+        .install_full_snapshot(req.vote.into(), snapshot)
         .await
         .map_err(streaming_from_fatal)
 }
@@ -709,7 +828,7 @@ async fn snapshot_chunk_cache(
         .map_err(|err| StreamingError::Unreachable(Unreachable::new(&err)))?;
 
     if !req.last {
-        return Ok(SnapshotResponse::new(req.vote));
+        return Ok(SnapshotResponse::new(req.vote.into()));
     }
 
     // only the `in-memory-snapshots` build wants the data in the handle itself
@@ -726,15 +845,28 @@ async fn snapshot_chunk_cache(
         )
     };
 
+    let meta = match req.meta.try_into() {
+        Ok(meta) => meta,
+        Err(err) => {
+            error!("A peer sent a snapshot whose membership has a voter with no node: {err}");
+            return Err(StreamingError::StorageError(peer_membership_rejected(
+                ErrorSubject::Snapshot(None),
+                ErrorVerb::Write,
+                req.request_id,
+                &err,
+            )));
+        }
+    };
+
     let snapshot = SnapshotOf::<TypeConfigCache, _> {
-        meta: req.meta,
+        meta,
         snapshot: data,
     };
 
     state
         .raft_cache
         .raft
-        .install_full_snapshot(req.vote, snapshot)
+        .install_full_snapshot(req.vote.into(), snapshot)
         .await
         .map_err(streaming_from_fatal)
 }
@@ -778,6 +910,28 @@ where
         // replication stream and retries, which is what the old InstallSnapshotError did.
         other => StreamingError::Closed(openraft::errors::ReplicationClosed::new(other)),
     }
+}
+
+/// The answer to a message whose payload cannot be built at all. openraft's own constructor refused
+/// the membership a peer sent, so nothing was appended and no snapshot was installed, and the peer
+/// is the one told. A refusal a peer sent never stops the node that received it.
+fn peer_membership_rejected<C>(
+    subject: ErrorSubject<C>,
+    verb: ErrorVerb,
+    request_id: usize,
+    err: &NodeNotFound<u64>,
+) -> StorageError<C>
+where
+    C: openraft::RaftTypeConfig,
+{
+    StorageError::new(
+        subject,
+        verb,
+        C::ErrorSource::from_string(format!(
+            "request {request_id} carried a membership whose voter {} has no node",
+            err.node_id
+        )),
+    )
 }
 
 #[cfg(test)]
