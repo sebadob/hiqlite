@@ -49,7 +49,7 @@ type MemSnapshot = (SnapshotMetaOf<TypeConfigCache>, Vec<u8>);
 // feature-independent: adding variants changes the serialized indices of
 // everything after them, which silently corrupts logs written with a different
 // feature set. New variants therefore go at the end of the enum.
-#[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub enum CacheRequest {
     Get {
         #[bincode(with_serde)]
@@ -57,84 +57,67 @@ pub enum CacheRequest {
         key: String,
     },
     Put {
-        #[bincode(with_serde)]
-        cache: Cow<'static, str>,
-        #[bincode(with_serde)]
-        key: Cow<'static, str>,
+        cache: String,
+        key: String,
         value: Vec<u8>,
         expires: Option<i64>,
     },
     GetRemove {
-        #[bincode(with_serde)]
-        cache: Cow<'static, str>,
-        #[bincode(with_serde)]
-        key: Cow<'static, str>,
+        cache: String,
+        key: String,
     },
     Replace {
-        #[bincode(with_serde)]
-        cache: Cow<'static, str>,
-        #[bincode(with_serde)]
-        key: Cow<'static, str>,
+        cache: String,
+        key: String,
         value: Vec<u8>,
         expires: Option<i64>,
     },
     Delete {
-        #[bincode(with_serde)]
-        cache: Cow<'static, str>,
-        #[bincode(with_serde)]
-        key: Cow<'static, str>,
+        cache: String,
+        key: String,
     },
     Clear {
-        #[bincode(with_serde)]
-        cache: Cow<'static, str>,
+        cache: String,
     },
     #[allow(dead_code)] // only constructed with the `counters` feature
     ClearCounters {
-        #[bincode(with_serde)]
-        cache: Cow<'static, str>,
+        cache: String,
     },
     ClearAll,
     #[allow(dead_code)] // only constructed with the `listen_notify` feature
     Notify((i64, Vec<u8>)),
     #[allow(dead_code)] // only constructed with the `dlock` feature
-    Lock(#[bincode(with_serde)] (Cow<'static, str>, Option<u64>)),
+    Lock((String, Option<u64>)),
     #[allow(dead_code)] // only constructed with the `dlock` feature
-    LockAlive(#[bincode(with_serde)] (Cow<'static, str>, u64)),
+    LockAlive((String, u64)),
     #[allow(dead_code)] // only constructed with the `dlock` feature
-    LockAwait(#[bincode(with_serde)] (Cow<'static, str>, u64)),
+    LockAwait((String, u64)),
     /// `(key, ticket, lease generation)`. The leader sets the generation it saw when it expires
     /// a lease; a holder's own release has none.
     #[allow(dead_code)] // only constructed with the `dlock` feature
-    LockRelease(#[bincode(with_serde)] (Cow<'static, str>, u64, Option<u64>)),
+    LockRelease((String, u64, Option<u64>)),
     #[allow(dead_code)] // only constructed with the `counters` feature
     CounterGet {
         #[bincode(with_serde)]
         cache: Cow<'static, str>,
-        #[bincode(with_serde)]
-        key: Cow<'static, str>,
+        key: String,
     },
     #[allow(dead_code)] // only constructed with the `counters` feature
     CounterSet {
-        #[bincode(with_serde)]
-        cache: Cow<'static, str>,
-        #[bincode(with_serde)]
-        key: Cow<'static, str>,
+        cache: String,
+        key: String,
         value: i64,
     },
     #[allow(dead_code)] // only constructed with the `counters` feature
     CounterAdd {
-        #[bincode(with_serde)]
-        cache: Cow<'static, str>,
-        #[bincode(with_serde)]
-        key: Cow<'static, str>,
+        cache: String,
+        key: String,
         value: i64,
     },
     #[allow(dead_code)] // only constructed with the `counters` feature
     CounterDel {
-        #[bincode(with_serde)]
-        cache: Cow<'static, str>,
-        #[bincode(with_serde)]
-        key: Cow<'static, str>,
+        cache: String,
+        key: String,
     },
 }
 
@@ -726,7 +709,7 @@ impl RaftStateMachine<TypeConfigCache> for Arc<StateMachineMemory> {
                         // task: a stale expiry can never remove the freshly put value.
                         self.cache(&mut data, &cache)
                             .send(CacheRequestHandler::Put {
-                                key: key.to_string(),
+                                key,
                                 value,
                                 expires,
                             })
@@ -738,10 +721,7 @@ impl RaftStateMachine<TypeConfigCache> for Arc<StateMachineMemory> {
                     CacheRequest::GetRemove { cache, key } => {
                         let (ack, rx) = oneshot::channel();
                         self.cache(&mut data, &cache)
-                            .send(CacheRequestHandler::GetRemove {
-                                key: key.to_string(),
-                                reply: ack,
-                            })
+                            .send(CacheRequestHandler::GetRemove { key, reply: ack })
                             .expect("cache handler to always be running");
 
                         // The cache handler runs on its own thread per cache and never takes the
@@ -762,7 +742,7 @@ impl RaftStateMachine<TypeConfigCache> for Arc<StateMachineMemory> {
                         let (ack, rx) = oneshot::channel();
                         self.cache(&mut data, &cache)
                             .send(CacheRequestHandler::Replace {
-                                key: key.to_string(),
+                                key,
                                 value,
                                 expires,
                                 reply: ack,
@@ -774,9 +754,7 @@ impl RaftStateMachine<TypeConfigCache> for Arc<StateMachineMemory> {
 
                     CacheRequest::Delete { cache, key } => {
                         self.cache(&mut data, &cache)
-                            .send(CacheRequestHandler::Delete {
-                                key: key.to_string(),
-                            })
+                            .send(CacheRequestHandler::Delete { key })
                             .expect("cache handler to always be running");
 
                         CacheResponse::Ok
@@ -916,10 +894,7 @@ impl RaftStateMachine<TypeConfigCache> for Arc<StateMachineMemory> {
                         #[cfg(feature = "counters")]
                         {
                             self.cache(&mut data, &cache)
-                                .send(CacheRequestHandler::CounterSet {
-                                    key: key.to_string(),
-                                    value,
-                                })
+                                .send(CacheRequestHandler::CounterSet { key, value })
                                 .expect("cache handler to always be running");
 
                             CacheResponse::Ok
@@ -935,7 +910,7 @@ impl RaftStateMachine<TypeConfigCache> for Arc<StateMachineMemory> {
 
                             self.cache(&mut data, &cache)
                                 .send(CacheRequestHandler::CounterAdd {
-                                    key: key.to_string(),
+                                    key,
                                     delta: value,
                                     reply: ack,
                                 })
@@ -952,9 +927,7 @@ impl RaftStateMachine<TypeConfigCache> for Arc<StateMachineMemory> {
                         #[cfg(feature = "counters")]
                         {
                             self.cache(&mut data, &cache)
-                                .send(CacheRequestHandler::CounterDel {
-                                    key: key.to_string(),
-                                })
+                                .send(CacheRequestHandler::CounterDel { key })
                                 .expect("cache handler to always be running");
 
                             CacheResponse::Ok
@@ -1207,7 +1180,7 @@ mod serialized_enum_order {
     #[test]
     fn cache_request_variant_order_is_stable() {
         let idx = |req: &CacheRequest| crate::helpers::serialize(req).unwrap()[0];
-        let key = || Cow::Owned(String::new());
+        let key = || String::new();
 
         assert_eq!(
             idx(&CacheRequest::Get {

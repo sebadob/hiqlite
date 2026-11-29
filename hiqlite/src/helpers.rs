@@ -71,10 +71,17 @@ pub fn deserialize<T: Decode<()>>(bytes: &[u8]) -> Result<T, DecodeError> {
         .map(|(res, _)| res)
 }
 
-/// Serde-adapter serialization for the few call sites whose types we do not own (openraft
-/// payload types like `SnapshotMeta` or `StateMachineData` fields). Byte-identical to what the
-/// native path above produces for the same values; kept until those boundaries move to native
-/// derives with `#[bincode(with_serde)]` fields.
+/// Serde-adapter serialization, for the payload types the native path cannot take.
+///
+/// Three groups are on this path and every one of them is a type we do not own. The persisted
+/// formats are their own bytes: the snapshot files and the WAL metadata, which have to stay
+/// byte-identical to what existing data dirs hold. `/cluster/metrics` answers openraft's own
+/// `RaftMetrics`, which carries a log id list with no accessor at all, so no DTO can be built out
+/// of it. The cache and `listen_notify` payloads are the types of the application using hiqlite,
+/// which the public API takes as anything with serde impls.
+///
+/// Everything the peer network carries that is ours is on [`serialize`] instead, and the wire
+/// goldens pin that both codecs produce the same bytes for the same message.
 /// # Panics
 /// If `value` cannot be serialized with bincode-next. Every type flowing through here is a
 /// plain payload of our own protocol, so a failure is always a bug in the type, not a condition
@@ -85,7 +92,7 @@ pub fn serialize_serde<T: Serialize>(value: &T) -> Vec<u8> {
         .expect("Network payload serialization should always succeed")
 }
 
-/// Counterpart of [`serialize_serde`] for deserialization.
+/// Counterpart of [`serialize_serde`] for deserialization, on the same three groups.
 #[inline]
 pub fn deserialize_serde<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
     bincode_next::serde::decode_from_slice::<T, _>(bytes, bincode_next::config::legacy())

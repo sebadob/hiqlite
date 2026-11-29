@@ -189,7 +189,7 @@ impl NodeConfig {
             LogSync::IntervalMillis(200)
         };
         let wal_size =
-            t_u32(&mut map, t_name, "wal_size", "HQL_WAL_SIZE")?.unwrap_or(2 * 1024 * 1024);
+            t_u32(&mut map, t_name, "wal_size", "HQL_WAL_SIZE")?.unwrap_or(8 * 1024 * 1024);
 
         #[cfg(feature = "cache")]
         let cache_storage_disk = t_bool(
@@ -206,7 +206,7 @@ impl NodeConfig {
             "logs_until_snapshot",
             "HQL_LOGS_UNTIL_SNAPSHOT",
         )?
-        .unwrap_or(10_000);
+        .unwrap_or(100_000);
 
         let tls_auto_certificates = t_bool(
             &mut map,

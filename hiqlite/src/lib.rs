@@ -66,6 +66,8 @@ use std::thread;
 #[cfg(feature = "sqlite")]
 use crate::store::state_machine::sqlite::state_machine::Response;
 #[cfg(any(feature = "sqlite", feature = "cache"))]
+use bincode_next::{Decode, Encode};
+#[cfg(any(feature = "sqlite", feature = "cache"))]
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 use std::fmt::{Debug, Display};
@@ -143,6 +145,8 @@ mod client;
 mod config;
 #[cfg(all(any(feature = "sqlite", feature = "cache"), feature = "toml"))]
 mod config_toml;
+#[cfg(any(feature = "sqlite", feature = "cache"))]
+mod dto;
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 mod error;
 #[cfg(any(feature = "sqlite", feature = "cache"))]
@@ -242,7 +246,7 @@ pub trait CacheVariants {
 }
 
 /// A Raft / Hiqlite node
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode, PartialEq, Eq, Default)]
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 pub struct Node {
     /// Each Raft config must include one Node with `id == 1`.

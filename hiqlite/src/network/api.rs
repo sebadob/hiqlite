@@ -1095,17 +1095,19 @@ async fn handle_socket_concurrent(
                     // Only propose writes for a cache of this node's own enum: it could not read
                     // anything else back. A client built with a newer enum gets an error here.
                     let cache = match &cache_req {
+                        // The two read variants carry the name borrowed from the variant enum, the
+                        // write variants carry it owned, so the name comes out of both as a `&str`.
                         CacheRequest::Get { cache, .. }
-                        | CacheRequest::Put { cache, .. }
+                        | CacheRequest::CounterGet { cache, .. } => Some(&**cache),
+                        CacheRequest::Put { cache, .. }
                         | CacheRequest::GetRemove { cache, .. }
                         | CacheRequest::Replace { cache, .. }
                         | CacheRequest::Delete { cache, .. }
                         | CacheRequest::Clear { cache, .. }
                         | CacheRequest::ClearCounters { cache, .. }
-                        | CacheRequest::CounterGet { cache, .. }
                         | CacheRequest::CounterSet { cache, .. }
                         | CacheRequest::CounterAdd { cache, .. }
-                        | CacheRequest::CounterDel { cache, .. } => Some(cache),
+                        | CacheRequest::CounterDel { cache, .. } => Some(cache.as_str()),
                         CacheRequest::ClearAll
                         | CacheRequest::Notify(_)
                         | CacheRequest::Lock(_)

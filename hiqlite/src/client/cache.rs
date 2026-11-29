@@ -7,7 +7,6 @@ use crate::store::state_machine::memory::state_machine::{CacheRequest, CacheResp
 use crate::{CacheVariants, Client, Error};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use tokio::sync::oneshot;
 
@@ -28,7 +27,7 @@ impl Client {
 
         self.cache_req_retry(
             CacheRequest::Clear {
-                cache: cache.hiqlite_cache_name().into(),
+                cache: cache.hiqlite_cache_name().to_string(),
             },
             false,
         )
@@ -54,7 +53,7 @@ impl Client {
 
         self.cache_req_retry(
             CacheRequest::ClearCounters {
-                cache: cache.hiqlite_cache_name().into(),
+                cache: cache.hiqlite_cache_name().to_string(),
             },
             false,
         )
@@ -243,7 +242,7 @@ impl Client {
     ) -> Result<(), Error>
     where
         C: CacheVariants,
-        K: Into<Cow<'static, str>>,
+        K: Into<String>,
         V: Serialize,
     {
         // `put_bytes` below applies the cache rate limit itself
@@ -269,13 +268,13 @@ impl Client {
     ) -> Result<(), Error>
     where
         C: CacheVariants,
-        K: Into<Cow<'static, str>>,
+        K: Into<String>,
     {
         self.rate_limit_cache().await?;
 
         self.cache_req_retry(
             CacheRequest::Put {
-                cache: cache.hiqlite_cache_name().into(),
+                cache: cache.hiqlite_cache_name().to_string(),
                 key: key.into(),
                 value,
                 expires: ttl.map(|seconds| {
@@ -302,13 +301,13 @@ impl Client {
     pub async fn delete<C, K>(&self, cache: C, key: K) -> Result<(), Error>
     where
         C: CacheVariants,
-        K: Into<Cow<'static, str>>,
+        K: Into<String>,
     {
         self.rate_limit_cache().await?;
 
         self.cache_req_retry(
             CacheRequest::Delete {
-                cache: cache.hiqlite_cache_name().into(),
+                cache: cache.hiqlite_cache_name().to_string(),
                 key: key.into(),
             },
             false,
@@ -330,7 +329,7 @@ impl Client {
     pub async fn get_remove<C, K, V>(&self, cache: C, key: K) -> Result<Option<V>, Error>
     where
         C: CacheVariants,
-        K: Into<Cow<'static, str>>,
+        K: Into<String>,
         V: for<'a> Deserialize<'a>,
     {
         // `get_remove_bytes` below applies the cache rate limit itself
@@ -359,14 +358,14 @@ impl Client {
     pub async fn get_remove_bytes<C, K>(&self, cache: C, key: K) -> Result<Option<Vec<u8>>, Error>
     where
         C: CacheVariants,
-        K: Into<Cow<'static, str>>,
+        K: Into<String>,
     {
         self.rate_limit_cache().await?;
 
         let res = self
             .cache_req_retry(
                 CacheRequest::GetRemove {
-                    cache: cache.hiqlite_cache_name().into(),
+                    cache: cache.hiqlite_cache_name().to_string(),
                     key: key.into(),
                 },
                 false,
@@ -398,7 +397,7 @@ impl Client {
     ) -> Result<Option<V>, Error>
     where
         C: CacheVariants,
-        K: Into<Cow<'static, str>>,
+        K: Into<String>,
         V: Serialize + for<'a> Deserialize<'a>,
     {
         // `replace_bytes` below applies the cache rate limit itself
@@ -434,14 +433,14 @@ impl Client {
     ) -> Result<Option<Vec<u8>>, Error>
     where
         C: CacheVariants,
-        K: Into<Cow<'static, str>>,
+        K: Into<String>,
     {
         self.rate_limit_cache().await?;
 
         let res = self
             .cache_req_retry(
                 CacheRequest::Replace {
-                    cache: cache.hiqlite_cache_name().into(),
+                    cache: cache.hiqlite_cache_name().to_string(),
                     key: key.into(),
                     value,
                     expires: ttl.map(|seconds| {
@@ -474,7 +473,7 @@ impl Client {
     pub async fn counter_get<C, K>(&self, cache: C, key: K) -> Result<Option<i64>, Error>
     where
         C: CacheVariants,
-        K: Into<Cow<'static, str>>,
+        K: Into<String>,
     {
         if let Some(state) = &self.inner.state {
             let (ack, rx) = oneshot::channel();
@@ -484,7 +483,7 @@ impl Client {
                 .get(cache.hiqlite_cache_name())
                 .unwrap()
                 .send(CacheRequestHandler::CounterGet {
-                    key: key.into().to_string(),
+                    key: key.into(),
                     reply: ack,
                 })
                 .expect("cache handler to always be running");
@@ -519,13 +518,13 @@ impl Client {
     pub async fn counter_set<C, K>(&self, cache: C, key: K, value: i64) -> Result<(), Error>
     where
         C: CacheVariants,
-        K: Into<Cow<'static, str>>,
+        K: Into<String>,
     {
         self.rate_limit_cache().await?;
 
         self.cache_req_retry(
             CacheRequest::CounterSet {
-                cache: cache.hiqlite_cache_name().into(),
+                cache: cache.hiqlite_cache_name().to_string(),
                 key: key.into(),
                 value,
             },
@@ -552,14 +551,14 @@ impl Client {
     pub async fn counter_add<C, K>(&self, cache: C, key: K, value: i64) -> Result<i64, Error>
     where
         C: CacheVariants,
-        K: Into<Cow<'static, str>>,
+        K: Into<String>,
     {
         self.rate_limit_cache().await?;
 
         let resp = self
             .cache_req_retry(
                 CacheRequest::CounterAdd {
-                    cache: cache.hiqlite_cache_name().into(),
+                    cache: cache.hiqlite_cache_name().to_string(),
                     key: key.into(),
                     value,
                 },
@@ -587,13 +586,13 @@ impl Client {
     pub async fn counter_del<C, K>(&self, cache: C, key: K) -> Result<(), Error>
     where
         C: CacheVariants,
-        K: Into<Cow<'static, str>>,
+        K: Into<String>,
     {
         self.rate_limit_cache().await?;
 
         self.cache_req_retry(
             CacheRequest::CounterDel {
-                cache: cache.hiqlite_cache_name().into(),
+                cache: cache.hiqlite_cache_name().to_string(),
                 key: key.into(),
             },
             false,

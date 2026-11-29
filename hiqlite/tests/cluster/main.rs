@@ -19,6 +19,7 @@ mod check;
 mod dlock;
 mod election_disable;
 mod execute_query;
+mod idle_heartbeats;
 mod learner_only;
 mod listen_notify;
 mod master_slave_switch;
@@ -56,7 +57,11 @@ async fn test_cluster() {
         .with_target(true)
         .with_thread_ids(true)
         .with_level(true)
-        .with_filter(EnvFilter::new("info"));
+        .with_filter(
+            EnvFilter::builder()
+                .with_default_directive("info".parse().unwrap())
+                .from_env_lossy(),
+        );
 
     tracing_subscriber::registry()
         // .with(console_layer)
@@ -88,6 +93,10 @@ async fn exec_tests() -> Result<(), Error> {
 
     start::wait_for_healthy_cluster(&client_1, &client_2, &client_3).await?;
     log("Cluster is healthy");
+
+    log("Starting the idle phase test");
+    idle_heartbeats::test_idle_cluster_keeps_its_state([&client_1, &client_2, &client_3]).await?;
+    log("Idle phase test finished");
 
     debug(&client_1.metrics_db().await?);
     debug(&client_1.metrics_cache().await?);

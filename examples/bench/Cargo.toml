@@ -11,7 +11,11 @@ lto = false
 strip = false
 
 [features]
-default = ["hiqlite/jemalloc"]
+# The `__mimic_network_latency` feature in the dependency list below puts a 50 µs stall into every
+# Raft socket write, so a run behaves like a cluster on a network and not like three nodes on
+# loopback. It comes from that list and not from this file, so no flag on the command line removes
+# it; the localhost sweep in the README is the fast shape, and a real link is the one to measure.
+default = []
 
 # This example is also used for memory profiling.
 # It's an easy way to generate data.
@@ -21,7 +25,13 @@ tokio-console = ["dep:console-subscriber"]
 
 [dependencies]
 hiqlite = { path = "../../hiqlite", features = [
-    "cache", "dlock", "listen_notify", "macros", "shutdown-handle"
+  "__mimic_network_latency",
+  "cache",
+  "dlock",
+  "listen_notify",
+  "jemalloc",
+  "macros",
+  "shutdown-handle",
 ] }
 
 chrono = "0.4.38"

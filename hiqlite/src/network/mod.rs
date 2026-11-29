@@ -28,6 +28,72 @@ pub(crate) type WireMembership = openraft::type_config::alias::StoredMembershipO
 pub(crate) type WireVote = openraft::type_config::alias::VoteOf<TypeConfigWire>;
 pub(crate) type WireSnapshotMeta = openraft::type_config::alias::SnapshotMetaOf<TypeConfigWire>;
 
+// The socket shape of the types openraft carries in its messages. openraft 0.10 made their fields
+// public, so these are our own types and the seam to openraft is a conversion, which lets the socket
+// use the derived encoder and not the serde adapter.
+
+/// The stall `__mimic_network_latency` puts between two batches of frames on a Raft socket.
+/// 50 µs per direction sits between a fast 1G and a 10G LAN.
+#[cfg(feature = "__mimic_network_latency")]
+const MIMIC_NETWORK_LATENCY: std::time::Duration = std::time::Duration::from_micros(50);
+
+/// The queue a Raft socket writer drains, used by the node that sends and by the node that
+/// answers, so a run sees the stall in both directions of a request.
+///
+/// Without `__mimic_network_latency` this is the queue itself, one message after the other. With
+/// it, the queue hands over a message, stalls for `MIMIC_NETWORK_LATENCY`, and collects whatever
+/// piled up during that stall into a batch it hands over without any further stall. A sender that
+/// keeps requests in flight pays the stall once for a whole batch, a sender that waits for every
+/// answer pays it for each one.
+pub(crate) struct WriteQueue<'q, M> {
+    rx: &'q flume::Receiver<M>,
+    /// A message this poll took out of the channel and has not handed out yet. The latency the
+    /// mimic feature simulates is an await inside `next`, and a caller that polls `next` against a
+    /// timer drops that poll, so the message lives here between polls and cannot be lost.
+    #[cfg(feature = "__mimic_network_latency")]
+    pending: Option<M>,
+    #[cfg(feature = "__mimic_network_latency")]
+    batch: std::collections::VecDeque<M>,
+}
+
+impl<M> WriteQueue<'_, M> {
+    pub(crate) fn new(rx: &flume::Receiver<M>) -> WriteQueue<'_, M> {
+        WriteQueue {
+            rx,
+            #[cfg(feature = "__mimic_network_latency")]
+            pending: None,
+            #[cfg(feature = "__mimic_network_latency")]
+            batch: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// The next message to write, `None` once the queue is closed.
+    ///
+    /// Cancel safe: a poll that is dropped mid-way keeps its message in the queue, and the next
+    /// poll hands it out.
+    #[inline]
+    pub(crate) async fn next(&mut self) -> Option<M> {
+        #[cfg(feature = "__mimic_network_latency")]
+        {
+            if let Some(msg) = self.pending.take().or_else(|| self.batch.pop_front()) {
+                return Some(msg);
+            }
+            let msg = self.rx.recv_async().await.ok()?;
+            self.pending = Some(msg);
+            tokio::time::sleep(MIMIC_NETWORK_LATENCY).await;
+            while let Ok(msg) = self.rx.try_recv() {
+                self.batch.push_back(msg);
+            }
+            self.pending.take()
+        }
+        #[cfg(not(feature = "__mimic_network_latency"))]
+        {
+            // `recv_async` gives the message back to the channel when a poll is cancelled.
+            self.rx.recv_async().await.ok()
+        }
+    }
+}
+
 // openraft makes its membership, vote and snapshot types generic over the type config. The
 // network layer serves both groups at runtime and pins them to this one config, because every
 // type we carry over it is built from `NodeId`, `Node` and the macro defaults only - never from
@@ -129,6 +195,58 @@ const _: () = assert!(
         == align_of::<WireMetrics>()
 );
 
+/// Bytes of payload per message chunk on the Raft socket: the snapshot chunks, and the pieces of a
+/// message that is too big to travel as one. The WebSocket reader refuses a message at 64 MiB, and a
+/// message anywhere near that is a stall on both ends already, so nothing bigger than this leaves a
+/// writer as a single frame.
+pub(crate) const WIRE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// One chunk of a message that is too big for a single socket message.
+#[derive(Debug, Encode, Decode)]
+pub struct WireChunk {
+    /// Groups the chunks of one message: the id of the request or response they rebuild.
+    pub group: usize,
+    /// Position of this chunk in the message, starting at zero.
+    pub seq: u32,
+    /// The end of the message. Only then is it handed on.
+    pub last: bool,
+    pub data: Vec<u8>,
+}
+
+/// What travels on the Raft socket in one message: a whole request towards a peer, a whole response
+/// back, or one chunk of a message that is too big for a single frame. A receiver reassembles the
+/// chunks and only then hands the message to openraft.
+#[derive(Debug, Encode, Decode)]
+pub enum WireEnvelope<T> {
+    Message(T),
+    Chunk(WireChunk),
+}
+
+/// Puts back together the messages a peer sent as `WireEnvelope::Chunk` pieces.
+pub(crate) struct ChunkAssembler {
+    parts: rustc_hash::FxHashMap<usize, Vec<u8>>,
+}
+
+impl ChunkAssembler {
+    fn new() -> Self {
+        Self {
+            parts: rustc_hash::FxHashMap::default(),
+        }
+    }
+
+    /// Add one chunk, and return the finished message when its last chunk arrives. The chunks of a
+    /// message come from one writer over one socket, so they arrive in order.
+    fn take(&mut self, chunk: &WireChunk) -> Option<Vec<u8>> {
+        let entry = self.parts.entry(chunk.group).or_default();
+        entry.extend_from_slice(&chunk.data);
+        if chunk.last {
+            self.parts.remove(&chunk.group)
+        } else {
+            None
+        }
+    }
+}
+
 /// The name of the header that carries a node's API secret.
 ///
 /// The value is always a bearer token:
@@ -177,9 +295,13 @@ fn fmt_ok<S: Debug + Serialize + Encode>(
     Ok(serialize_network(&payload)?.into_response())
 }
 
-// Types we don't own - openraft's - only have serde impls, so this path keeps the serde adapter,
-// which the goldens pin as byte-identical to the native one for everything carried here.
 /// Answer a `/cluster` request like `fmt_ok`, but on the serde wire format.
+///
+/// Two answers ride here, and both are openraft's own types: the metrics of a Raft group and the
+/// membership of one. They have serde impls and nothing else that can encode them, and a client can
+/// ask for JSON, which is what the serde derives on the public API types are for. The goldens in
+/// the state machine pin these bytes as identical to what the derived codecs produce for the same
+/// values.
 /// # Errors
 /// - [`Error::Bincode`] - if `payload` cannot be serialized on the serde wire format
 #[inline]

@@ -5,7 +5,7 @@ use hiqlite::{Client, Error, Params, Row};
 use serde::{Deserialize, Serialize};
 use std::cmp::max;
 use tokio::task;
-use tokio::time::Instant;
+use tokio::time::{sleep, Duration, Instant};
 
 /// Matches our test table for this example.
 /// serde derives are needed if you want to use the `query_as()` fn.
@@ -96,8 +96,19 @@ async fn insert_concurrent(
                     })
                     .collect();
 
-                for res in client.txn(mapped).await.unwrap() {
-                    assert_eq!(res.unwrap(), 1);
+                // One transaction with `rows / concurrency` statements is one log entry carrying
+                // all of them, and the whole concurrency group fires at the same instant. The
+                // statements per transaction are capped so the numbers do not multiply into a
+                // single request of a few GB. `MAX_TXN_STATEMENTS` overrides the cap.
+                let cap = std::env::var("MAX_TXN_STATEMENTS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(1000);
+
+                for chunk in mapped.chunks(cap) {
+                    for res in client.txn(chunk.to_vec()).await.unwrap() {
+                        assert_eq!(res.unwrap(), 1);
+                    }
                 }
             })
         } else {
@@ -184,10 +195,25 @@ async fn put_cache(
 
         let handle = task::spawn(async move {
             for entity in set {
-                client
-                    .put(Cache::One, entity.name.clone(), &entity, Some(30))
-                    .await
-                    .unwrap();
+                // The cache layer rate-limits its Raft writes when a caller pushes harder than the
+                // refill bucket allows. That is backpressure, not a failure, so wait for the bucket
+                // and retry. A phase that dropped these puts would measure a rate that never
+                // happened.
+                loop {
+                    match client
+                        .put(Cache::One, entity.name.clone(), &entity, Some(30))
+                        .await
+                    {
+                        Ok(_) => break,
+                        Err(Error::RateLimit(_)) => {
+                            sleep(Duration::from_millis(100)).await;
+                        }
+                        Err(err) => {
+                            log(format!("cache put failed: {err}"));
+                            break;
+                        }
+                    }
+                }
             }
         });
 
@@ -203,10 +229,23 @@ async fn put_cache(
 async fn get_timings(client: Client) -> Result<(), Error> {
     let key = "Name 1";
 
+    // The probe measures a cache GET, so the key it reads has to be there. The names of the cache
+    // phase carry the row padding, and a run with fewer rows than its concurrency stores nothing,
+    // so the probe brings its own entry instead of unwrapping a missing one.
+    let entity = Entity {
+        id: 1,
+        ts: 1,
+        name: key.to_string(),
+    };
+    client.put(Cache::One, key, &entity, None).await?;
+
     log("Cache GET for a single entry :");
     for _ in 0..10 {
         let start = Instant::now();
-        let _: Entity = client.get(Cache::One, key).await?.unwrap();
+        let _: Entity = client
+            .get(Cache::One, key)
+            .await?
+            .expect("the cache must hold the key of the timing probe");
         println!("{} micros", start.elapsed().as_micros());
     }
 
@@ -230,10 +269,16 @@ fn prepare_data(options: &Options) -> Vec<Vec<Entity>> {
         for _ in 0..set_size {
             // let mut id = Uuid::now_v7().as_bytes().to_vec();
             // id.push(i as u8);
+            // `NAME_PAD_BYTES` pads `name` so a single insert becomes a fat log entry, which
+            // lets us put the fat append frames into the single-insert phase on purpose.
+            let pad = std::env::var("NAME_PAD_BYTES")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
             data.push(Entity {
                 id: idx,
                 ts: Utc::now().timestamp(),
-                name: format!("Name {idx}"),
+                name: format!("Name {idx}{}", "x".repeat(pad)),
             });
             idx += 1;
         }
