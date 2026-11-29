@@ -246,10 +246,23 @@ async fn put_cache(
 async fn get_timings(client: Client) -> Result<(), Error> {
     let key = "Name 1";
 
+    // The probe measures a cache GET, so the key it reads has to be there. The names of the cache
+    // phase carry the row padding, and a run with fewer rows than its concurrency stores nothing,
+    // so the probe brings its own entry instead of unwrapping a missing one.
+    let entity = Entity {
+        id: 1,
+        ts: 1,
+        name: key.to_string(),
+    };
+    client.put(Cache::One, key, &entity, None).await?;
+
     log("Cache GET for a single entry :");
     for _ in 0..10 {
         let start = Instant::now();
-        let _: Entity = client.get(Cache::One, key).await?.unwrap();
+        let _: Entity = client
+            .get(Cache::One, key)
+            .await?
+            .expect("the cache must hold the key of the timing probe");
         println!("{} micros", start.elapsed().as_micros());
     }
 
