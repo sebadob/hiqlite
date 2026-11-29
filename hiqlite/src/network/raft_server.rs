@@ -581,7 +581,13 @@ fn decode_request(chunks: &mut ChunkAssembler, frame: &Frame) -> Inbound {
                     match deserialize::<WireEnvelope<RaftStreamRequest>>(&bytes) {
                         Ok(WireEnvelope::Message(req)) => Inbound::Request(req),
                         Ok(WireEnvelope::Chunk(_)) => {
-                            error!("A reassembled request carries chunks again: {bytes:?}");
+                            // Never the bytes: a reassembled message is as big as the peer made it,
+                            // and this line runs before the connection ends.
+                            error!(
+                                "A reassembled request for group {} carries chunks again, {} bytes",
+                                chunk.group,
+                                bytes.len()
+                            );
                             Inbound::End
                         }
                         Err(err) => {

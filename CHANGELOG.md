@@ -23,8 +23,9 @@ increase, and in the worst case it had no effect at all.
 That transport is the default now. `sequential-raft-network` puts openraft's own sequential
 `stream_append` back if you want to compare the two forms, and `HIQLITE_MAX_INFLIGHT_APPENDS`
 (default `8`) is the window of a stream: how many requests it may keep on its connection before it
-waits for answers. A slow network wants a bigger window, a fast local one a smaller, and the
-measurements for both are in `examples/bench/MEASUREMENTS.md`.
+waits for answers. A slow network wants a bigger window, a fast local one a smaller, and `1` runs the
+stream one request at a time. Only `0` is out of range, because a window of `0` sends no request at
+all, and a value that is not a number stops the node at startup.
 
 We also dropped `deadpool` and a blocking task spawn for each query to the DB in favor of a custom
 read pool based on channels and actors. Performance was improved by almost 3x in some cases in
@@ -871,7 +872,8 @@ yet, but a good starting point.
 - A heartbeat socket queues its requests while its peer is unreachable. openraft stops waiting for a
   heartbeat at its own interval, so the queue is drained between reconnect attempts and its callers
   get their transport errors there instead of a burst of stale requests after the reconnect. The
-  socket also gives up on an answer that never arrives, after twice the heartbeat interval.
+  socket also gives up on an answer that never arrives, at the same interval openraft itself waits
+  at, and it never sleeps between attempts for less than 10 ms.
 - `/ready` answered `400 Bad Request` while a node was replaying its log, while it had no leader
   yet, while it was not a member of a healthy group, and while it was shutting down. All four are
   "not usable right now, ask again later", which is `503`, and `docs/operations.md` has always said

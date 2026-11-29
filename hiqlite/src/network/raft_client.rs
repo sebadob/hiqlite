@@ -1,6 +1,7 @@
 use crate::Node;
 use crate::NodeId;
 use crate::app_state::RaftType;
+use crate::dto::{DtoSnapshotMeta, DtoVote};
 use crate::helpers::{deserialize, serialize};
 use crate::network::raft_server::{
     RaftStreamRequest, RaftStreamResponse, RaftStreamResponsePayload, RequestKind,
@@ -193,6 +194,19 @@ impl AckTarget {
 /// the window of `AppendSession` is what keeps this map small.
 const INFLIGHT_CAPACITY: usize = 16;
 
+/// The smallest interval a socket sleeps between connect attempts, and the smallest read timeout of
+/// the heartbeat socket.
+///
+/// openraft accepts a `heartbeat_interval` of 0 - it only requires it to stay under
+/// `election_timeout_min` - and every reconnect sleep of both sockets is exactly that interval.
+/// Without a floor a node that cannot reach a peer burns a TCP + TLS + handshake loop with no pause
+/// at all, and a heartbeat whose read timeout is 0 fails the moment it is sent.
+const MIN_HEARTBEAT_INTERVAL_MS: u64 = 10;
+
+/// The window a replication stream runs with when nothing overrides it.
+#[cfg(not(feature = "sequential-raft-network"))]
+const DEFAULT_INFLIGHT_APPENDS: usize = 8;
+
 /// Requests one replication stream may have on its connection before it waits for an answer.
 ///
 /// openraft expects a pipelined transport to apply its own backpressure: its request stream is
@@ -201,14 +215,20 @@ const INFLIGHT_CAPACITY: usize = 16;
 /// in the order it received its requests, so a stream without a window pushes its backlog in front
 /// of the leader's heartbeats, which are stream requests of their own.
 ///
-/// `HIQLITE_MAX_INFLIGHT_APPENDS` overrides the window for measurements.
+/// `HIQLITE_MAX_INFLIGHT_APPENDS` overrides the window for measurements. `1` is a legitimate value
+/// and runs the stream one request at a time, so the override is only clamped away from `0`, which
+/// sends no request at all: `AppendSession` would only ever poll answers, block on a stream that gets
+/// none, and replication to that peer would stop without a log line and without an error. An override
+/// that is not a number stops the node at startup, like the other environment reads of this crate.
 #[cfg(not(feature = "sequential-raft-network"))]
-static MAX_INFLIGHT_APPENDS: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("HIQLITE_MAX_INFLIGHT_APPENDS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(8)
-});
+static MAX_INFLIGHT_APPENDS: LazyLock<usize> =
+    LazyLock::new(|| match std::env::var("HIQLITE_MAX_INFLIGHT_APPENDS") {
+        Ok(value) => value
+            .parse::<usize>()
+            .expect("HIQLITE_MAX_INFLIGHT_APPENDS must be a number")
+            .max(1),
+        Err(_) => DEFAULT_INFLIGHT_APPENDS,
+    });
 
 /// The reorder buffer of one connection.
 ///
@@ -283,8 +303,7 @@ impl InFlight {
                 // it is gone, so the answer has nowhere to go, which is a caller-side timeout, not
                 // a network fault, and it is worth a line that names the request.
                 warn!(
-                    "Raft stream answer for request {id} ({kind:?}) has no caller left: the peer
-                    committed it and the caller had given up"
+                    "Raft stream answer for request {id} ({kind:?}) has no caller left: the peer committed it and the caller had given up"
                 );
             }
         }
@@ -686,6 +705,8 @@ impl NetworkStreaming {
         is_startup_finished: Arc<AtomicBool>,
     ) {
         let mut request_id = 0usize;
+        // Every reconnect sleep of this socket is the heartbeat interval, so it gets the floor here.
+        let heartbeat_interval = heartbeat_interval.max(MIN_HEARTBEAT_INTERVAL_MS);
         // Every request this socket has sent and not answered yet, keyed by the id the server echoes
         // back in its answer. Everything in it is failed on the reconnect path, so it is empty again
         // before a new connection starts.
@@ -954,6 +975,9 @@ impl NetworkStreaming {
         is_raft_stopped: Arc<AtomicBool>,
     ) {
         let path = format!("/stream/{}/heartbeat", raft_type.as_str());
+        // The read timeout and both reconnect sleeps of this socket are this interval, so a peer that
+        // is slow, gone, or configured with a zero interval can never turn this into a connect loop.
+        let heartbeat_interval = heartbeat_interval.max(MIN_HEARTBEAT_INTERVAL_MS);
         let mut request_id = 0usize;
 
         'outer: loop {
@@ -1152,7 +1176,11 @@ impl NetworkStreaming {
                         match deserialize::<WireEnvelope<RaftStreamResponse>>(&bytes) {
                             Ok(WireEnvelope::Message(payload)) => Ok(Some(payload)),
                             Ok(WireEnvelope::Chunk(_)) => {
-                                error!("A reassembled response carries chunks again");
+                                error!(
+                                    "A reassembled response for group {} carries chunks again, {} bytes",
+                                    chunk.group,
+                                    bytes.len()
+                                );
                                 Err(Error::Connect(
                                     "a reassembled raft response carries chunks again".into(),
                                 ))
@@ -1817,6 +1845,12 @@ impl NetworkConnectionStreaming {
         let mut buf = vec![0u8; chunk_size];
         let mut first = true;
 
+        // The vote and the meta travel with every chunk of one snapshot and never change inside it,
+        // so both are put into their wire shape once for the whole stream. A meta carries the group's
+        // membership, and building it per chunk would copy that membership for every 4 MiB of data.
+        let vote = DtoVote::from(vote);
+        let meta = DtoSnapshotMeta::from(meta);
+
         loop {
             let read = data
                 .read(&mut buf)
@@ -1827,8 +1861,8 @@ impl NetworkConnectionStreaming {
             let (ack, rx) = oneshot::channel();
             let req = SnapshotWireRequest {
                 request_id: 0,
-                vote: vote.into(),
-                meta: meta.clone().into(),
+                vote,
+                meta: meta.clone(),
                 data: buf[..read].to_vec(),
                 first,
                 last,

@@ -1579,10 +1579,10 @@ mod raft_wire_goldens {
     use super::{Params, Query, QueryWrite, TypeConfigSqlite};
     use crate::Node;
     use crate::dto::{
-        DtoAppendEntriesRequest, DtoAppendEntriesResponse, DtoEntry, DtoLeaderId, DtoLogId,
-        DtoMembership, DtoRaftError, DtoSnapshotMeta, DtoSnapshotResponse, DtoStoredMembership,
-        DtoStreamingError, DtoTransferLeaderError, DtoTransferLeaderRequest, DtoVote,
-        DtoVoteRequest, DtoVoteResponse,
+        DtoAppendEntriesRequest, DtoAppendEntriesResponse, DtoEntry, DtoEntryView, DtoLeaderId,
+        DtoLogId, DtoMembership, DtoRaftError, DtoSnapshotMeta, DtoSnapshotResponse,
+        DtoStoredMembership, DtoStreamingError, DtoTransferLeaderError, DtoTransferLeaderRequest,
+        DtoVote, DtoVoteRequest, DtoVoteResponse,
     };
     use crate::migration::Migration;
     use crate::network::raft_server::{
@@ -1947,6 +1947,13 @@ mod raft_wire_goldens {
                 codec_of_before(entry),
                 dto_bytes(&DtoEntry::from(entry.clone())),
                 "WAL entry: the DTO layout differs from the openraft layout"
+            );
+            // The WAL codec writes through the borrowed view, so its bytes are pinned to the very
+            // same layout, a membership payload included.
+            assert_eq!(
+                codec_of_before(entry),
+                dto_bytes(&DtoEntryView::from(entry)),
+                "WAL entry: the borrowed view differs from the openraft layout"
             );
         }
         let (vote_request, vote) = build_vote_db();

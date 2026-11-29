@@ -50,10 +50,10 @@ cargo run --release -- cluster -c 64 -r 100000 -l 100000
 ```
 
 The throughput you can achieve here depends highly on your disk and the snapshot threshold for logs.
-The example runs with `-l 1000000` and a 64 MB WAL, which is the shape the throughput numbers in
-`MEASUREMENTS.md` are measured on. Hiqlite itself defaults to a 8 MiB WAL and `logs_until_snapshot`
-100_000, which is a sane balance for an application. Higher thresholds trade disk space for
-throughput, and a very high one means a long snapshot and a long log purge when it happens.
+The example runs with `-l 1000000` and a 64 MB WAL. Hiqlite itself defaults to a 8 MiB WAL and
+`logs_until_snapshot` 100_000, which is a sane balance for an application. Higher thresholds trade
+disk space for throughput, and a very high one means a long snapshot and a long log purge when it
+happens.
 
 The biggest gains can be made when you can batch inserts into transactions, as you can see from executing the benchmark.
 
@@ -67,34 +67,19 @@ from a run with the defaults, take the inserts per second it reports, and work f
   wants 1_200_000.
 - Aim for at most five WAL files around at any time, and a new file at most every 30 s. A WAL file
   is full of log entries, so the size is 30 s of your write volume in bytes. Measure it rather than
-  guess it: `./stability_stats.sh` counts WAL roll-overs and WAL bytes from the `wal_no` counter of
-  the node logs, and `WAL_SIZE_MB` moves it for the next run.
+  guess it: the node logs count roll-overs in their `wal_no` counter, and `WAL_SIZE_MB` moves the
+  size for the next run.
 - Tune the two together, because the log a node keeps is the log since its last snapshot. A snapshot
   every minute and a new WAL every 30 s is what leaves a node two live files and room for the
   restart of a peer, and a threshold that is ten times too small is what makes a run spend its time
   copying the whole database.
 
-## Mimicked Network Latency
-
-The Raft socket writes of this example carry a 50 µs stall in each direction, which is what an
-ordinary datacenter round trip costs. It is on by default, because a benchmark of a three node
-cluster that pays no network price measures the loopback and not the cluster. The window of
-unanswered requests, the heartbeat timeouts and the reorder buffer all behave differently at zero
-latency, and the fast path of a pipelined stream is only visible when a round trip exists.
-
-The stall is applied inside the socket write queue of the Raft transport, in both directions, on
-every request and every answer. Turn it off to compare against the idealized case:
-
-```bash
-cargo run --release --no-default-features --features hiqlite/jemalloc -- cluster -c 128 -r 1000000
-```
-
 ## Concurrent Replication Requests
 
 The Raft transport is pipelined. A replication stream may keep several requests on its connection to a peer before
-it waits for answers, and `HIQLITE_MAX_INFLIGHT_APPENDS` sets that window. The default is `8`, and the value is read
-once at process start, so set it in the environment before you launch. It applies to each peer connection on its
-own, and the unary RPCs of a group ride the same connection as its stream.
+it waits for answers, and `HIQLITE_MAX_INFLIGHT_APPENDS` sets that window. The default is `8`, `1` runs the stream
+one request at a time, and the value is read once at process start, so set it in the environment before you launch.
+It applies to each peer connection on its own, and the unary RPCs of a group ride the same connection as its stream.
 
 ```bash
 HIQLITE_MAX_INFLIGHT_APPENDS=16 cargo run --release -- cluster -c 128 -r 1000000
@@ -106,13 +91,9 @@ trip, and the bandwidth stays used while a single round trip takes longer. A fas
 because answers come back quickly, and a big window only moves work into the reorder buffer of the leader and
 delays the heartbeats that ride the same connection.
 
-The numbers are in `MEASUREMENTS.md`. On this machine, with the latency switched off, window `1` is
-the fastest of the values we swept. With the 50 µs stall per direction that this example enables by
-default, window `8` is the peak and `16` and `32` collapse:
-
-```bash
-cargo run --release --no-default-features --features hiqlite/jemalloc -- cluster -c 128 -r 1000000
-```
+On this machine, over loopback, window `1` was the fastest of the values swept - a localhost run is the
+fastest shape there is. On a link with a real round trip the peak moves up, so sweep the window on your
+own network: it comes from the environment, so a sweep is one env var per run.
 
 We keep `8` as the default. It is the value that behaves in both setups, and a real slow network is not measured
 yet.
@@ -139,7 +120,7 @@ cargo run --release -- single -c 1 -r 1000 \
     --cache-rps 100 \
     --cache-burst 200 \
     --db-rps 100 \
-    --db-burst 200 
+    --db-burst 200
 ```
 
 ```bash
@@ -193,5 +174,4 @@ mean ~300 RPS for the whole cluster (assuming even load balancing).
 Heartbeats travel on a connection of their own per peer and Raft group, apart from the socket that
 replicates, so a huge amount of concurrent INSERTs cannot delay one any more. A run does not need
 wider `heartbeat_interval`, `election_timeout_min` and `election_timeout_max` values to survive its
-own write load. A leader that loses its seat under load is a bug, and `STALL_FINDINGS.md` is the
-record of the one that used to do exactly that.
+own write load. A leader that loses its seat under load is a bug.

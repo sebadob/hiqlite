@@ -181,11 +181,12 @@ log_sync = "interval_200"
 # Hiqlite WAL files will always have a fixed size, even when they
 # are still "empty", to reduce disk operations while writing. You
 # can set the WAL size in bytes. The default value is 8 MiB
-# (2 * 1024 * 1024), while the minimum size is 8 kiB.
+# (8 * 1024 * 1024), while the minimum size is 8 kiB.
 #
 # This value is probably a bit too low when you have huge queries
-# and lots of traffic. In combination with log roll-over (at 10k logs
-# by default), optimal is to have 2-4 WAL files around all the time.
+# and lots of traffic. In combination with log roll-over (at 100k logs
+# by default), optimal is to have five WAL files around at most, and a
+# new file at most every 30 s.
 #
 # Note: Increasing this size for performance reasons only makes little
 # of a difference. WAL files are memory-mapped, and their full size is

@@ -19,11 +19,14 @@
 //! `hiqlite-wal` writes a group's entries with, which is the same bytes as the serde adapter it
 //! used before and the derived encoder on the hottest write a node has.
 //!
-//! Two leaves stay on the serde adapter, and they are the only places in the network where it is:
+//! Three leaves stay on the serde adapter, and they are the only places in the network where it is.
 //! openraft's error types keep their fields private and carry their source as a boxed `dyn Error`,
-//! and `RaftMetrics` carries a log id list with no accessor at all. Nothing can be built out of
+//! and `RaftMetrics` carries a log id list with no accessor at all: nothing can be built out of
 //! those, and they are types we do not own - which is the line the serde adapter is allowed to sit
-//! on.
+//! on. The third leaf is ours and it is a codec limit: bincode-next's `Cow` decoder hands back a
+//! borrowed lifetime, so a `Cow<'static, str>` field cannot be filled by a derived decoder, and it
+//! goes through the adapter. That is every string of our `Error`, `Query::sql`, `QueryWrite::Batch`,
+//! `CacheRequest::Get` and `CounterGet`, `Param` and `ApiStreamRequestPayload::Batch`.
 
 use crate::Node;
 use crate::network::WireVote;
@@ -137,6 +140,82 @@ where
     pub prev_log_id: Option<DtoLogId>,
     pub entries: Vec<DtoEntry<D, M>>,
     pub leader_commit: Option<DtoLogId>,
+}
+
+/// A [`Membership`] written straight out of openraft's own: the joint configs go as the slice they
+/// already are, and the nodes map is walked in its own order. A replicated membership is the one
+/// entry payload a write path cannot move, and this is what keeps a socket write and a WAL write from
+/// copying it. Same bytes as `DtoMembership`, and the entry goldens pin that.
+#[derive(Encode)]
+pub(crate) struct DtoMembershipView<'a> {
+    pub configs: &'a Vec<BTreeSet<u64>>,
+    pub nodes: DtoNodesView<'a>,
+}
+
+/// The nodes map of a [`Membership`], written from openraft's own iterator: how many pairs it
+/// yields, then the pairs. The iterator hands out owned ids and borrowed nodes, which is exactly
+/// what an encode needs and nothing to copy.
+pub(crate) struct DtoNodesView<'a>(&'a OpenMembership);
+
+impl Encode for DtoNodesView<'_> {
+    fn encode<E: bincode_next::enc::Encoder>(
+        &self,
+        encoder: &mut E,
+    ) -> Result<(), bincode_next::error::EncodeError> {
+        encoder.encode_map_len(self.0.nodes().count())?;
+        for (id, node) in self.0.nodes() {
+            Encode::encode(&id, encoder)?;
+            Encode::encode(node, encoder)?;
+        }
+        Ok(())
+    }
+}
+
+/// The payload of one log entry, written straight from openraft's own payload, with the same
+/// variants in the same order as `DtoEntryPayload`.
+#[derive(Encode)]
+#[bincode(bounds = "D: Encode")]
+pub(crate) enum DtoEntryPayloadView<'a, D>
+where
+    D: Encode,
+{
+    Blank,
+    Normal(&'a D),
+    Membership(DtoMembershipView<'a>),
+}
+
+/// One log entry, written straight from openraft's own entry: a socket write and a WAL write take
+/// the entry as it already is, so no payload is copied on the way out.
+#[derive(Encode)]
+#[bincode(bounds = "D: Encode")]
+pub(crate) struct DtoEntryView<'a, D>
+where
+    D: Encode,
+{
+    pub log_id: DtoLogId,
+    pub payload: DtoEntryPayloadView<'a, D>,
+}
+
+impl<'a, D> From<&'a OpenEntry<D>> for DtoEntryView<'a, D>
+where
+    D: openraft::AppData + Encode,
+{
+    fn from(v: &'a OpenEntry<D>) -> Self {
+        let payload = match &v.payload {
+            EntryPayload::Blank => DtoEntryPayloadView::Blank,
+            EntryPayload::Normal(data) => DtoEntryPayloadView::Normal(data),
+            EntryPayload::Membership(membership) => {
+                DtoEntryPayloadView::Membership(DtoMembershipView {
+                    configs: membership.get_joint_config(),
+                    nodes: DtoNodesView(membership),
+                })
+            }
+        };
+        Self {
+            log_id: v.log_id.into(),
+            payload,
+        }
+    }
 }
 
 /// A [`VoteRequest`] in wire shape.
@@ -528,7 +607,8 @@ where
 /// The WAL codec of a Raft group: a log entry goes out as a DTO through the derived encoder and
 /// comes back as openraft's own entry. It writes the same bytes the serde adapter writes - the wire
 /// goldens compare the two on one and the same entry - so an existing WAL file reads unchanged, and
-/// it takes the entry by value, which keeps a payload clone out of the hottest write there is.
+/// it writes through `DtoEntryView`, which takes the entry by reference, so the hottest write a
+/// node has copies no payload at all, a replicated membership included.
 pub(crate) struct DtoEntryCodec<C>
 where
     C: openraft::RaftTypeConfig,
@@ -558,7 +638,7 @@ macro_rules! dto_entry_codec {
             fn encode(
                 entry: openraft::type_config::alias::EntryOf<$config>,
             ) -> Result<Vec<u8>, bincode_next::error::EncodeError> {
-                crate::helpers::serialize(&DtoEntry::from(entry))
+                crate::helpers::serialize(&DtoEntryView::from(&entry))
             }
 
             fn decode(
