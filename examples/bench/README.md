@@ -116,6 +116,26 @@ cargo run --release -- cluster -c 64 -r 1000000 \
     --db-rps 20000
 ```
 
+The limits are read from `../../hiqlite.toml`, so a run without any rate-limit flag is already
+limited by whatever that file sets, and the run prints what is in effect before the first insert:
+
+```
+Rate limits in effect: cache 50000 rps, 100000 burst, db 100000 rps, 200000 burst
+(no flag is the value from ../../hiqlite.toml, `0` is unlimited)
+```
+
+`--cache-rps 0` and `--db-rps 0` turn a layer unlimited, which is what you want for a raw throughput
+comparison. A cache phase that goes over the limit is not a failure: the Raft layer answers
+`RateLimit` and the benchmark backs off and retries, counting the hits, and the phase prints them:
+
+```
+200000 single cache PUTs with concurrency 128 took:
+702 ms -> 284900 inserts / s (cache backpressure hits: 0)
+```
+
+With the 50k limit of the file in place, the same machine lands at about 65k puts / s and reports
+the hits, so a cache rate near the configured rps means you measured your limit and not your disk.
+
 > Note: When you test with rate-limiting, the transactional inserts in this basic benchmark are disabled.
 > The reason is that you might want to test for stability with a very high number of rows to insert, so that the test
 > runs for multiple minutes, maybe. The current transactional insert tests are built in a way that they would exceed

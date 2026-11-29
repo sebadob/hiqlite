@@ -278,14 +278,23 @@ impl InFlight {
         self.ready.insert(id, payload);
 
         while let Some(payload) = self.ready.remove(&self.expected) {
+            let id = self.expected;
             let target = self
                 .targets
-                .remove(&self.expected)
+                .remove(&id)
                 .expect("an answer in the reorder buffer always has the target it was sent with");
-            self.kinds.remove(&self.expected);
+            let kind = self.kinds.remove(&id).and_then(RequestKind::from_code);
             self.expected += 1;
             if !target.deliver(payload) {
-                error!("sending back stream response from raft server");
+                // The peer did its job: the request is committed and answered. The caller that sent
+                // it is gone, so the answer has nowhere to go, which is a caller-side timeout, not
+                // a network fault, and it is worth a line that names the request.
+                let kind = kind
+                    .map(|kind| format!("{kind:?}"))
+                    .unwrap_or_else(|| "?".to_string());
+                warn!(
+                    "Raft stream answer for request {id} ({kind}) has no caller left: the peer                      committed it and the caller had given up"
+                );
             }
         }
 

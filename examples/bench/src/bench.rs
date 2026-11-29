@@ -4,6 +4,7 @@ use hiqlite::macros::params;
 use hiqlite::{Client, Error, Params, Row};
 use serde::{Deserialize, Serialize};
 use std::cmp::max;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::task;
 use tokio::time::{sleep, Duration, Instant};
 
@@ -25,6 +26,15 @@ impl From<&mut Row<'_>> for Entity {
             name: row.get("name"),
         }
     }
+}
+
+/// Cache puts that hit the rate-limit, counted across all concurrent generators. One log line per
+/// hit would flood a rate-limited run, so the phase prints the total once.
+static CACHE_BACKPRESSURE: AtomicUsize = AtomicUsize::new(0);
+
+/// The backpressure hits since the last call, taken out so each phase prints its own total.
+pub fn cache_backpressure() -> usize {
+    CACHE_BACKPRESSURE.swap(0, Ordering::Relaxed)
 }
 
 pub async fn start_benchmark(client: Client, options: Options, remote: bool) -> Result<(), Error> {
@@ -63,7 +73,8 @@ pub async fn start_benchmark(client: Client, options: Options, remote: bool) -> 
     let per_second = rows * 1000 / max(elapsed as usize, 1);
     log(format!(
         "{rows} single cache PUTs with concurrency {concurrency} took:\n{elapsed} ms \
-        -> {per_second} inserts / s"
+        -> {per_second} inserts / s (cache backpressure hits: {})",
+        cache_backpressure()
     ));
 
     get_timings(client.clone()).await?;
@@ -196,22 +207,28 @@ async fn put_cache(
         let handle = task::spawn(async move {
             for entity in set {
                 // The cache layer rate-limits its Raft writes when a caller pushes harder than the
-                // quorum can commit. That is backpressure, not a failure, so we back off and retry
-                // instead of panicking on it.
-                let mut tries = 0;
+                // refill bucket allows. That is backpressure, not a failure, so we wait for the
+                // bucket and retry. A phase that dropped these puts would measure a rate that never
+                // happened, and one log line per hit floods the terminal, so the hits are counted
+                // and printed once at the end of the phase.
                 loop {
-                    tries += 1;
                     match client
                         .put(Cache::One, entity.name.clone(), &entity, Some(30))
                         .await
                     {
                         Ok(_) => break,
-                        Err(err) if tries < 5 => {
-                            log(format!("cache put hit backpressure: {err}"));
+                        Err(Error::RateLimit(_)) => {
+                            if CACHE_BACKPRESSURE.fetch_add(1, Ordering::Relaxed) == 0 {
+                                log(
+                                    "cache put hit backpressure: rate-limit hit, later hits are
+                                        counted and printed at the end of the phase"
+                                        .to_string(),
+                                );
+                            }
                             sleep(Duration::from_millis(100)).await;
                         }
                         Err(err) => {
-                            log(format!("cache put dropped after {tries} tries: {err}"));
+                            log(format!("cache put failed: {err}"));
                             break;
                         }
                     }
