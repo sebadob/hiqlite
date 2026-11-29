@@ -176,22 +176,11 @@ async fn node_config(nodes: Vec<Node>, options: &Options) -> NodeConfig {
     config.data_dir = format!("data/node_{}", 1).into();
     config.log_statements = false;
 
-    config.rate_limit_cache = rate_limit(
-        options.cache_rps,
-        options.cache_burst,
-        config.rate_limit_cache,
-    );
-    config.rate_limit_db = rate_limit(options.db_rps, options.db_burst, config.rate_limit_db);
-
-    // The limits come from `../../hiqlite.toml`, and a machine that pushes more than the cache rps
-    // will see the Raft layer answer `RateLimit` for the excess. That is invisible in a run, so the
-    // numbers in effect get printed before the first insert. A CLI flag replaces them.
-    log(format!(
-        "Rate limits in effect: cache {}, db {} \
-        (no flag is the value from ../../hiqlite.toml, `0` is unlimited)",
-        describe_rate_limit(config.rate_limit_cache.as_ref()),
-        describe_rate_limit(config.rate_limit_db.as_ref()),
-    ));
+    // `hiqlite.toml` may carry rate limits, and a benchmark run that asks for none must measure the
+    // machine and not a bucket it never asked for, so the file's limits are dropped here. Only
+    // `--cache-rps` and `--db-rps` can put a limit in, and the run prints what it settled on.
+    config.rate_limit_cache = rate_limit(options.cache_rps, options.cache_burst);
+    config.rate_limit_db = rate_limit(options.db_rps, options.db_burst);
 
     // Hiqlite Caches are (by default) disk-backed. This means they provide the consistency of Raft
     // and can rebuild their in-memory data after a restart and never lose it. With
@@ -275,8 +264,8 @@ async fn main() -> Result<(), Error> {
     if let Args::Remote(opts) = args {
         log(format!("Connecting to remote cluster: {:?}", opts.nodes));
 
-        let rate_limit_cache = rate_limit(opts.cache_rps, opts.cache_burst, None);
-        let rate_limit_db = rate_limit(opts.db_rps, opts.db_burst, None);
+        let rate_limit_cache = rate_limit(opts.cache_rps, opts.cache_burst);
+        let rate_limit_db = rate_limit(opts.db_rps, opts.db_burst);
 
         let client = Client::remote(
             opts.nodes,
@@ -347,6 +336,14 @@ async fn start_cluster(
     let _ = fs::remove_dir_all("data").await;
 
     let config = node_config(test_nodes(), options).await;
+    // Only worth a line when something is actually limited. An unlimited run prints nothing.
+    if config.rate_limit_cache.is_some() || config.rate_limit_db.is_some() {
+        log(format!(
+            "Rate limits for this run: cache {}, db {}",
+            describe_rate_limit(config.rate_limit_cache.as_ref()),
+            describe_rate_limit(config.rate_limit_db.as_ref()),
+        ));
+    }
     let client_1 = start_node_with_cache::<Cache>(config).await?;
     let mut client_2 = None;
     let mut client_3 = None;
@@ -427,17 +424,12 @@ fn log<S: Display>(s: S) {
 
 /// The rate limit of one layer for this run.
 ///
-/// A flag that is absent leaves the limit that `../../hiqlite.toml` sets, a flag with `0` turns the
-/// layer unlimited, and any other value replaces the limit. Absent is "inherit" and `0` is "off",
-/// which is the pair a benchmark run needs.
-fn rate_limit(
-    rps: Option<u32>,
-    burst: Option<u32>,
-    from_file: Option<RateLimitConfig>,
-) -> Option<RateLimitConfig> {
+/// No flag is unlimited, `0` is unlimited, and a number is the limit with its burst defaulting to
+/// that number. The limits of `../../hiqlite.toml` never apply to a run, so a run that sets nothing
+/// measures the machine.
+fn rate_limit(rps: Option<u32>, burst: Option<u32>) -> Option<RateLimitConfig> {
     match rps {
-        None => from_file,
-        Some(0) => None,
+        None | Some(0) => None,
         Some(rps) => Some(RateLimitConfig {
             rps,
             burst: burst.unwrap_or(rps),

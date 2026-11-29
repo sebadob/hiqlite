@@ -219,11 +219,9 @@ async fn put_cache(
                         Ok(_) => break,
                         Err(Error::RateLimit(_)) => {
                             if CACHE_BACKPRESSURE.fetch_add(1, Ordering::Relaxed) == 0 {
-                                log(
-                                    "cache put hit backpressure: rate-limit hit, later hits are
+                                log("cache put hit backpressure: rate-limit hit, later hits are
                                         counted and printed at the end of the phase"
-                                        .to_string(),
-                                );
+                                    .to_string());
                             }
                             sleep(Duration::from_millis(100)).await;
                         }
