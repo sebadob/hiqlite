@@ -20,13 +20,6 @@ requests for the Raft layer. If this gives you a performance boost depends on yo
 Slower networks or very high traffic benefit the most. In some test cases, I saw an ~2.5x throughput
 increase, and in the worst case it had no effect at all.
 
-That transport is the default now. `sequential-raft-network` puts openraft's own sequential
-`stream_append` back if you want to compare the two forms, and `HIQLITE_MAX_INFLIGHT_APPENDS`
-(default `8`) is the window of a stream: how many requests it may keep on its connection before it
-waits for answers. A slow network wants a bigger window, a fast local one a smaller, and `1` runs the
-stream one request at a time. Only `0` is out of range, because a window of `0` sends no request at
-all, and a value that is not a number stops the node at startup.
-
 We also dropped `deadpool` and a blocking task spawn for each query to the DB in favor of a custom
 read pool based on channels and actors. Performance was improved by almost 3x in some cases in
 combination with the also improved `query_map*` functions.
@@ -39,6 +32,11 @@ its last contact with the leader, which is two and a half to five heartbeats, so
 answering is replaced within about half a second. `wal_size` goes to 8 MiB and
 `logs_until_snapshot` to 100 000. Both were deliberately small while the transport was unstable,
 and both are throughput levers now that it is not.
+
+Every Raft socket message is encoded through bincode-next's derived `Encode` / `Decode` now, which
+is its SIMD path, and not through its serde adapter. openraft 0.10 made the fields of its message
+types public, so each message travels as a data transfer object of ours, and is put back together on
+the receiving side from public fields and public constructors.
 
 ### Breaking
 
@@ -905,6 +903,18 @@ yet, but a good starting point.
   itself: only a statement that modifies the database goes through the Raft. A `PRAGMA` that sets a
   value, transaction control, `ATTACH`, `DETACH` and multiple statements are rejected with a
   `400 Bad Request`. Read connections are opened read-only, so a write never bypassed the Raft.
+- A distributed lock could have two holders. Each node promoted the next waiter on its own once a
+  holder's lease ran out by its own clock, and a client on an embedded node took the `Locked`
+  answer of its local node as the grant. A follower that lagged behind the log, or was cut off from
+  the leader, did not see the holder's heartbeats, handed the lock to its own waiter while the
+  leader still had the original holder, and kept that diverged state after it caught up. Lock
+  state now changes only by applying the Raft log: the leader expires a dead holder by writing its
+  release through Raft, and a waiter always claims the lock through Raft before it gets it. A lock
+  that was waited for costs one more Raft write now. The leader's expiry carries the lease
+  generation it saw and is ignored when a heartbeat or claim renewed the lease in between.
+- A `lock()` call that was cancelled while it waited for its turn killed the lock handler of that
+  node, after which every lock call on it failed or hung. A receiver that went away is ignored now;
+  a grant it did not see expires with its lease.
 
 ## v0.16.0
 

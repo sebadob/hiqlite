@@ -7,6 +7,10 @@
 //!
 //! A codec must produce exactly the bytes of [`WalEntryCodec`], which is the format every
 //! existing WAL file holds, or it is a format change and needs a migration.
+//!
+//! Only the log entries travel through a codec. The header records - the vote, the log ids, the
+//! committed pointer - stay on the serde adapter, which is the smaller of the two jobs and the one
+//! a node reads once at startup.
 
 use crate::log_store_impl::deserialize;
 use crate::log_store_impl::serialize;

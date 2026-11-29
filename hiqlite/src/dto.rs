@@ -10,6 +10,10 @@
 //! machine compare both codecs on the same value, so the move is not a wire break. The conversions
 //! are lossless, and every name is the openraft name with `Dto` in front.
 //!
+//! Log entries also go through these types on their way to the disk: `DtoEntryCodec` is the codec
+//! `hiqlite-wal` writes a group's entries with, which is the same bytes as the serde adapter it
+//! used before and the derived encoder on the hottest write a node has.
+//!
 //! Out of the socket the shape is a `From`, which cannot fail. Into the socket it is a `TryFrom`:
 //! a membership that names a voter with no node is openraft's own `NodeNotFound`, it comes from a
 //! peer we do not control, and it is answered as an error. No message a peer sends reaches an

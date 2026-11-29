@@ -81,8 +81,8 @@ one. A pile of allows is a pile of lint-blind spots.
     - `hiqlite/src/dto.rs` the data transfer objects of the peer network: our own shape of each
       openraft message and of the membership answer, converted to and from openraft's public fields,
       so the sockets run on bincode-next's derived `Encode` / `Decode` and not on its serde adapter.
-      The wire goldens in `store/state_machine/sqlite/state_machine.rs` compare both codecs on the
-      same message
+      Its `DtoEntryCodec` is the codec the WAL writes its log entries with. The wire goldens in
+      `store/state_machine/sqlite/state_machine.rs` compare both codecs on the same message
     - `hiqlite/src/query/` Query engine and helpers when using the sqlite state machine
     - `hiqlite/src/reader.rs` the read actors: one OS thread per read connection, the query
       travelling to the thread that owns it as a closure; serves the sqlite and the external state

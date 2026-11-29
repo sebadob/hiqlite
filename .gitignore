@@ -7,6 +7,8 @@ target
 .idea
 *.log
 .lapce
+.scratch
+.tmp
 Cargo.lock
 my_hiqlite/
 out/
@@ -16,5 +18,4 @@ tls/
 
 # IMPORTANT! don't remove - will contain at least secrets for S3 testing
 .env
-
 .DS_store
