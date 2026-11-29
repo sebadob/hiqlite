@@ -194,7 +194,11 @@ impl RaftLogStorage<TypeConfigCache> for LogStoreMemory {
 
         // The deque is ordered by log index, so the entries below `from` are exactly the first
         // `from - first_index` ones: the cut point is a subtraction, not a walk of the log.
-        let first_index = logs.front().expect("logs non-empty (checked above)").log_id.index;
+        let first_index = logs
+            .front()
+            .expect("logs non-empty (checked above)")
+            .log_id
+            .index;
         let keep = match from.checked_sub(first_index) {
             Some(offset) => (offset as usize).min(logs.len()),
             None => 0,
