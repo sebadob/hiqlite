@@ -143,7 +143,7 @@ impl Client {
     }
 
     pub(crate) async fn migrate_execute(&self, migrations: Vec<Migration>) -> Result<(), Error> {
-        if let Some(state) = self.is_leader_db_with_state().await {
+        if let Some(state) = self.is_leader_db_with_state() {
             let res =
                 Self::client_write_local(&state.raft_db.raft, QueryWrite::Migration(migrations))
                     .await?;

@@ -253,6 +253,30 @@ Migration:
 - Code that kept the old `RowOwned` struct around and read it directly reads `Row::Owned` instead.
   The name `RowOwned` belongs to the readable row from now on, never to its bare values.
 
+#### `POST /cluster/election` Refuses A Node That Must Not Lead
+
+`Client::elect_node(node_id)` on a node whose own elections are disabled is an error now, and so is
+the endpoint behind it. The answer names the group that refused and what to do about it: enable the
+node with `set_node_election(node_id, true)`, campaign it, switch it back off.
+
+The `election_disable` marker gated openraft's automatic election only, and openraft lets an explicit
+campaign past that same switch. Without the check on the endpoint, a call carrying the API secret
+could install the leader the cluster is configured to prevent, in any window where the cluster's
+leases have lapsed.
+
+#### `is_leader_db()` and `is_leader_cache()` Do Not Await
+
+`Client::is_leader_db()` and `Client::is_leader_cache()` are plain functions now, so every call site
+loses its `.await`.
+
+The answer comes from a per-group flag that openraft updates on each leadership change of that
+group, so neither a lock nor a metrics round trip stands behind it. On a busy writer the old shape
+was a lock read per statement, right at the start of every local write, transaction and batch.
+
+The flag is a routing hint and never an authority. A write that reaches a cluster whose leadership
+has just moved is still answered by the Raft layer's own leader check, and it comes back as the same
+leader redirect it always did.
+
 ### Changes
 
 #### Pipelined Raft Replication
@@ -368,11 +392,23 @@ log_slow_queries = true
 #### Elections Are Requests, Not Commands
 
 A campaign is openraft's Pre-Vote round and nothing else: the term is untouched when the node cannot
-win, a live leader holding its lease is refused, and a node whose own elections are disabled is
-refused by its own gate. There is no way to bypass that round, and that is deliberate: a campaign
-past the gate needs only its own vote plus one peer's grant to reach a quorum of three, so it can
-install a leader the operator has declared must never lead, and nothing in that cluster moves it off
-the seat afterwards.
+win, and a live leader holding its lease is refused, by the peers that follow it and by the probing
+node itself. `Client::elect_node(node_id)` is that probe, and a healthy cluster answers it with a
+refusal.
+
+What gates a campaign is the lease plus the marker, and the marker is enforced by Hiqlite, not by
+openraft. `enable_elect` gates the automatic side of elections: a marked node never nominates itself
+on its election timer, no matter how long its leader stays unreachable, and a graceful shutdown hands
+the seat to somebody else. openraft gates that timer only, and lets an explicit campaign past the
+same switch, so `POST /cluster/election` now checks the marker itself and refuses a node whose own
+elections are disabled, in every group of that node, before it probes.
+
+That closes a hole that a single API call could open. A campaign needs only the probing node's own
+vote and one peer's grant, which is a quorum of three, and in a window where the cluster's leases
+have lapsed that is enough to install the leader the whole cluster was configured to prevent - a
+geo node that then has to be reached by every commit, with nothing in the cluster moving it off the
+seat. To take the seat on purpose, enable the node first with `set_node_election(node_id, true)`,
+campaign it, and switch it back off.
 
 A leader change that must happen is a graceful one. `Client::transfer_leadership(node_id)` asks the
 node holding the seat to hand it over, `Client::elect_node(node_id)` is the probe a healthy cluster
@@ -775,7 +811,7 @@ one, together with the memory state machine.
 - `PUT`: with `{ "enable_elect": true|false }` changes it for all groups of that node in one call
 - `POST`: makes the node campaign for the leadership of all its groups. openraft runs its Pre-Vote
   round first, so the term is untouched when the node cannot win, and a node whose own elections are
-  disabled is refused by its own gate. A learner is refused on `POST`, it can never win an election.
+  disabled is refused before it probes. A learner is refused on `POST`, it can never win an election.
   A runtime change is in-memory only: a restart applies the node line's marker again, and every
   change is logged.
 

@@ -127,6 +127,9 @@ This is the section to read before you rely on the marker.
 It does:
 
 - the node never nominates itself when its election timeout fires, for both Raft groups
+- `POST /cluster/election` refuses to make it campaign while its own elections are disabled, for
+  every group of that node. openraft gates the automatic election with `enable_elect` and lets an
+  explicit campaign past that gate, so Hiqlite checks its own marker on that endpoint
 - a leader that hands over prefers the other voters first and uses the marked node last
 - the node stays in the membership, so it keeps its vote and keeps the quorum
 
@@ -229,11 +232,15 @@ A JSON answer looks like this:
 openraft's server state (`Leader`, `Follower`, `Learner`, `PreCandidate`, `Candidate`), `leader` is
 that group's current leader.
 
-`POST` runs openraft's Pre-Vote round: the term is untouched when the node cannot win, a node whose
-leader lease is still valid is refused, and a node whose own elections are disabled is refused by its
-own gate. That makes it safe as a probe, and it is the only way to ask a node to take over by itself.
-A leader change you actually want is a transfer, asked of the node that holds the seat:
-`POST /cluster/transfer_leader` with `{ "node_id": 2 }` - see section 8 for why there is no bypass.
+`POST` runs openraft's Pre-Vote round: the term is untouched when the node cannot win, and a live
+leader holding its lease is refused, by the peers that follow it and by the probing node itself.
+That makes it safe as a probe, and it is the only way to ask a node to take over by itself. A node
+whose own elections are disabled is refused before it probes, in every one of its groups, and the
+answer names the group that refused. openraft gates the automatic election with `enable_elect` and
+lets an explicit campaign past that gate, so this endpoint is where the marker gets enforced: switch
+the node on with `PUT` first, and switch it back off after the takeover. A leader change you actually
+want is a transfer, asked of the node that holds the seat: `POST /cluster/transfer_leader` with
+`{ "node_id": 2 }` - see section 8 for why a transfer is the path that lands.
 
 ## 5. The client helpers
 
@@ -392,12 +399,12 @@ Practical consequences:
    `marker`, if the drift matters to you. A `learner_only` node keeps `enable_elect` true, and that
    is not drift.
 4. **A campaign is a request, not a command.** `POST /cluster/election` runs openraft's Pre-Vote
-   round, and a healthy cluster refuses it: the term is untouched when the node cannot win, a live
-   leader holding its lease is refused, and a node with `enable_elect` off is refused by its own
-   gate. There is no bypass, and that is deliberate - a campaign past that gate needs only its own
-   vote plus one peer's grant to be a quorum of three, so it can install a leader the operator has
-   declared must never lead. A leader change that must happen is
-   `POST /cluster/transfer_leader`, asked of the node that holds the seat.
+   round, and a healthy cluster refuses it: the term is untouched when the node cannot win, and a
+   live leader holding its lease is refused, by its peers and by the probing node itself. A node
+   with `enable_elect` off is refused by the endpoint before it probes, which is where Hiqlite
+   enforces the marker, because openraft gates only the automatic election with that switch. A
+   leader change that must happen is `POST /cluster/transfer_leader`, asked of the node that holds
+   the seat.
 5. **Failover time is the election timeout, not the API call.** `election_timeout_min` is 250 ms
    and `election_timeout_max` is 500 ms by default, the leader lease adds on top. A node that is
    enabled for elections takes over in well under a second, not instantly.
@@ -433,8 +440,9 @@ and keeps its quorum role.
    and the geo node, in that order, so this is the step that moves the leadership: shut down both
    LAN nodes one after the other, and the second handover lands on the geo node.
 4. If the LAN nodes are already gone, make the geo node campaign: `POST /cluster/election`. Step 2
-   is what makes it possible at all: a node whose elections are disabled is refused by its own gate,
-   and there is no bypass.
+   is what makes it possible at all: a node with its elections disabled never nominates itself on
+   its election timer, and the campaign endpoint refuses to make it campaign while that switch is
+   off.
 5. Decide the new steady state: keep the geo node enabled for elections (it is now the leader you
    want), and switch the LAN nodes back on with their markers, so they follow it.
 

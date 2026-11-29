@@ -53,7 +53,7 @@ impl Client {
         match self.backup_execute().await {
             Ok(res) => Ok(res),
             Err(err) => {
-                let is_leader = self.is_leader_db_with_state().await.is_some();
+                let is_leader = self.is_leader_db_with_state().is_some();
                 error!(
                     "Error during backup: {}\n current leader: {}\nis this leader: {}",
                     err,
@@ -70,7 +70,7 @@ impl Client {
                     .await
                 {
                     // TODO sometimes the backup task can get stuck here -> leader not updating properly?
-                    let is_leader = self.is_leader_db_with_state().await.is_some();
+                    let is_leader = self.is_leader_db_with_state().is_some();
                     error!(
                         "was leader error during backup: {}\n current leader: {}\nis this leader: {}",
                         err,
@@ -90,7 +90,7 @@ impl Client {
         let current_leader = self.inner.leader_db.read().await.0;
         let ts = Utc::now().timestamp();
 
-        if let Some(state) = self.is_leader_db_with_state().await {
+        if let Some(state) = self.is_leader_db_with_state() {
             let res = Self::client_write_local(
                 &state.raft_db.raft,
                 QueryWrite::Backup((current_leader, ts)),

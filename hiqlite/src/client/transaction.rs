@@ -81,7 +81,7 @@ impl Client {
         &self,
         queries: Vec<Query>,
     ) -> Result<Vec<Result<usize, Error>>, Error> {
-        if let Some(state) = self.is_leader_db_with_state().await {
+        if let Some(state) = self.is_leader_db_with_state() {
             let res =
                 Self::client_write_local(&state.raft_db.raft, QueryWrite::Transaction(queries))
                     .await?;

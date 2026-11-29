@@ -388,7 +388,7 @@ impl Client {
     }
 
     pub(crate) async fn notify_req(&self, cache_req: CacheRequest) -> Result<(), Error> {
-        if let Some(state) = self.is_leader_cache_with_state().await {
+        if let Some(state) = self.is_leader_cache_with_state() {
             Self::client_write_local(&state.raft_cache.raft, cache_req).await?;
             Ok(())
         } else {
