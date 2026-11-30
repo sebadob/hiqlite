@@ -259,21 +259,42 @@ async fn wait_for_health(client: &Client) -> Result<(), Error> {
 }
 
 /// Poll until this node has applied an entry from the new leader's term in both groups.
+/// Poll until node `want` leads both groups and has committed its term in both.
+///
+/// `last_applied` only names the wanted leader at a group's current term once that leader's first
+/// entry of that term is applied, and the metrics of a cluster that is in the middle of an election
+/// name no leader at all. A round that catches an election is a round where the handover is still
+/// running, not a round where it failed, so it does not spend the budget of the settled check.
 async fn wait_for_leader(client: &Client, want: u64, polls: u32) -> Result<u64, Error> {
-    for _ in 0..polls {
+    let mut settled = polls;
+    let mut elections = polls;
+
+    while settled > 0 {
         let sqlite = client.metrics_db().await?;
         let cache = client.metrics_cache().await?;
-        if sqlite.current_leader == Some(want)
+        let committed = sqlite.current_leader == Some(want)
             && cache.current_leader == Some(want)
             && sqlite.last_applied.is_some_and(|log| {
                 log.leader_id.term == sqlite.current_term && log.leader_id.node_id == want
             })
             && cache.last_applied.is_some_and(|log| {
                 log.leader_id.term == cache.current_term && log.leader_id.node_id == want
-            })
-        {
+            });
+        if committed {
             return Ok(want);
         }
+
+        if sqlite.current_leader.is_none() || cache.current_leader.is_none() {
+            elections = elections.saturating_sub(1);
+            if elections == 0 {
+                return Err(Error::Error(
+                    format!("no election around the handover to node {want} settled out").into(),
+                ));
+            }
+        } else {
+            settled = settled.saturating_sub(1);
+        }
+
         time::sleep(Duration::from_millis(500)).await;
     }
 

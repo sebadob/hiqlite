@@ -728,13 +728,6 @@ impl NetworkStreaming {
                             node.id
                         );
                         Self::log_stream_mode(&raft_type, &node);
-                        // A connect takes its time, and openraft stopped waiting for a request it
-                        // queued during that time already. Whatever queued up while we were
-                        // connecting is stale on this fresh socket, so its callers get their
-                        // transport error here.
-                        if Self::drain_requests(&rx, "no socket was open for these") {
-                            break 'outer;
-                        }
                         socket
                     }
                     Err(err) => {
@@ -1000,14 +993,6 @@ impl NetworkStreaming {
             };
             // reset on successful connect
             failed_retries = 0;
-
-            // A connect takes time, and openraft stopped waiting for a heartbeat one interval after
-            // it queued one, so anything that queued up during the connect is stale on this fresh
-            // socket. It is failed here, and only heartbeats asked for after the socket opened
-            // travel on it.
-            if Self::drain_requests(&rx, "no heartbeat socket was open for these") {
-                break 'outer;
-            }
 
             debug!("Raft heartbeat socket to node {} is open", node.id);
             let read_timeout = Duration::from_millis(heartbeat_interval);
