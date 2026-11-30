@@ -196,10 +196,14 @@ const INFLIGHT_CAPACITY: usize = 16;
 /// the heartbeat socket.
 ///
 /// openraft accepts a `heartbeat_interval` of 0 - it only requires it to stay under
-/// `election_timeout_min` - and every reconnect sleep of both sockets is exactly that interval.
-/// Without a floor a node that cannot reach a peer burns a TCP + TLS + handshake loop with no pause
-/// at all, and a heartbeat whose read timeout is 0 fails the moment it is sent.
+/// `election_timeout_min` - and every reconnect sleep of the data socket and the first reconnect
+/// sleep of the heartbeat socket are exactly that interval. Without a floor a node that cannot reach
+/// a peer burns a TCP + TLS + handshake loop with no pause at all, and a heartbeat whose read
+/// timeout is 0 fails the moment it is sent.
 const MIN_HEARTBEAT_INTERVAL_MS: u64 = 10;
+
+/// The longest a heartbeat socket waits before its next connect attempt.
+const MAX_HEARTBEAT_BACKOFF_MS: u64 = 3_000;
 
 /// The window a replication stream runs with when nothing overrides it.
 #[cfg(not(feature = "sequential-raft-network"))]
@@ -969,9 +973,9 @@ impl NetworkStreaming {
         is_raft_stopped: Arc<AtomicBool>,
     ) {
         let path = format!("/stream/{}/heartbeat", raft_type.as_str());
-        // The read timeout and both reconnect sleeps of this socket are this interval, so a peer that
-        // is slow, gone, or configured with a zero interval can never turn this into a connect loop.
         let heartbeat_interval = heartbeat_interval.max(MIN_HEARTBEAT_INTERVAL_MS);
+        let max_backoff = heartbeat_interval.max(MAX_HEARTBEAT_BACKOFF_MS);
+        let mut backoff = heartbeat_interval;
         let mut request_id = 0usize;
 
         'outer: loop {
@@ -998,10 +1002,16 @@ impl NetworkStreaming {
             )
             .await
             else {
-                debug!("Raft heartbeat socket to node {} is not open yet", node.id);
-                time::sleep(Duration::from_millis(heartbeat_interval)).await;
+                debug!(
+                    "Raft heartbeat socket to node {} is not open yet - next attempt in {}ms",
+                    node.id, backoff
+                );
+                time::sleep(Duration::from_millis(backoff)).await;
+                backoff = backoff.saturating_mul(2).min(max_backoff);
                 continue;
             };
+            // reset on successful connect
+            backoff = heartbeat_interval;
 
             debug!("Raft heartbeat socket to node {} is open", node.id);
             let read_timeout = Duration::from_millis(heartbeat_interval);
