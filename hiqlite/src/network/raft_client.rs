@@ -57,8 +57,8 @@ use openraft::errors::StreamingError;
 use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, AppendResult, SnapshotResponse,
-    TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 #[cfg(not(feature = "sequential-raft-network"))]
 #[cfg(any(feature = "cache", feature = "sqlite"))]
@@ -69,7 +69,7 @@ use openraft::type_config::alias::{SnapshotOf, VoteOf};
 use openraft::{OptionalSend, RaftTypeConfig};
 
 /// The answer of one group's `AppendEntries` RPC, as it travels back over the wire.
-type AppendAnswer<C> = Result<AppendEntriesResponse<C>, RaftError<C>>;
+type AppendAnswer<C> = Result<AppendResult<C>, RaftError<C>>;
 
 /// The way back to a caller that is waiting for one request's answer, handed over with the request.
 type Ack = oneshot::Sender<Result<RaftStreamResponsePayload, Error>>;
@@ -86,21 +86,20 @@ type OpenAppendStream<'s, C> = Result<AppendStream<'s, C>, RPCError<C>>;
 #[cfg(not(feature = "sequential-raft-network"))]
 type StreamAnswerOf<C> = (Result<AppendResult<C>, RPCError<C>>, bool);
 
-/// The answer of one request of a replication stream, together with the log range the request
-/// carried. The range travels with the answer because openraft's acknowledgement is the range's end,
-/// and the stream pairs nothing: the connection hands the answers over in request order.
+/// The answer of one request of a replication stream, together with the end of the log range the
+/// request carried. That end travels with the answer because the stream pairs nothing: the
+/// connection hands the answers over in request order, and only an answer that acknowledges it lets
+/// the session go on.
 #[cfg(not(feature = "sequential-raft-network"))]
 pub(crate) struct StreamAnswer<C: RaftTypeConfig> {
     payload: Result<RaftStreamResponsePayload, Error>,
-    prev_log_id: Option<LogIdOf<C>>,
     last_log_id: Option<LogIdOf<C>>,
 }
 
-/// The answer channel of one replication stream, plus the log range of the request it belongs to.
+/// The answer channel of one replication stream, plus the end of the log range of its request.
 #[cfg(not(feature = "sequential-raft-network"))]
 pub(crate) struct StreamAck<C: RaftTypeConfig> {
     sender: flume::Sender<StreamAnswer<C>>,
-    prev_log_id: Option<LogIdOf<C>>,
     last_log_id: Option<LogIdOf<C>>,
 }
 
@@ -112,7 +111,6 @@ impl<C: RaftTypeConfig> StreamAck<C> {
         self.sender
             .send(StreamAnswer {
                 payload,
-                prev_log_id: self.prev_log_id,
                 last_log_id: self.last_log_id,
             })
             .is_ok()
@@ -345,11 +343,11 @@ pub(crate) trait AppendWire: Copy + 'static {
     /// the socket.
     fn request(ack: AckTarget, req: AppendEntriesRequest<Self::Config>) -> RaftRequest;
 
-    /// Wraps the answer channel of a replication stream and the log range of one of its requests.
+    /// Wraps the answer channel of a replication stream and the end of the log range of one of its
+    /// requests.
     #[cfg(not(feature = "sequential-raft-network"))]
     fn stream_ack(
         sender: flume::Sender<StreamAnswer<Self::Config>>,
-        prev_log_id: Option<LogIdOf<Self::Config>>,
         last_log_id: Option<LogIdOf<Self::Config>>,
     ) -> AckTarget;
 
@@ -374,12 +372,10 @@ impl AppendWire for AppendDb {
     #[inline]
     fn stream_ack(
         sender: flume::Sender<StreamAnswer<Self::Config>>,
-        prev_log_id: Option<LogIdOf<Self::Config>>,
         last_log_id: Option<LogIdOf<Self::Config>>,
     ) -> AckTarget {
         AckTarget::AppendDb(StreamAck {
             sender,
-            prev_log_id,
             last_log_id,
         })
     }
@@ -412,12 +408,10 @@ impl AppendWire for AppendCache {
     #[inline]
     fn stream_ack(
         sender: flume::Sender<StreamAnswer<Self::Config>>,
-        prev_log_id: Option<LogIdOf<Self::Config>>,
         last_log_id: Option<LogIdOf<Self::Config>>,
     ) -> AckTarget {
         AckTarget::AppendCache(StreamAck {
             sender,
-            prev_log_id,
             last_log_id,
         })
     }
@@ -1381,15 +1375,6 @@ impl NetworkConnectionStreaming {
     where
         W: AppendWire,
     {
-        let prev_log_id = req.prev_log_id.clone();
-        // An append request without entries only asks for an ack, which is the request's
-        // `prev_log_id` - openraft asserts the ack to be inside the (empty) sent range.
-        let last_log_id = req
-            .entries
-            .last()
-            .map(|entry| entry.log_id())
-            .or_else(|| prev_log_id.clone());
-
         let (ack, rx) = oneshot::channel();
         let payload = self
             .send(W::request(AckTarget::Call(ack), req), rx)
@@ -1397,9 +1382,7 @@ impl NetworkConnectionStreaming {
             .map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))?;
 
         match W::response(payload) {
-            Some(res) => res
-                .map(|res| res.into_append_result(prev_log_id, last_log_id))
-                .map_err(|err| RPCError::Unreachable(Unreachable::new(&err))),
+            Some(res) => res.map_err(|err| RPCError::Unreachable(Unreachable::new(&err))),
             None => Err(RPCError::Unreachable(Unreachable::from_string(
                 "Raft append answer carries a different payload type",
             ))),
@@ -1479,14 +1462,13 @@ impl NetworkConnectionStreaming {
     {
         let StreamAnswer {
             payload,
-            prev_log_id,
             last_log_id,
         } = answer;
 
         let res = match payload {
             Err(err) => Err(RPCError::Unreachable(Unreachable::new(&err))),
             Ok(payload) => match W::response(payload) {
-                Some(Ok(res)) => Ok(res.into_append_result(prev_log_id, last_log_id.clone())),
+                Some(Ok(res)) => Ok(res),
                 Some(Err(err)) => Err(RPCError::Unreachable(Unreachable::new(&err))),
                 None => Err(RPCError::Unreachable(Unreachable::from_string(
                     "Raft append answer carries a different payload type",
@@ -1593,7 +1575,7 @@ where
             .open
             .clone()
             .expect("the answers channel is open while the input is");
-        let ack = W::stream_ack(sender, prev_log_id, last_log_id);
+        let ack = W::stream_ack(sender, last_log_id);
 
         if let Err(err) = state.sender.send(W::request(ack, req)) {
             state.done = true;
@@ -1985,20 +1967,21 @@ mod tests {
                 .await
                 .expect("a request never reached the socket")
                 .expect("the request channel is closed");
-            let RaftRequest::AppendDB((AckTarget::AppendDb(ack), _)) = req else {
+            let RaftRequest::AppendDB((AckTarget::AppendDb(ack), req)) = req else {
                 panic!("unexpected request on the socket: {req:?}")
             };
-            acks.push(ack);
+            // A follower that took everything acknowledges the request's last entry.
+            acks.push((ack, req.entries.last().expect("a fixture entry").log_id()));
         }
         assert!(
             rx.try_recv().is_err(),
             "the stream sent more requests than its input had"
         );
 
-        for ack in acks {
+        for (ack, acked) in acks {
             assert!(
                 ack.answer(Ok(RaftStreamResponsePayload::AppendDB(Ok(
-                    DtoAppendEntriesResponse::Success,
+                    DtoAppendEntriesResponse::Ack(Some(acked.into())),
                 )))),
                 "the answer was not taken"
             );
@@ -2050,9 +2033,7 @@ mod tests {
         let partial = req.prev_log_id.expect("a fixture prev log id");
         assert!(
             ack.answer(Ok(RaftStreamResponsePayload::AppendDB(Ok(
-                DtoAppendEntriesResponse::from(
-                    AppendEntriesResponse::<TypeConfigSqlite>::PartialSuccess(Some(partial),)
-                ),
+                DtoAppendEntriesResponse::Ack(Some(partial.into())),
             )))),
             "the answer was not taken"
         );

@@ -26,7 +26,7 @@ use crate::store::state_machine::memory::TypeConfigCache;
 use crate::store::state_machine::sqlite::TypeConfigSqlite;
 
 #[cfg(any(feature = "cache", feature = "sqlite"))]
-use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse};
+use openraft::raft::{AppendEntriesRequest, SnapshotResponse};
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use openraft::type_config::alias::SnapshotOf;
 
@@ -404,12 +404,7 @@ async fn handle_request(
                     ));
                 }
             };
-            let res = state
-                .raft_db
-                .raft
-                .append_entries(req)
-                .await
-                .map(AppendEntriesResponse::from);
+            let res = state.raft_db.raft.append_entries(req).await;
             if let Err(RaftError::Fatal(Fatal::Stopped)) = &res {
                 debug!("Raft DB stopped - exiting");
                 state.raft_db.is_raft_stopped.store(true, Ordering::Relaxed);
@@ -455,12 +450,7 @@ async fn handle_request(
                     ));
                 }
             };
-            let res = state
-                .raft_cache
-                .raft
-                .append_entries(req)
-                .await
-                .map(AppendEntriesResponse::from);
+            let res = state.raft_cache.raft.append_entries(req).await;
             if let Err(RaftError::Fatal(Fatal::Stopped)) = &res {
                 debug!("Raft Cache stopped - exiting");
                 state

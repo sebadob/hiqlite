@@ -4,6 +4,20 @@
 
 `openraft` was updated from 0.9 to 0.10 which made quite a few optimizations possible.
 
+`openraft` is pinned to an exact version, `0.10.2`. They ship breaking changes inside patch
+releases, so a floating version moves a build onto a version it was never built against.
+
+An append answer from a peer now names the log id the follower acknowledged, and on a conflict it
+carries the log positions the follower is left with. A leader no longer has to guess where a
+follower's log ends, and a follower whose log went backwards is back in the quorum after fewer
+round trips. That message is not compatible with the `0.10.1` build of this release - do not run
+both builds in one cluster. Nothing you keep on disk changed.
+
+The backup restore's waits, the leader vote at shutdown and the leadership handover read openraft's
+progress watches instead of polling its metrics. A restore takes its snapshot the moment the writes
+behind it are applied, and a shutdown starts its handover the moment a leader vote lands, with no
+polling interval in front of any of them.
+
 Persisted data is unchanged: the WAL logs and WAL metadata, the SQLite state machine's metadata and
 the snapshot files load as they are. Both directions are pinned by tests, so an existing data dir
 can simply be kept.

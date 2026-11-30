@@ -6,9 +6,12 @@
 //! / `Decode` and off the serde adapter, which is the faster encoder and the one that cannot be
 //! pointed at a type we do not own.
 //!
-//! A DTO carries the same bytes as the openraft type it mirrors, and the wire goldens in the state
-//! machine compare both codecs on the same value, so the move is not a wire break. The conversions
-//! are lossless, and every name is the openraft name with `Dto` in front.
+//! Most DTOs carry the same bytes as the openraft type they mirror, and the wire goldens in the
+//! state machine compare both codecs on the same value, so a mirror is not a wire break. The
+//! conversions are lossless, and every name is the openraft name with `Dto` in front. The append
+//! answer is the one shape with no openraft bytes to match: openraft gives its leader an
+//! `AppendResult`, a result with no serialization of its own, so the answer on a socket is shaped
+//! here and carries the acknowledged log id, the conflicting one and the follower's hint.
 //!
 //! Log entries also go through these types on their way to the disk: `DtoEntryCodec` is the codec
 //! `hiqlite-wal` writes a group's entries with, which is the same bytes as the serde adapter it
@@ -18,10 +21,6 @@
 //! a membership that names a voter with no node is openraft's own `NodeNotFound`, it comes from a
 //! peer we do not control, and it is answered as an error. No message a peer sends reaches an
 //! `expect`, and a WAL file that carries one fails its read with the log index in the message.
-//!
-//! Log entries also go through these types on their way to the disk: `DtoEntryCodec` is the codec
-//! `hiqlite-wal` writes a group's entries with, which is the same bytes as the serde adapter it
-//! used before and the derived encoder on the hottest write a node has.
 //!
 //! Three leaves stay on the serde adapter, and they are the only places in the network where it is.
 //! openraft's error types keep their fields private and carry their source as a boxed `dyn Error`,
@@ -44,7 +43,9 @@ use openraft::entry::EntryPayload;
 use openraft::errors::NodeNotFound;
 use openraft::impls::leader_id_adv::LeaderId;
 use openraft::raft::AppendEntriesRequest;
-use openraft::raft::AppendEntriesResponse;
+use openraft::raft::AppendError;
+use openraft::raft::AppendResult;
+use openraft::raft::ConflictHint;
 use openraft::raft::SnapshotResponse;
 use openraft::raft::TransferLeaderRequest;
 use openraft::raft::VoteRequest;
@@ -230,12 +231,30 @@ pub(crate) struct DtoVoteRequest {
     pub leadership_transfer_from: Option<DtoVote>,
 }
 
-/// An [`AppendEntriesResponse`] in wire shape.
+/// The log positions a follower hands back with a conflict: its own log after it dropped the
+/// conflicting entries. The leader compares these against its own log to find where the two share a
+/// prefix, which is what the next probe starts from. They acknowledge nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub(crate) struct DtoConflictHint {
+    pub log_ids: Vec<DtoLogId>,
+}
+
+/// The answer to an [`AppendEntriesRequest`] in wire shape: the log id the follower acknowledges,
+/// or the reason it refused the request. openraft's `AppendResult` is that same pair, and the names
+/// here are its two halves, so an answer is carried as it is produced on either side and the leader
+/// has nothing to rebuild from the request it sent.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 pub(crate) enum DtoAppendEntriesResponse {
-    Success,
-    PartialSuccess(Option<DtoLogId>),
-    Conflict,
+    /// The follower holds everything up to this log id. `None` is a request that had nothing to
+    /// acknowledge, which is a heartbeat.
+    Ack(Option<DtoLogId>),
+    /// The request's `prev_log_id` is not this follower's log. The hint names the log it is left
+    /// with, and is `None` when the peer sends none.
+    Conflict {
+        log_id: DtoLogId,
+        hint: Option<DtoConflictHint>,
+    },
+    /// The follower holds a higher vote than the request carried.
     HigherVote(DtoVote),
 }
 
@@ -483,32 +502,46 @@ macro_rules! dto_raft_messages {
             }
         }
 
-        impl From<DtoAppendEntriesResponse> for AppendEntriesResponse<$config> {
+        impl From<DtoConflictHint> for ConflictHint<$config> {
+            fn from(v: DtoConflictHint) -> Self {
+                ConflictHint::new(v.log_ids.into_iter().map(Into::into).collect())
+            }
+        }
+
+        impl From<ConflictHint<$config>> for DtoConflictHint {
+            fn from(v: ConflictHint<$config>) -> Self {
+                Self {
+                    log_ids: v.log_ids.iter().map(|id| (*id).into()).collect(),
+                }
+            }
+        }
+
+        impl From<DtoAppendEntriesResponse> for AppendResult<$config> {
             fn from(v: DtoAppendEntriesResponse) -> Self {
                 match v {
-                    DtoAppendEntriesResponse::Success => AppendEntriesResponse::Success,
-                    DtoAppendEntriesResponse::PartialSuccess(id) => {
-                        AppendEntriesResponse::PartialSuccess(id.map(Into::into))
+                    DtoAppendEntriesResponse::Ack(log_id) => Ok(log_id.map(Into::into)),
+                    DtoAppendEntriesResponse::Conflict { log_id, hint } => {
+                        Err(AppendError::Conflict {
+                            log_id: log_id.into(),
+                            hint: hint.map(Into::into),
+                        })
                     }
-                    DtoAppendEntriesResponse::Conflict => AppendEntriesResponse::Conflict,
                     DtoAppendEntriesResponse::HigherVote(vote) => {
-                        AppendEntriesResponse::HigherVote(vote.into())
+                        Err(AppendError::HigherVote(vote.into()))
                     }
                 }
             }
         }
 
-        impl From<AppendEntriesResponse<$config>> for DtoAppendEntriesResponse {
-            fn from(v: AppendEntriesResponse<$config>) -> Self {
+        impl From<AppendResult<$config>> for DtoAppendEntriesResponse {
+            fn from(v: AppendResult<$config>) -> Self {
                 match v {
-                    AppendEntriesResponse::Success => DtoAppendEntriesResponse::Success,
-                    AppendEntriesResponse::PartialSuccess(id) => {
-                        DtoAppendEntriesResponse::PartialSuccess(id.map(Into::into))
-                    }
-                    AppendEntriesResponse::Conflict => DtoAppendEntriesResponse::Conflict,
-                    AppendEntriesResponse::HigherVote(vote) => {
-                        DtoAppendEntriesResponse::HigherVote(vote.into())
-                    }
+                    Ok(log_id) => Self::Ack(log_id.map(Into::into)),
+                    Err(AppendError::Conflict { log_id, hint }) => Self::Conflict {
+                        log_id: log_id.into(),
+                        hint: hint.map(Into::into),
+                    },
+                    Err(AppendError::HigherVote(vote)) => Self::HigherVote(vote.into()),
                 }
             }
         }

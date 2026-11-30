@@ -212,9 +212,6 @@ pub struct StateRaftDB {
     pub log_statements: bool,
     pub is_raft_stopped: Arc<AtomicBool>,
     pub is_startup_finished: Arc<AtomicBool>,
-    /// Mirrors openraft's runtime `enable_elect` for this group. openraft only has a setter
-    /// (`Raft::runtime_config().elect()`), so Hiqlite tracks the value it applies here.
-    pub enable_elect: Arc<AtomicBool>,
     /// The last log index this node has to re-apply before it is ready, taken from its own log
     /// store at startup. A single node targets its whole log tail, a cluster node the persisted
     /// `committed` pointer. `None` when the log store has no pointer to give, which is the case
@@ -239,9 +236,6 @@ pub struct StateRaftCache {
     pub tx_dlock: flume::Sender<LockRequest>,
     pub is_raft_stopped: Arc<AtomicBool>,
     pub is_startup_finished: Arc<AtomicBool>,
-    /// Mirrors openraft's runtime `enable_elect` for this group. openraft only has a setter
-    /// (`Raft::runtime_config().elect()`), so Hiqlite tracks the value it applies here.
-    pub enable_elect: Arc<AtomicBool>,
     pub shutdown_handle: Option<hiqlite_wal::ShutdownHandle>,
     /// Where the network layer assembles an incoming snapshot, for the state machine to read.
     pub path_snapshots: String,
@@ -260,20 +254,13 @@ pub struct StateRaftCache {
 impl StateRaftDB {
     /// See [`check_startup_replay`].
     pub(crate) fn check_replay(&self) -> Result<(), crate::Error> {
-        use openraft::type_config::async_runtime::watch::WatchReceiver;
-
         if self
             .startup_replay_done
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             return Ok(());
         }
-        let last_applied = self
-            .raft
-            .metrics()
-            .borrow_watched()
-            .last_applied
-            .map(|id| id.index);
+        let last_applied = self.raft.watch_apply_progress().get().map(|id| id.index);
         check_startup_replay(self.startup_replay_target, last_applied, "sqlite")?;
         self.startup_replay_done
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -285,20 +272,13 @@ impl StateRaftDB {
 impl StateRaftCache {
     /// See [`check_startup_replay`].
     pub(crate) fn check_replay(&self) -> Result<(), crate::Error> {
-        use openraft::type_config::async_runtime::watch::WatchReceiver;
-
         if self
             .startup_replay_done
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             return Ok(());
         }
-        let last_applied = self
-            .raft
-            .metrics()
-            .borrow_watched()
-            .last_applied
-            .map(|id| id.index);
+        let last_applied = self.raft.watch_apply_progress().get().map(|id| id.index);
         check_startup_replay(self.startup_replay_target, last_applied, "cache")?;
         self.startup_replay_done
             .store(true, std::sync::atomic::Ordering::Relaxed);
