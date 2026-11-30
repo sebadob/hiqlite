@@ -203,7 +203,7 @@ const INFLIGHT_CAPACITY: usize = 16;
 const MIN_HEARTBEAT_INTERVAL_MS: u64 = 10;
 
 /// The longest a heartbeat socket waits before its next connect attempt.
-const MAX_HEARTBEAT_BACKOFF_MS: u64 = 3_000;
+const MAX_HEARTBEAT_BACKOFF_MS: u64 = 1_000;
 
 /// The window a replication stream runs with when nothing overrides it.
 #[cfg(not(feature = "sequential-raft-network"))]
