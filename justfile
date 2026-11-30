@@ -69,6 +69,8 @@ check:
     #!/usr/bin/env bash
     set -euxo pipefail
     clear
+    {{publish_age_deny}} cargo update
+    {{cryptr_latest}}
     cargo fmt --check
     cargo clippy
     cargo minimal-versions check -p hiqlite --features server
