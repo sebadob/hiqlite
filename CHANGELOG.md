@@ -1,6 +1,6 @@
 # Changelog
 
-## UNRELEASED
+## v0.17.0
 
 `openraft` was updated from 0.9 to 0.10 which made quite a few optimizations possible.
 
