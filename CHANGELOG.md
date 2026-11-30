@@ -136,6 +136,22 @@ cannot understand.
 `hiqlite::NodeMarker` is new and public, and `GET /cluster/election` answers it as `marker` - see
 the endpoint section below.
 
+#### Batch Apply Is Atomic
+
+`Client::batch()` applies a batch as one transaction now.  Before, every statement of a batch was a
+write of its own: when a statement failed halfway, the statements before it stayed in the database
+and the response carried per-statement results, success lines included.  A batch is one transaction
+now, and a failing statement rolls the whole batch back, exactly like a `Transaction` write does.
+The response of a batch that contains a failing statement is a single `Err`, with no database
+changes behind it.
+
+This is the unit of atomicity snapshot rebuilds replay against: a snapshot is built by applying the
+Raft log window on top of a snapshot file, entry by entry, one transaction per entry.  A batch that
+commits half its statements on the live nodes would diverge from any snapshot built from the same
+log, so the live apply and the snapshot replay had to become the same unit.  Code that relied on
+"the statements before the failing one stay applied" must wrap those statements in a `Transaction`
+of its own, or handle the `Err` and re-apply what it needs.
+
 #### WAL Header v2 and the Startup Replay Gate
 
 The WAL header grows a fixed slot that carries the Raft `committed` log id from `openraft-0.10`, and

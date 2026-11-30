@@ -96,6 +96,9 @@ pub(crate) async fn start_raft_db(
         .await?;
     let startup_replay_target =
         startup_replay_target(&mut log_store, node_config.nodes.len() == 1).await?;
+    // One dedicated log reader for all snapshot and backup builds: they fetch their missing log
+    // window through this handle and never touch the live database.
+    let log_reader = log_store.get_log_reader().await;
     let state_machine_store = StateMachineSqlite::new(
         &node_config.data_dir,
         &node_config.filename_db,
@@ -106,6 +109,7 @@ pub(crate) async fn start_raft_db(
         node_config.saturated_pool_threshold,
         node_config.slow_query_threshold,
         node_config.log_slow_queries,
+        Some(log_reader),
         #[cfg(feature = "s3")]
         node_config.s3_config.clone(),
         do_reset_metadata,

@@ -171,6 +171,16 @@ where
         self.shutdown_handle().shutdown().await
     }
 
+    /// Spawns a second, independent log reader over the same WAL.
+    ///
+    /// Cheap and cloneable: the returned [`LogStoreReader`] is only a handle to the reader thread
+    /// that `spawn` starts. Cloning the handle shares that one thread, dropping the last clone
+    /// stops it.
+    #[must_use]
+    pub fn log_reader(&self) -> LogStoreReader<T, C> {
+        self.spawn_reader()
+    }
+
     pub(crate) fn spawn_reader(&self) -> LogStoreReader<T, C> {
         let (tx, closed) = self.readers.spawn(self.meta.clone(), self.wal.clone());
 
@@ -193,4 +203,21 @@ where
     pub(crate) closed: flume::Receiver<()>,
     _marker: PhantomData<T>,
     _codec: PhantomData<fn() -> C>,
+}
+
+impl<T, C> Clone for LogStoreReader<T, C>
+where
+    T: RaftTypeConfig,
+    C: crate::codec::EntryCodec<T> + 'static,
+{
+    /// Clones the channel handle, not the reader. All clones share the one reader thread spawned
+    /// for the original handle, which is exactly what concurrent log reads need.
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            closed: self.closed.clone(),
+            _marker: self._marker,
+            _codec: self._codec,
+        }
+    }
 }

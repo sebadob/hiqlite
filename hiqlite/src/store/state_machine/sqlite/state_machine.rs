@@ -1,5 +1,6 @@
 #![allow(clippy::upper_case_acronyms)]
 
+use crate::dto::DtoEntryCodec;
 use crate::helpers::{
     atomic_file_switch, deserialize_serde, set_path_access, validate_db_backup_snapshot,
 };
@@ -7,6 +8,7 @@ use crate::migration::Migration;
 use crate::query::rows::RowsOwnedChecked;
 use crate::reader::{self, ReadPool};
 use crate::store::state_machine::sqlite::TypeConfigSqlite;
+use crate::store::state_machine::sqlite::incremental;
 use crate::store::state_machine::sqlite::param::Param;
 use crate::store::state_machine::sqlite::snapshot_builder::SQLiteSnapshotBuilder;
 use crate::store::state_machine::sqlite::writer::WriterRequest::MetadataRead;
@@ -17,6 +19,7 @@ use crate::store::{StorageResult, logs};
 use crate::{Error, Node, NodeId};
 use bincode_next::{Decode, Encode};
 use futures_util::{Stream, StreamExt};
+use hiqlite_wal::LogStoreReader;
 use openraft::storage::{EntryResponder, RaftStateMachine, Snapshot};
 use openraft::type_config::alias::{
     EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf,
@@ -148,6 +151,12 @@ pub struct StateMachineSqlite {
     #[cfg(feature = "s3")]
     s3_config: Option<Arc<crate::s3::S3Config>>,
 
+    /// The handle into the WAL log store that lets snapshot builds fetch a missing log window.
+    /// `Some` enables incremental builds, `None` keeps the full-copy behavior.
+    log_reader: Option<LogStoreReader<TypeConfigSqlite, DtoEntryCodec<TypeConfigSqlite>>>,
+    /// Capacity of the prepared statement cache on the writer and the read connections.
+    prepared_statement_cache_capacity: usize,
+
     pub(crate) read_actors: Arc<ReadPool>,
     pub(crate) write_tx: flume::Sender<WriterRequest>,
     #[cfg(feature = "backup")]
@@ -166,6 +175,7 @@ impl StateMachineSqlite {
         saturated_pool_threshold: Duration,
         slow_query_threshold: Duration,
         log_slow_queries: bool,
+        log_reader: Option<LogStoreReader<TypeConfigSqlite, DtoEntryCodec<TypeConfigSqlite>>>,
         #[cfg(feature = "s3")] s3_config: Option<Arc<crate::s3::S3Config>>,
         do_reset_metadata: bool,
         #[cfg(feature = "backup")] local_backup_keep_for: Duration,
@@ -242,6 +252,8 @@ impl StateMachineSqlite {
             path_lock_file,
             #[cfg(feature = "s3")]
             s3_config,
+            log_reader,
+            prepared_statement_cache_capacity,
             read_actors: Arc::new(ReadPool::new(read_sender, read_closed)),
             write_tx,
             #[cfg(feature = "backup")]
@@ -543,7 +555,7 @@ impl StateMachineSqlite {
     /// would fail with `SQLITE_READONLY` on any file that is not already in that shape, which is
     /// exactly what a database restored from a backup file is.  Everything a read connection does
     /// set is scoped to its own connection.
-    fn apply_pragmas(
+    pub(crate) fn apply_pragmas(
         conn: &rusqlite::Connection,
         read_only: bool,
         prepared_statement_cache_capacity: usize,
@@ -598,7 +610,7 @@ impl StateMachineSqlite {
         Ok(())
     }
 
-    fn overwrite_non_det_fns(conn: &rusqlite::Connection) {
+    pub(crate) fn overwrite_non_det_fns(conn: &rusqlite::Connection) {
         // Overwrite the non-deterministic functions with a panicking guard: using one on
         // the write path would diverge the cluster, so it fails loudly.
         // No query-string scan: the guard only runs when a statement actually calls the
@@ -940,6 +952,7 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
             path_backups: self.path_backups.clone(),
             path_snapshots: self.path_snapshots.clone(),
             write_tx: self.write_tx.clone(),
+            log_reader: self.log_reader.clone(),
         }
     }
 
@@ -953,7 +966,8 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
     ) -> Result<(), io::Error> {
         let src = format!("{}/temp", self.path_snapshots);
         // openraft 0.10 gives us no snapshot id to name the file with, so we pick our own.
-        let dest = format!("{}/{}", self.path_snapshots, Uuid::now_v7());
+        let dest_filename = Uuid::now_v7().to_string();
+        let dest = format!("{}/{}", self.path_snapshots, dest_filename);
 
         validate_db_backup_snapshot(src.clone()).await?;
 
@@ -962,8 +976,35 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
         // database was never restored from. Publishing first would leave exactly that behind.
         self.update_state_machine_(src.clone()).await?;
 
+        // Publishing, superseding and sweeping must not overlap a snapshot build. A node installs
+        // snapshots while it is inactive, so waiting on the lock with a generous deadline is safe.
+        let lock_path = incremental::BuildLock::path(&self.path_snapshots);
+        let lock_file = task::spawn_blocking({
+            let lock_path = lock_path.clone();
+            move || -> Result<std::fs::File, io::Error> {
+                let file = incremental::BuildLock::open(&lock_path)?;
+                loop {
+                    match file.try_lock() {
+                        Ok(()) => return Ok(file),
+                        Err(std::fs::TryLockError::Error(err)) => {
+                            warn!("install_snapshot cannot lock the build lock yet: {err}");
+                        }
+                        Err(std::fs::TryLockError::WouldBlock) => {}
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        })
+        .await??;
+
         atomic_file_switch(src, &dest).await?;
 
+        // Installing a snapshot supersedes this node's previous one, and the node runs on exactly
+        // one snapshot file.
+        incremental::delete_old_snapshots(&self.path_snapshots, &dest_filename).await;
+        incremental::sweep(&self.path_snapshots, None).await;
+
+        drop(lock_file);
         Ok(())
     }
 
@@ -978,11 +1019,13 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
         match self.read_current_snapshot().await? {
             None => Ok(None),
             Some(snap) => {
-                let file = fs::File::open(&snap.path).await?;
+                // The returned file is openraft's snapshot handle: it is opened under a shared
+                // lease so no build, publish or install can mutate it while it is being streamed.
+                let snapshot = incremental::publish_lease(&snap.path).await?;
 
                 Ok(Some(Snapshot {
                     meta: snap.meta,
-                    snapshot: file,
+                    snapshot,
                 }))
             }
         }
@@ -2582,20 +2625,20 @@ mod raft_wire_goldens {
     ///
     /// A field openraft adds to a type shows up in the trip that starts on the openraft side,
     /// because the DTO has nowhere to put it. A field it renames does not compile at all.
-    fn assert_round_trip<Open, Wire>(raft: Open, dto: Wire)
+    fn assert_round_trip<Open, Wire>(raft: &Open, dto: &Wire)
     where
         Open: Clone + PartialEq + std::fmt::Debug + From<Wire>,
         Wire: Clone + PartialEq + std::fmt::Debug + From<Open>,
     {
         let via_dto = Open::from(dto.clone());
-        assert_eq!(raft, via_dto, "openraft - DTO - openraft");
+        assert_eq!(raft, &via_dto, "openraft - DTO - openraft");
         let via_raft = Wire::from(via_dto.clone());
-        assert_eq!(dto, via_raft, "DTO - openraft - DTO");
+        assert_eq!(dto, &via_raft, "DTO - openraft - DTO");
     }
 
     /// The same trip for the shapes whose inbound side is a `TryFrom`: a complete membership
     /// converts, and the trip proves the validation lets a real one through.
-    fn assert_try_round_trip<Open, Wire>(raft: Open, dto: Wire)
+    fn assert_try_round_trip<Open, Wire>(raft: &Open, dto: &Wire)
     where
         Open: Clone + PartialEq + std::fmt::Debug + TryFrom<Wire>,
         Open::Error: std::fmt::Debug,
@@ -2603,21 +2646,21 @@ mod raft_wire_goldens {
     {
         let via_dto = Open::try_from(dto.clone())
             .expect("a membership built from openraft's own converts back");
-        assert_eq!(raft, via_dto, "openraft - DTO - openraft");
+        assert_eq!(raft, &via_dto, "openraft - DTO - openraft");
         let via_raft = Wire::from(via_dto.clone());
-        assert_eq!(dto, via_raft, "DTO - openraft - DTO");
+        assert_eq!(dto, &via_raft, "DTO - openraft - DTO");
     }
 
     #[test]
     fn dto_conversions_round_trip_in_both_directions() {
         let log_id = log_id_fixture();
-        assert_round_trip(log_id, DtoLogId::from(log_id));
+        assert_round_trip(&log_id, &DtoLogId::from(log_id));
 
         let vote = vote_fixture();
-        assert_round_trip(vote, DtoVote::from(vote));
+        assert_round_trip(&vote, &DtoVote::from(vote));
 
         let membership = membership_fixture();
-        assert_try_round_trip(membership.clone(), DtoMembership::from(membership.clone()));
+        assert_try_round_trip(&membership, &DtoMembership::from(membership.clone()));
 
         let stored = StoredMembershipOf::<TypeConfigSqlite>::new(
             Some(log_id),
@@ -2625,13 +2668,13 @@ mod raft_wire_goldens {
                 .try_into()
                 .expect("a complete membership converts"),
         );
-        assert_try_round_trip(stored.clone(), DtoStoredMembership::from(stored.clone()));
+        assert_try_round_trip(&stored, &DtoStoredMembership::from(stored.clone()));
 
         let meta = SnapshotMetaOf::<TypeConfigSqlite> {
             last_log_id: Some(log_id),
             last_membership: stored,
         };
-        assert_try_round_trip(meta.clone(), DtoSnapshotMeta::from(meta));
+        assert_try_round_trip(&meta, &DtoSnapshotMeta::from(meta.clone()));
 
         // A heartbeat, a write and a membership change are the three shapes an entry takes. The
         // openraft request has no `PartialEq`, so the trip is taken from the DTO side.
@@ -2646,7 +2689,7 @@ mod raft_wire_goldens {
         );
 
         let (vote_request, vote_request_dto) = build_vote_db();
-        assert_round_trip(vote_request, vote_request_dto);
+        assert_round_trip(&vote_request, &vote_request_dto);
 
         for response in [
             AppendEntriesResponse::<TypeConfigSqlite>::Success,
@@ -2654,22 +2697,19 @@ mod raft_wire_goldens {
             AppendEntriesResponse::Conflict,
             AppendEntriesResponse::HigherVote(vote),
         ] {
-            assert_round_trip(
-                response.clone(),
-                DtoAppendEntriesResponse::from(response.clone()),
-            );
+            assert_round_trip(&response, &DtoAppendEntriesResponse::from(response.clone()));
         }
 
         for granted in [true, false] {
             let response = VoteResponse::<TypeConfigSqlite>::new(vote, Some(log_id), granted);
-            assert_round_trip(response.clone(), DtoVoteResponse::from(response.clone()));
+            assert_round_trip(&response, &DtoVoteResponse::from(response.clone()));
         }
 
         let response = SnapshotResponse::<TypeConfigSqlite>::new(vote);
-        assert_round_trip(response.clone(), DtoSnapshotResponse::from(response));
+        assert_round_trip(&response, &DtoSnapshotResponse::from(response.clone()));
 
         let handover = TransferLeaderRequest::<TypeConfigSqlite>::new(vote, 3u64, Some(log_id));
-        assert_round_trip(handover.clone(), DtoTransferLeaderRequest::from(handover));
+        assert_round_trip(&handover, &DtoTransferLeaderRequest::from(handover.clone()));
     }
 
     fn codec_of_before<T: serde::Serialize>(payload: &T) -> Vec<u8> {

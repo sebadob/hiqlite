@@ -620,6 +620,19 @@ where
     _marker: std::marker::PhantomData<fn() -> C>,
 }
 
+impl<C> std::fmt::Debug for DtoEntryCodec<C>
+where
+    C: openraft::RaftTypeConfig,
+{
+    /// Hand-written so it does not demand `C: Debug`: the codec carries only a `PhantomData`, and
+    /// the type name is the whole content there is to show.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DtoEntryCodec")
+            .field("config", &std::any::type_name::<C>())
+            .finish()
+    }
+}
+
 impl<C> DtoEntryCodec<C>
 where
     C: openraft::RaftTypeConfig,

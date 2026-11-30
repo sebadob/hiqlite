@@ -85,6 +85,7 @@ oversized-entry-error = ["hiqlite-wal/oversized-entry-error"]
 # file. S3 storage for backups is opt-in via the `s3` feature on top of this.
 backup = ["dep:cron", "sqlite"]
 cache = ["__cluster", "dep:rust_decimal"]
+"__test-double-snapshots" = []
 counters = ["cache"]
 dashboard = [
   "dep:argon2",
@@ -274,10 +275,19 @@ webpki-root-certs = { workspace = true, optional = true }
 rust_decimal = { workspace = true, optional = true }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
+# flock for the snapshot build lock, and EWOULDBLOCK for the busy case
+libc.workspace = true
 tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
 bincode.workspace = true
+# integration tests embed a tiny migrations dir through `client.migrate()`
+rust-embed = { workspace = true }
+# the double-snapshot test compares a snapshot's bytes by hash
+hex.workspace = true
+sha2.workspace = true
+# integration tests decode the `_metadata` row of snapshot files
+bincode-next = { workspace = true, features = ["serde"] }
 # `phf_map!` for the hand-written `CacheVariants` impls of the unit tests
 phf = { workspace = true, features = ["macros"] }
 # the `conn_pool` bench keeps today's `deadpool` read pool as its baseline

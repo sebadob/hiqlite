@@ -2,6 +2,7 @@ use crate::Node;
 use crate::Response;
 use crate::store::state_machine::sqlite::state_machine::QueryWrite;
 
+pub mod incremental;
 pub mod param;
 pub mod snapshot_builder;
 pub mod state_machine;
