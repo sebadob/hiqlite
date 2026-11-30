@@ -27,6 +27,10 @@ pub async fn test_remote_only_client(tls_api: bool) -> Result<(), Error> {
     .await?;
     check_client(&client_1, 1).await?;
 
+    // only a node that runs its own Raft knows its startup replay progress
+    assert!(client_1.is_startup_replay_done_db().is_err());
+    assert!(client_1.is_startup_replay_done_cache().is_err());
+
     let client_2 = Client::remote(
         nodes,
         tls_api,
