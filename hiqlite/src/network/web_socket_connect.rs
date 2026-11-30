@@ -11,7 +11,7 @@ use hyper_util::rt::TokioIo;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tracing::{debug, error, info};
+use tracing::{debug, warn};
 
 struct SpawnExecutor;
 
@@ -55,7 +55,7 @@ async fn try_connect_stream(
         "http"
     };
     let uri = format!("{scheme}://{addr}{path}");
-    info!("Trying to connect to: {uri}");
+    debug!("Trying to connect to: {uri}");
 
     let req = Request::builder()
         .method("GET")
@@ -69,7 +69,7 @@ async fn try_connect_stream(
         .header("Sec-WebSocket-Version", "13")
         .body(Empty::<Bytes>::new())
         .map_err(|err| {
-            error!("Error connecting to {uri}: {err:?}");
+            debug!("Error connecting to {uri}: {err:?}");
             Error::Connect(err.to_string())
         })?;
 
@@ -88,14 +88,16 @@ async fn try_connect_stream(
         fastwebsockets::handshake::client(&SpawnExecutor, req, stream).await
     }
     .map_err(|err| {
-        error!("Error opening WebSocket stream: {err:?}");
+        debug!("Error opening WebSocket stream: {err:?}");
         Error::Connect(err.to_string())
     })?;
     ws.set_auto_close(true);
     debug!("WebSocket connection established");
 
     if let Err(err) = HandshakeSecret::client(&mut ws, secret, node_id).await {
-        error!("Error opening WebSocket stream to {addr}: {err:?}");
+        // Two nodes whose secret does not match can never form a cluster, so this is worth a line
+        // that survives the quiet default.
+        warn!("API WebSocket handshake to {addr} was refused: {err:?}");
         let _ = ws
             .write_frame(Frame::close(1000, b"Invalid Handshake"))
             .await;
@@ -103,7 +105,7 @@ async fn try_connect_stream(
             "Error during API WebSocket handshake to {addr}: {err}"
         )))
     } else {
-        info!("WebSocket stream connected to: {addr}");
+        debug!("WebSocket stream connected to: {addr}");
         Ok(ws)
     }
 }

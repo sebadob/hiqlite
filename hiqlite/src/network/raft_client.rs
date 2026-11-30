@@ -184,24 +184,10 @@ impl AckTarget {
     }
 }
 
-/// Slots the reorder buffer starts with.
-///
-/// The buffer holds the requests that are in flight on one connection: the window of the
-/// replication stream plus the unary RPCs the leader has on the same connection. openraft bounds a
-/// pipelined stream by the number of entries of one request and never by the number of requests, so
-/// the window of `AppendSession` is what keeps this map small.
 const INFLIGHT_CAPACITY: usize = 16;
-
-/// The smallest interval a socket sleeps between connect attempts, and the smallest read timeout of
-/// the heartbeat socket.
-///
-/// openraft accepts a `heartbeat_interval` of 0 - it only requires it to stay under
-/// `election_timeout_min` - and every reconnect sleep of both sockets is exactly that interval.
-/// Without a floor a node that cannot reach a peer burns a TCP + TLS + handshake loop with no pause
-/// at all, and a heartbeat whose read timeout is 0 fails the moment it is sent.
 const MIN_HEARTBEAT_INTERVAL_MS: u64 = 10;
-
-/// The window a replication stream runs with when nothing overrides it.
+const RECONNECT_FAST_RETRIES: u32 = 5;
+const RECONNECT_SLOW_INTERVAL_MS: u64 = 1_000;
 #[cfg(not(feature = "sequential-raft-network"))]
 const DEFAULT_INFLIGHT_APPENDS: usize = 8;
 
@@ -678,7 +664,7 @@ impl NetworkStreaming {
         } else {
             "sequential"
         };
-        info!(
+        debug!(
             "Raft {} transport to node {}: {} stream_append",
             raft_type.as_str(),
             node.id,
@@ -699,8 +685,8 @@ impl NetworkStreaming {
         is_startup_finished: Arc<AtomicBool>,
     ) {
         let mut request_id = 0usize;
-        // Every reconnect sleep of this socket is the heartbeat interval, so it gets the floor here.
         let heartbeat_interval = heartbeat_interval.max(MIN_HEARTBEAT_INTERVAL_MS);
+        let mut failed_retries: u32 = 0;
         // Every request this socket has sent and not answered yet, keyed by the id the server echoes
         // back in its answer. Everything in it is failed on the reconnect path, so it is empty again
         // before a new connection starts.
@@ -719,7 +705,11 @@ impl NetworkStreaming {
                 break;
             }
 
-            info!("Trying to open WebSocket stream");
+            debug!(
+                "Trying to open Raft {} stream to node {}",
+                raft_type.as_str(),
+                node.id
+            );
             let socket = {
                 match web_socket_connect::try_connect(
                     this_node,
@@ -731,54 +721,42 @@ impl NetworkStreaming {
                 .await
                 {
                     Ok(socket) => {
-                        info!("WebSocket connected successfully");
+                        failed_retries = 0;
+                        info!(
+                            "Raft {} stream to node {} is open",
+                            raft_type.as_str(),
+                            node.id
+                        );
+                        Self::log_stream_mode(&raft_type, &node);
                         socket
                     }
                     Err(err) => {
-                        error!("Socket connect error to node {}: {:?}", node.id, err);
+                        // Back off after RECONNECT_FAST_RETRIES consecutive fast attempts so a
+                        // restarting node does not spam the log, while a reconnect stays responsive.
+                        let interval = if failed_retries < RECONNECT_FAST_RETRIES {
+                            heartbeat_interval
+                        } else {
+                            RECONNECT_SLOW_INTERVAL_MS.max(heartbeat_interval)
+                        };
+                        failed_retries += 1;
+
+                        error!(
+                            "Raft {} socket to node {} is not reachable: {} - next attempt in {}ms",
+                            raft_type.as_str(),
+                            node.id,
+                            err,
+                            interval
+                        );
 
                         // if there is a network error, no reason to try too hard to connect
-                        time::sleep(Duration::from_millis(heartbeat_interval)).await;
+                        time::sleep(Duration::from_millis(interval)).await;
 
                         // Nothing reaches the socket while we are not connected, so every queued
                         // request has to be failed here. A pipelined stream queues its whole payload
                         // at once, and the channel is unbounded, so this has to drain fully rather
                         // than take a fixed number of items.
-                        while let Ok(req) = rx.try_recv() {
-                            let target = match req {
-                                #[cfg(feature = "sqlite")]
-                                RaftRequest::AppendDB((target, _)) => Some(target),
-                                #[cfg(feature = "sqlite")]
-                                RaftRequest::VoteDB((ack, _)) => Some(AckTarget::Call(ack)),
-                                #[cfg(feature = "sqlite")]
-                                RaftRequest::SnapshotDB((ack, _)) => Some(AckTarget::Call(ack)),
-                                #[cfg(feature = "sqlite")]
-                                RaftRequest::TransferLeaderDB((ack, _)) => {
-                                    Some(AckTarget::Call(ack))
-                                }
-                                #[cfg(feature = "cache")]
-                                RaftRequest::AppendCache((target, _)) => Some(target),
-                                #[cfg(feature = "cache")]
-                                RaftRequest::VoteCache((ack, _)) => Some(AckTarget::Call(ack)),
-                                #[cfg(feature = "cache")]
-                                RaftRequest::SnapshotCache((ack, _)) => Some(AckTarget::Call(ack)),
-                                #[cfg(feature = "cache")]
-                                RaftRequest::TransferLeaderCache((ack, _)) => {
-                                    Some(AckTarget::Call(ack))
-                                }
-                                RaftRequest::StreamResponse(_) => None,
-
-                                RaftRequest::ReaderExit => {
-                                    continue;
-                                }
-                                RaftRequest::Shutdown => {
-                                    break 'outer;
-                                }
-                            };
-
-                            if let Some(target) = target {
-                                target.fail(Error::Connect(err.to_string()));
-                            }
+                        if Self::drain_requests(&rx, "the peer was not reachable") {
+                            break 'outer;
                         }
 
                         continue;
@@ -828,7 +806,7 @@ impl NetworkStreaming {
                 let req = match res {
                     Ok(r) => r,
                     Err(err) => {
-                        error!("Client stream reader error: {}", err,);
+                        warn!("Client stream reader error: {}", err,);
                         if rx.is_disconnected() {
                             debug!("Raft tx dropped - exiting Stream Reader");
                             shutdown = true;
@@ -969,16 +947,15 @@ impl NetworkStreaming {
         is_raft_stopped: Arc<AtomicBool>,
     ) {
         let path = format!("/stream/{}/heartbeat", raft_type.as_str());
-        // The read timeout and both reconnect sleeps of this socket are this interval, so a peer that
-        // is slow, gone, or configured with a zero interval can never turn this into a connect loop.
         let heartbeat_interval = heartbeat_interval.max(MIN_HEARTBEAT_INTERVAL_MS);
+        let mut failed_retries: u32 = 0;
         let mut request_id = 0usize;
 
         'outer: loop {
             // Nothing can leave before the next socket is open, and openraft gives up on a
             // heartbeat at its own interval, so whatever queued up during an outage is stale by the
             // time there is a connection again. Sending it then answers requests nobody waits for.
-            if Self::drain_stale_heartbeats(&rx) {
+            if Self::drain_requests(&rx, "no heartbeat socket was open for these") {
                 break 'outer;
             }
 
@@ -998,10 +975,24 @@ impl NetworkStreaming {
             )
             .await
             else {
-                debug!("Raft heartbeat socket to node {} is not open yet", node.id);
-                time::sleep(Duration::from_millis(heartbeat_interval)).await;
+                // Back off after RECONNECT_FAST_RETRIES consecutive fast attempts, like the
+                // replication socket and the client stream above.
+                let interval = if failed_retries < RECONNECT_FAST_RETRIES {
+                    heartbeat_interval
+                } else {
+                    RECONNECT_SLOW_INTERVAL_MS.max(heartbeat_interval)
+                };
+                failed_retries += 1;
+
+                debug!(
+                    "Raft heartbeat socket to node {} is not open yet - next attempt in {}ms",
+                    node.id, interval
+                );
+                time::sleep(Duration::from_millis(interval)).await;
                 continue;
             };
+            // reset on successful connect
+            failed_retries = 0;
 
             debug!("Raft heartbeat socket to node {} is open", node.id);
             let read_timeout = Duration::from_millis(heartbeat_interval);
@@ -1029,10 +1020,7 @@ impl NetworkStreaming {
                         warn!(
                             "Raft heartbeat socket got a request that is not a heartbeat: {req:?}"
                         );
-                        Self::fail_heartbeat_request(
-                            req,
-                            "the heartbeat socket carries heartbeats only",
-                        );
+                        Self::fail_request(req, "the heartbeat socket carries heartbeats only");
                         continue;
                     }
                 };
@@ -1094,12 +1082,13 @@ impl NetworkStreaming {
         }
     }
 
-    /// Fails the heartbeats that queued up while this socket had no connection to send them on.
-    /// openraft gives up on a heartbeat at its own interval, so a queue carried through an outage
-    /// holds requests whose caller stopped waiting long ago, and a reconnect must not answer a burst
-    /// of them. Same treatment as the data path's drain: each caller gets its transport error.
-    /// `true` when a shutdown request was among the drained ones.
-    fn drain_stale_heartbeats(rx: &flume::Receiver<RaftRequest>) -> bool {
+    /// Fails every request queued on a socket that cannot send it, and reports a shutdown request.
+    ///
+    /// openraft stops waiting for a request at its own interval, so a queue built up during an
+    /// outage, or during a connect that takes its time, holds callers that stopped waiting long ago.
+    /// Each of them gets its transport error here instead of a burst of stale requests after the
+    /// reconnect, and the fresh socket carries only what was asked for after it opened.
+    fn drain_requests(rx: &flume::Receiver<RaftRequest>, msg: &str) -> bool {
         let mut dropped = 0usize;
         let mut shutdown = false;
         while let Ok(req) = rx.try_recv() {
@@ -1107,18 +1096,18 @@ impl NetworkStreaming {
                 RaftRequest::Shutdown => shutdown = true,
                 req => {
                     dropped += 1;
-                    Self::fail_heartbeat_request(req, "no heartbeat socket was open for it");
+                    Self::fail_request(req, msg);
                 }
             }
         }
         if dropped > 0 {
-            debug!("failed {dropped} heartbeat requests that had no socket to travel on");
+            debug!("failed {dropped} raft requests: {msg}");
         }
         shutdown
     }
 
-    /// The caller of a request the heartbeat socket cannot deliver.
-    fn fail_heartbeat_request(req: RaftRequest, msg: &str) {
+    /// The caller of a request a socket cannot deliver.
+    fn fail_request(req: RaftRequest, msg: &str) {
         let target = match req {
             #[cfg(feature = "sqlite")]
             RaftRequest::AppendDB((target, _)) => Some(target),
@@ -1616,7 +1605,7 @@ where
 impl RaftNetworkV2<TypeConfigSqlite> for NetworkConnectionStreaming {
     type SnapshotData = tokio::fs::File;
 
-    #[tracing::instrument(level = "debug", skip_all, err(Debug))]
+    #[tracing::instrument(level = "debug", skip_all, err(Debug, level = "debug"))]
     async fn append_entries(
         &mut self,
         req: AppendEntriesRequest<TypeConfigSqlite>,
@@ -1639,7 +1628,7 @@ impl RaftNetworkV2<TypeConfigSqlite> for NetworkConnectionStreaming {
         self.append_stream::<S, AppendDb>(input)
     }
 
-    #[tracing::instrument(level = "debug", skip_all, err(Debug))]
+    #[tracing::instrument(level = "debug", skip_all, err(Debug, level = "debug"))]
     async fn vote(
         &mut self,
         req: VoteRequest<TypeConfigSqlite>,
@@ -1658,7 +1647,7 @@ impl RaftNetworkV2<TypeConfigSqlite> for NetworkConnectionStreaming {
         }
     }
 
-    #[tracing::instrument(level = "debug", skip_all, err(Debug))]
+    #[tracing::instrument(level = "debug", skip_all, err(Debug, level = "debug"))]
     async fn transfer_leader(
         &mut self,
         req: TransferLeaderRequest<TypeConfigSqlite>,
@@ -1677,7 +1666,7 @@ impl RaftNetworkV2<TypeConfigSqlite> for NetworkConnectionStreaming {
         }
     }
 
-    #[tracing::instrument(level = "debug", skip_all, err(Debug))]
+    #[tracing::instrument(level = "debug", skip_all, err(Debug, level = "debug"))]
     async fn full_snapshot(
         &mut self,
         vote: VoteOf<TypeConfigSqlite>,
@@ -1712,7 +1701,7 @@ impl RaftNetworkV2<TypeConfigCache> for NetworkConnectionStreaming {
     #[cfg(feature = "in-memory-snapshots")]
     type SnapshotData = std::io::Cursor<Vec<u8>>;
 
-    #[tracing::instrument(level = "debug", skip_all, err(Debug))]
+    #[tracing::instrument(level = "debug", skip_all, err(Debug, level = "debug"))]
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfigCache>,
@@ -1735,7 +1724,7 @@ impl RaftNetworkV2<TypeConfigCache> for NetworkConnectionStreaming {
         self.append_stream::<S, AppendCache>(input)
     }
 
-    #[tracing::instrument(level = "debug", skip_all, err(Debug))]
+    #[tracing::instrument(level = "debug", skip_all, err(Debug, level = "debug"))]
     async fn vote(
         &mut self,
         rpc: VoteRequest<TypeConfigCache>,
@@ -1754,7 +1743,7 @@ impl RaftNetworkV2<TypeConfigCache> for NetworkConnectionStreaming {
         }
     }
 
-    #[tracing::instrument(level = "debug", skip_all, err(Debug))]
+    #[tracing::instrument(level = "debug", skip_all, err(Debug, level = "debug"))]
     async fn transfer_leader(
         &mut self,
         rpc: TransferLeaderRequest<TypeConfigCache>,
@@ -1773,7 +1762,7 @@ impl RaftNetworkV2<TypeConfigCache> for NetworkConnectionStreaming {
         }
     }
 
-    #[tracing::instrument(level = "debug", skip_all, err(Debug))]
+    #[tracing::instrument(level = "debug", skip_all, err(Debug, level = "debug"))]
     async fn full_snapshot(
         &mut self,
         vote: VoteOf<TypeConfigCache>,
