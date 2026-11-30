@@ -5,6 +5,7 @@ use axum::response::IntoResponse;
 use bincode_next::error::{DecodeError, EncodeError};
 use bincode_next::{Decode, Encode};
 use fastwebsockets::WebSocketError;
+use openraft::ConfigError;
 use openraft::StorageError;
 use openraft::errors::{
     ClientWriteError, Fatal, InitializeError, LinearizableReadError, RaftError, StreamingError,
@@ -145,6 +146,10 @@ pub enum Error {
     WAL(String),
     #[error("WebSocket: {0}")]
     WebSocket(String),
+    /// A Raft group never started because openraft rejected its `Config`. The node needs a config
+    /// change before it runs again.
+    #[error("RaftConfigRejected: {0}")]
+    RaftConfigRejected(String),
 }
 
 impl Error {
@@ -220,6 +225,7 @@ impl IntoResponse for Error {
             Error::Bincode(_)
             | Error::Channel(_)
             | Error::Cryptr(_)
+            | Error::RaftConfigRejected(_)
             | Error::RaftErrorCache(_)
             | Error::RaftErrorDb(_)
             | Error::RaftErrorFatalCache(_)
@@ -339,6 +345,30 @@ impl From<RaftError<ConfigCache>> for Error {
     fn from(value: RaftError<ConfigCache>) -> Self {
         trace!("RaftError: {value}");
         Self::RaftErrorCache(Box::new(value))
+    }
+}
+
+// `Raft::new()` builds a group with openraft's `Config`, and its error is that config's error
+// alongside a fatal: the config half has no fields to carry, only a message naming the refused
+// setting, and a node has to be started again with a fixed config after it.
+
+#[cfg(feature = "sqlite")]
+impl From<RaftError<ConfigDb, ConfigError>> for Error {
+    fn from(value: RaftError<ConfigDb, ConfigError>) -> Self {
+        match value {
+            RaftError::Fatal(fatal) => Self::RaftErrorFatalDb(Box::new(fatal)),
+            RaftError::APIError(err) => Self::RaftConfigRejected(err.to_string()),
+        }
+    }
+}
+
+#[cfg(feature = "cache")]
+impl From<RaftError<ConfigCache, ConfigError>> for Error {
+    fn from(value: RaftError<ConfigCache, ConfigError>) -> Self {
+        match value {
+            RaftError::Fatal(fatal) => Self::RaftErrorFatalCache(Box::new(fatal)),
+            RaftError::APIError(err) => Self::RaftConfigRejected(err.to_string()),
+        }
     }
 }
 

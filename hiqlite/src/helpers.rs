@@ -7,6 +7,7 @@ use bincode_next::{Decode, Encode};
 use openraft::ChangeMembers;
 use openraft::ServerState;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
+use openraft::vote::RaftLeaderId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 #[cfg(any(feature = "sqlite", feature = "cache"))]
@@ -126,39 +127,38 @@ pub fn is_raft_stopped(state: &Arc<AppState>, raft_type: &RaftType) -> bool {
 
 /// Whether this node may start an election on its own for the given group.
 ///
-/// The value mirrors openraft's runtime `enable_elect`: a node with it disabled never nominates
-/// itself, it still grants votes to others, and it still accepts a leadership transfer.
+/// A node with it disabled never nominates itself, it still grants votes to others, and it still
+/// accepts a leadership transfer.
 #[inline]
 pub fn is_elect_enabled(state: &Arc<AppState>, raft_type: &RaftType) -> bool {
     match raft_type {
         #[cfg(feature = "sqlite")]
-        RaftType::Sqlite => state.raft_db.enable_elect.load(Ordering::Relaxed),
+        RaftType::Sqlite => state.raft_db.raft.runtime_config().is_elect_enabled(),
         #[cfg(feature = "cache")]
-        RaftType::Cache => state.raft_cache.enable_elect.load(Ordering::Relaxed),
+        RaftType::Cache => state.raft_cache.raft.runtime_config().is_elect_enabled(),
         RaftType::Unknown => false,
     }
 }
 
 /// Enable or disable this node's own right to start elections for the given group.
 ///
-/// openraft applies it to its in-memory runtime config, and we mirror it, because openraft has no
-/// getter. The change is not persisted: a restart applies the `election_disable` marker of this
-/// node's node line again.
+/// openraft keeps the switch in the runtime config of a running group, and wakes its core, so the
+/// change takes effect at once. It is not persisted: a restart applies the `election_disable`
+/// marker of this node's node line again.
 pub fn set_enable_elect(state: &Arc<AppState>, raft_type: &RaftType, enable: bool) {
     let (previous, group) = match raft_type {
         #[cfg(feature = "sqlite")]
         RaftType::Sqlite => {
-            let previous = state.raft_db.enable_elect.swap(enable, Ordering::Relaxed);
-            state.raft_db.raft.runtime_config().elect(enable);
+            let runtime = state.raft_db.raft.runtime_config();
+            let previous = runtime.is_elect_enabled();
+            runtime.elect(enable);
             (previous, "sqlite")
         }
         #[cfg(feature = "cache")]
         RaftType::Cache => {
-            let previous = state
-                .raft_cache
-                .enable_elect
-                .swap(enable, Ordering::Relaxed);
-            state.raft_cache.raft.runtime_config().elect(enable);
+            let runtime = state.raft_cache.raft.runtime_config();
+            let previous = runtime.is_elect_enabled();
+            runtime.elect(enable);
             (previous, "cache")
         }
         RaftType::Unknown => (enable, "unknown"),
@@ -317,9 +317,13 @@ async fn transfer_leadership<C, SM>(
     C: openraft::RaftTypeConfig<NodeId = u64>,
     SM: openraft::storage::RaftStateMachine<C>,
 {
-    let mut rx = raft.metrics();
-    let candidates = transfer_targets(&rx.borrow_watched(), state.id, &state.markers);
+    let candidates = transfer_targets(&raft.metrics().borrow_watched(), state.id, &state.markers);
     let count = candidates.len();
+
+    // A leadership handover lands as a vote: the target leads once a committed vote names it, and
+    // openraft flushes a vote to storage before it acts on it. The vote progress is therefore the
+    // first place this node can see its own leadership leave, and it wakes only on a vote.
+    let mut vote_progress = raft.watch_vote_progress();
 
     // openraft gives no answer about whether a transfer lands: a target that is unreachable, or
     // whose log is behind, simply ignores it. Every candidate therefore gets an equal slice of the
@@ -343,14 +347,18 @@ async fn transfer_leadership<C, SM>(
         // the handover lands when the target takes over; the slice ends where openraft gives up on
         // a transfer - the election we'd be facing without any of this
         let moved = loop {
-            if rx.borrow_watched().current_leader != Some(state.id) {
+            let we_lead = vote_progress
+                .get()
+                .as_ref()
+                .is_some_and(|vote| vote.is_committed() && *vote.leader_id().node_id() == state.id);
+            if !we_lead {
                 break true;
             }
             let remaining = slice_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break false;
             }
-            match tokio::time::timeout(remaining, rx.changed()).await {
+            match tokio::time::timeout(remaining, vote_progress.changed()).await {
                 Ok(Ok(())) => {}
                 // the deadline passed, or the watch is gone - nothing left to wait for
                 Ok(Err(_)) | Err(_) => break false,
@@ -457,6 +465,8 @@ where
     );
     raft.trigger().transfer_leader(target).await?;
 
+    // The answer of this call is built from the group's metrics, so the handover counts as landed
+    // exactly when those metrics report the target as the leader.
     loop {
         if rx.borrow_watched().current_leader == Some(target) {
             info!("Leadership moved to node {target}");
@@ -473,6 +483,46 @@ where
             // the deadline passed, or the watch is gone - nothing left to wait for
             Ok(Err(_)) | Err(_) => return Ok(false),
         }
+    }
+}
+
+/// Waits for this group's metrics to report a leader, and reports whether they did.
+///
+/// The wait ends the moment the leader is there, with no polling interval in front of it, and the
+/// metrics are the source these call sites read their leadership from afterwards. A `timeout` is
+/// the ceiling for a caller that must not sit in front of an election it cannot win; `None` waits
+/// as long as the group needs. The answer is `false` only when there is nothing left to report,
+/// which is a group that stopped.
+#[cfg(any(feature = "sqlite", feature = "cache"))]
+pub(crate) async fn await_leader_in_metrics<C, SM>(
+    raft: &openraft::Raft<C, SM>,
+    timeout: Option<Duration>,
+) -> bool
+where
+    C: openraft::RaftTypeConfig<NodeId = u64>,
+    SM: openraft::storage::RaftStateMachine<C>,
+{
+    let mut metrics = raft.metrics();
+    if metrics.borrow_watched().current_leader.is_some() {
+        return true;
+    }
+
+    let watching = async {
+        loop {
+            if metrics.changed().await.is_err() {
+                return false;
+            }
+            if metrics.borrow_watched().current_leader.is_some() {
+                return true;
+            }
+        }
+    };
+
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, watching)
+            .await
+            .unwrap_or(false),
+        None => watching.await,
     }
 }
 

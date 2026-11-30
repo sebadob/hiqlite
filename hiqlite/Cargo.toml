@@ -226,7 +226,7 @@ console-subscriber = { workspace = true, optional = true }
 constant_time_eq = { workspace = true, optional = true }
 cron = { workspace = true, optional = true }
 crossbeam = { workspace = true, optional = true }
-cryptr = { workspace = true, optional = true, default-features = false }
+cryptr = { workspace = true, optional = true }
 ctrlc = { workspace = true, optional = true }
 dotenvy = { workspace = true, optional = true }
 fastwebsockets = { workspace = true, optional = true }

@@ -2,7 +2,8 @@ use crate::app_state::AppState;
 #[cfg(feature = "s3")]
 use crate::helpers::parse_duration;
 use crate::helpers::{
-    atomic_file_switch, set_path_access, sync_file_data, validate_db_backup_snapshot,
+    atomic_file_switch, await_leader_in_metrics, set_path_access, sync_file_data,
+    validate_db_backup_snapshot,
 };
 use crate::store::logs;
 use crate::store::state_machine::sqlite::state_machine::{QueryWrite, StateMachineSqlite};
@@ -850,8 +851,13 @@ pub async fn restore_backup_finish(
         time::sleep(Duration::from_millis(50)).await;
     }
 
-    while state.raft_db.raft.current_leader().await.is_none() {
-        time::sleep(Duration::from_millis(50)).await;
+    // A restore writes only through the leader of the database group, and the leader check right
+    // below reads that leader from the group's metrics, which is what this wait watches.
+    if !await_leader_in_metrics(&state.raft_db.raft, None).await {
+        error!(
+            "The sqlite Raft group stopped before a leader was elected - the restore stops here"
+        );
+        return;
     }
 
     debug_assert!(
@@ -872,38 +878,53 @@ pub async fn restore_backup_finish(
         }
     }
 
-    let last_log;
-    loop {
-        let metrics = state.raft_db.raft.metrics().borrow_watched().clone();
-        if let Some(last_applied) = metrics.last_applied
-            && last_applied.index >= reqs
-        {
+    // The snapshot must cover the RTT writes, so the restore waits for them to be applied before it
+    // asks for the snapshot.
+    let mut applied = state.raft_db.raft.watch_apply_progress();
+    let last_log = match applied
+        .wait_until(|last| last.as_ref().is_some_and(|id| id.index >= reqs))
+        .await
+    {
+        Ok(Some(id)) => {
             debug!("Found high enough last_applied log id");
-            last_log = last_applied.index;
-            break;
+            id.index
         }
-        time::sleep(Duration::from_millis(50)).await;
-    }
+        Ok(None) => {
+            error!(
+                "The apply progress of the sqlite group answered without a log id - the restore \
+                 stops here"
+            );
+            return;
+        }
+        Err(_) => {
+            error!(
+                "The sqlite Raft group stopped before the restore's RTT writes were applied - the \
+                 restore stops here"
+            );
+            return;
+        }
+    };
 
     debug!("Taking snapshot now");
     if let Err(err) = state.raft_db.raft.trigger().snapshot().await {
-        // e.g. the raft is shutting down: do not panic the task, just bail out - the
-        // wait-for-snapshot loop below would never finish anyway
+        // e.g. the raft is shutting down: do not panic the task, just bail out - the snapshot
+        // wait below would never finish anyway
         error!("Error triggering snapshot: {err}");
         return;
     }
 
-    // wait until snapshot has been built
-    while state
-        .raft_db
-        .raft
-        .metrics()
-        .borrow_watched()
-        .snapshot
-        .is_none()
+    // A snapshot has to be on the disk before any log behind it can be purged. openraft publishes
+    // its snapshot progress the moment a snapshot is persisted, which is the point the purge below
+    // is allowed to start at.
+    info!("Waiting for snapshot build to finish");
+    let mut snapshot = state.raft_db.raft.watch_snapshot_progress();
+    if snapshot
+        .wait_until(|snapshot| snapshot.is_some())
+        .await
+        .is_err()
     {
-        info!("Waiting for snapshot build to finish");
-        time::sleep(Duration::from_millis(100)).await;
+        error!("The sqlite Raft group stopped while the restore's snapshot was being built");
+        return;
     }
 
     debug!("Purging logs");

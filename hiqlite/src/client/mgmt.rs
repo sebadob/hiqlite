@@ -1,7 +1,9 @@
 use crate::app_state::{AppState, RaftType};
-use crate::helpers::{deserialize, deserialize_serde, serialize};
 #[cfg(any(feature = "sqlite", feature = "cache"))]
-use crate::helpers::{shutdown_transfer_deadline, transfer_leadership_before_shutdown};
+use crate::helpers::{
+    await_leader_in_metrics, shutdown_transfer_deadline, transfer_leadership_before_shutdown,
+};
+use crate::helpers::{deserialize, deserialize_serde, serialize};
 use crate::{Client, Error, NodeId};
 use openraft::Instant;
 use openraft::RaftTypeConfig;
@@ -34,6 +36,13 @@ use std::sync::atomic::Ordering;
 /// "in sync". Followers are normally a bit behind the leader, so we never require an exact index
 /// match - instead callers wait until the gap drops to this bound or below.
 const CLUSTER_SYNC_ALLOWED_DIFF: u64 = 100;
+
+/// How long a shutdown gives a group to finish the leader vote it is already running.
+///
+/// A node that stops while no leader is in place hands its cluster straight into an election, so
+/// the group gets this window to elect before the handover and the shutdown start.
+#[cfg(any(feature = "sqlite", feature = "cache"))]
+const LEADER_VOTE_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 impl Client {
     /// Get cluster metrics for the database Raft.
@@ -1130,16 +1139,12 @@ impl Client {
 
         #[cfg(feature = "cache")]
         {
-            let mut metrics = state.raft_cache.raft.metrics().borrow_watched().clone();
-
-            for _ in 0..5 {
-                if metrics.current_leader.is_some() {
-                    break;
-                }
+            if !await_leader_in_metrics(&state.raft_cache.raft, Some(LEADER_VOTE_SHUTDOWN_WAIT))
+                .await
+            {
                 info!("Delaying cache cluster leave because of no existing leader");
-                time::sleep(Duration::from_secs(1)).await;
-                metrics = state.raft_cache.raft.metrics().borrow_watched().clone();
             }
+            let metrics = state.raft_cache.raft.metrics().borrow_watched().clone();
 
             if !state.raft_cache.cache_storage_disk {
                 // If we run an entirely in-memory cache and therefore lose the Raft state
@@ -1204,19 +1209,9 @@ impl Client {
         {
             info!("Shutting down raft sqlite layer");
 
-            for _ in 0..5 {
-                if state
-                    .raft_db
-                    .raft
-                    .metrics()
-                    .borrow_watched()
-                    .current_leader
-                    .is_some()
-                {
-                    break;
-                }
+            if !await_leader_in_metrics(&state.raft_db.raft, Some(LEADER_VOTE_SHUTDOWN_WAIT)).await
+            {
                 info!("Delaying sqlite raft shutdown because of no existing leader");
-                time::sleep(Duration::from_secs(1)).await;
             }
 
             transfer_leadership_before_shutdown(
