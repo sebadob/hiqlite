@@ -67,12 +67,21 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
+    /// The tracing filter of a node.
+    ///
+    /// openraft is pinned to `warn` on every level: it logs each message of an election, each vote
+    /// and each append of a replication stream, so an unreachable peer, which is a normal event with
+    /// the tight default timings, fills a terminal with its own bookkeeping. A node says what it
+    /// does about a peer itself, and openraft keeps its warnings and errors.
+    ///
+    /// `RUST_LOG` fully replaces this filter, so `openraft=info` and `openraft=debug` are one env
+    /// var away for a run where you want to see exactly that.
     pub fn as_str(&self) -> &str {
         match self {
-            LogLevel::Debug => "debug",
-            LogLevel::Info => "info",
-            LogLevel::Warn => "warn",
-            LogLevel::Error => "error",
+            LogLevel::Debug => "debug,openraft=warn",
+            LogLevel::Info => "info,openraft=warn",
+            LogLevel::Warn => "warn,openraft=warn",
+            LogLevel::Error => "error,openraft=warn",
         }
     }
 }

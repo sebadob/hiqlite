@@ -43,6 +43,12 @@ Flags:
 
 `--insecure-cookie` is for local testing only. It issues dashboard cookies without TLS.
 
+`-l / --log-level` applies to everything the node itself logs. `openraft` is pinned to `warn` on
+every level, because it logs the whole bookkeeping of an election, a vote and a replication stream,
+and a single unreachable peer makes that bookkeeping run constantly. `RUST_LOG` replaces the level
+and the pin completely, so `RUST_LOG=openraft=debug` is one env var away when you want to see what
+openraft itself is doing.
+
 ## Run a three-node cluster locally
 
 Three directories, three node ids, one config:

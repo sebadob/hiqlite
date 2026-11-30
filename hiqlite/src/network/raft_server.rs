@@ -323,16 +323,16 @@ pub async fn stream_cache_heartbeat(
     state: AppStateExt,
     ws: upgrade::IncomingUpgrade,
 ) -> Result<impl IntoResponse, Error> {
-    tracing::info!("Incoming heartbeat socket for Cache");
+    debug!("Incoming heartbeat socket for Cache");
 
     #[cfg(feature = "cache")]
     {
         if !state.raft_cache.is_startup_finished.load(Ordering::Relaxed) {
-            warn!("Cache Raft still starting up - rejecting the heartbeat socket");
+            debug!("Cache Raft still starting up - rejecting the heartbeat socket");
             return Err(Error::BadRequest("Raft is still starting up".into()));
         }
         if state.raft_cache.is_raft_stopped.load(Ordering::Relaxed) {
-            warn!("Cache Raft has been stopped - rejecting the heartbeat socket");
+            debug!("Cache Raft has been stopped - rejecting the heartbeat socket");
             return Err(Error::BadRequest("Raft has been stopped".into()));
         }
     }
@@ -351,16 +351,16 @@ pub async fn stream_sqlite_heartbeat(
     state: AppStateExt,
     ws: upgrade::IncomingUpgrade,
 ) -> Result<impl IntoResponse, Error> {
-    tracing::info!("Incoming heartbeat socket for SQLite");
+    debug!("Incoming heartbeat socket for SQLite");
 
     #[cfg(feature = "sqlite")]
     {
         if !state.raft_db.is_startup_finished.load(Ordering::Relaxed) {
-            warn!("Sqlite Raft still starting up - rejecting the heartbeat socket");
+            debug!("Sqlite Raft still starting up - rejecting the heartbeat socket");
             return Err(Error::BadRequest("Raft is still starting up".into()));
         }
         if state.raft_db.is_raft_stopped.load(Ordering::Relaxed) {
-            warn!("Sqlite Raft has been stopped - rejecting the heartbeat socket");
+            debug!("Sqlite Raft has been stopped - rejecting the heartbeat socket");
             return Err(Error::BadRequest("Raft has been stopped".into()));
         }
     }
