@@ -72,6 +72,38 @@ pub(crate) struct AppState {
     pub raft_db: StateRaftDB,
     #[cfg(feature = "cache")]
     pub raft_cache: StateRaftCache,
+    /// True while this node leads the sqlite group.
+    ///
+    /// openraft's `on_leader_change` callbacks of `raft_db` maintain it: `start` on a committed
+    /// vote for this node, `stop` when the leader id moves away from it. That is the same
+    /// condition `RaftMetrics::current_leader == Some(id)` reports, because openraft names a
+    /// leader only for a committed vote. Flags built this way read only the newest vote, so a
+    /// burst of leadership changes that the watch task collapses into one notification leaves
+    /// them correct.
+    ///
+    /// A routing hint, never an authority: the Raft layer checks leadership again on every write
+    /// it accepts, and a stale `true` is answered with a leader redirect.
+    #[cfg(feature = "sqlite")]
+    pub is_leader_db: Arc<AtomicBool>,
+    /// True while this node leads the cache group. See `is_leader_db`.
+    #[cfg(feature = "cache")]
+    pub is_leader_cache: Arc<AtomicBool>,
+    /// openraft keeps its leader watch task alive only while these handles live, so they are
+    /// stored next to the flags they feed and dropped with the state. A dropped handle stops the
+    /// updates silently: the flag keeps its last value.
+    #[cfg(feature = "sqlite")]
+    #[expect(
+        dead_code,
+        reason = "a keep-alive of openraft's watch task, read by nothing on purpose"
+    )]
+    pub(crate) leader_watch_db: openraft::raft::WatchChangeHandle<TypeConfigSqlite>,
+    /// See `leader_watch_db`.
+    #[cfg(feature = "cache")]
+    #[expect(
+        dead_code,
+        reason = "a keep-alive of openraft's watch task, read by nothing on purpose"
+    )]
+    pub(crate) leader_watch_cache: openraft::raft::WatchChangeHandle<TypeConfigCache>,
     pub raft_lock: Arc<Mutex<()>>,
     #[cfg(feature = "s3")]
     pub s3_config: Option<Arc<S3Config>>,
@@ -103,6 +135,64 @@ impl AppState {
     }
 }
 
+impl AppState {
+    /// The "this node leads this group" flag of [`Self::watch_leader`], seeded from the metrics.
+    ///
+    /// openraft's callbacks fire on a change only, never for the state a node starts in, so a
+    /// node that is already the leader here needs its flag set before the first callback.
+    pub(crate) async fn leader_flag<C, SM>(
+        raft: &openraft::Raft<C, SM>,
+        node_id: NodeId,
+    ) -> Arc<AtomicBool>
+    where
+        C: openraft::RaftTypeConfig<NodeId = NodeId>,
+        SM: openraft::storage::RaftStateMachine<C>,
+    {
+        Arc::new(AtomicBool::new(
+            raft.current_leader().await == Some(node_id),
+        ))
+    }
+
+    /// Keep an atomic flag set while this node leads one Raft group, fed by openraft's
+    /// `on_leader_change` callbacks.
+    ///
+    /// openraft calls `start` on a committed vote naming this node and `stop` when the leader id
+    /// moves away from it - the same condition `RaftMetrics::current_leader == Some(id)` reports,
+    /// because it names a leader only for a committed vote. The callbacks read the newest vote
+    /// only, so leadership changes that the watch task collapses into one notification cannot
+    /// leave the flag behind: it is a function of the current vote, not of the path it took.
+    ///
+    /// The returned handle keeps openraft's watch task alive and must be stored for as long as
+    /// the flag has to stay current - openraft ends the task when the handle drops, and the flag
+    /// then quietly keeps its last value. The callbacks only ever store: openraft awaits each
+    /// callback before it delivers the next vote change, and it does the "is this me" comparison
+    /// itself, so the callbacks never look at the node id.
+    pub(crate) fn watch_leader<C, SM>(
+        raft: &openraft::Raft<C, SM>,
+        flag: &Arc<AtomicBool>,
+    ) -> openraft::raft::WatchChangeHandle<C>
+    where
+        C: openraft::RaftTypeConfig<NodeId = NodeId>,
+        SM: openraft::storage::RaftStateMachine<C>,
+    {
+        let start = {
+            let flag = flag.clone();
+            move |_leader_id: C::LeaderId| {
+                let flag = flag.clone();
+                async move { flag.store(true, std::sync::atomic::Ordering::Release) }
+            }
+        };
+        let stop = {
+            let flag = flag.clone();
+            move |_leader_id: C::LeaderId| {
+                let flag = flag.clone();
+                async move { flag.store(false, std::sync::atomic::Ordering::Release) }
+            }
+        };
+        raft.on_leader_change(start, stop)
+    }
+}
+
 #[cfg(any(feature = "backup", feature = "dashboard"))]
 impl AppState {
     #[inline]
@@ -122,9 +212,6 @@ pub struct StateRaftDB {
     pub log_statements: bool,
     pub is_raft_stopped: Arc<AtomicBool>,
     pub is_startup_finished: Arc<AtomicBool>,
-    /// Mirrors openraft's runtime `enable_elect` for this group. openraft only has a setter
-    /// (`Raft::runtime_config().elect()`), so Hiqlite tracks the value it applies here.
-    pub enable_elect: Arc<AtomicBool>,
     /// The last log index this node has to re-apply before it is ready, taken from its own log
     /// store at startup. A single node targets its whole log tail, a cluster node the persisted
     /// `committed` pointer. `None` when the log store has no pointer to give, which is the case
@@ -149,9 +236,6 @@ pub struct StateRaftCache {
     pub tx_dlock: flume::Sender<LockRequest>,
     pub is_raft_stopped: Arc<AtomicBool>,
     pub is_startup_finished: Arc<AtomicBool>,
-    /// Mirrors openraft's runtime `enable_elect` for this group. openraft only has a setter
-    /// (`Raft::runtime_config().elect()`), so Hiqlite tracks the value it applies here.
-    pub enable_elect: Arc<AtomicBool>,
     pub shutdown_handle: Option<hiqlite_wal::ShutdownHandle>,
     /// Where the network layer assembles an incoming snapshot, for the state machine to read.
     pub path_snapshots: String,
@@ -170,20 +254,13 @@ pub struct StateRaftCache {
 impl StateRaftDB {
     /// See [`check_startup_replay`].
     pub(crate) fn check_replay(&self) -> Result<(), crate::Error> {
-        use openraft::type_config::async_runtime::watch::WatchReceiver;
-
         if self
             .startup_replay_done
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             return Ok(());
         }
-        let last_applied = self
-            .raft
-            .metrics()
-            .borrow_watched()
-            .last_applied
-            .map(|id| id.index);
+        let last_applied = self.raft.watch_apply_progress().get().map(|id| id.index);
         check_startup_replay(self.startup_replay_target, last_applied, "sqlite")?;
         self.startup_replay_done
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -281,20 +358,13 @@ impl StateRaftDB {
 impl StateRaftCache {
     /// See [`check_startup_replay`].
     pub(crate) fn check_replay(&self) -> Result<(), crate::Error> {
-        use openraft::type_config::async_runtime::watch::WatchReceiver;
-
         if self
             .startup_replay_done
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             return Ok(());
         }
-        let last_applied = self
-            .raft
-            .metrics()
-            .borrow_watched()
-            .last_applied
-            .map(|id| id.index);
+        let last_applied = self.raft.watch_apply_progress().get().map(|id| id.index);
         check_startup_replay(self.startup_replay_target, last_applied, "cache")?;
         self.startup_replay_done
             .store(true, std::sync::atomic::Ordering::Relaxed);

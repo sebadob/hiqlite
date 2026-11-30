@@ -1,7 +1,9 @@
 use crate::app_state::{AppState, RaftType};
-use crate::helpers::{deserialize, deserialize_serde, serialize};
 #[cfg(any(feature = "sqlite", feature = "cache"))]
-use crate::helpers::{shutdown_transfer_deadline, transfer_leadership_before_shutdown};
+use crate::helpers::{
+    await_leader_in_metrics, shutdown_transfer_deadline, transfer_leadership_before_shutdown,
+};
+use crate::helpers::{deserialize, deserialize_serde, serialize};
 use crate::{Client, Error, NodeId};
 use openraft::Instant;
 use openraft::RaftTypeConfig;
@@ -34,6 +36,13 @@ use std::sync::atomic::Ordering;
 /// "in sync". Followers are normally a bit behind the leader, so we never require an exact index
 /// match - instead callers wait until the gap drops to this bound or below.
 const CLUSTER_SYNC_ALLOWED_DIFF: u64 = 100;
+
+/// How long a shutdown gives a group to finish the leader vote it is already running.
+///
+/// A node that stops while no leader is in place hands its cluster straight into an election, so
+/// the group gets this window to elect before the handover and the shutdown start.
+#[cfg(any(feature = "sqlite", feature = "cache"))]
+const LEADER_VOTE_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 impl Client {
     /// Get cluster metrics for the database Raft.
@@ -218,9 +227,16 @@ impl Client {
     /// Make a node campaign for the leadership of all its Raft groups.
     ///
     /// openraft runs a Pre-Vote round first, so the term is untouched when the node cannot win: a
-    /// live leader holding its lease is refused, and so is a node whose own elections are disabled.
-    /// The campaign is therefore a request a healthy cluster may refuse, and it is safe as a probe.
-    /// A learner is refused, and an embedded client can elect its own node only.
+    /// live leader holding its lease is refused, by the peers that follow it and by the probing
+    /// node itself. The campaign is therefore a request a healthy cluster may refuse, and it is
+    /// safe as a probe. A learner is refused, a node whose own elections are disabled is refused,
+    /// and an embedded client can elect its own node only.
+    ///
+    /// The node with its `election_disable` marker is refused before it probes. openraft gates the
+    /// automatic election with `enable_elect` and lets an explicit campaign past that gate, so a
+    /// campaign in a window where the cluster's leases have lapsed needs only the probing node's own
+    /// vote plus one peer's grant. Switch the node on first with
+    /// [`Self::set_node_election`], and switch it back off after the takeover.
     ///
     /// There is no way to bypass the Pre-Vote. When a leader change must happen, use
     /// [`Self::transfer_leadership`], which asks the node that currently holds the seat to hand it
@@ -228,11 +244,11 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// [`Error::Error`] when an embedded client asks another node to campaign, and the
-    /// [`Error`] of the campaign itself, locally from `openraft` and remotely as
-    /// [`Error::Token`] when the client has no API secret, [`Error::Connect`] when the node
-    /// does not answer, [`Error::Bincode`] for an answer that cannot be deserialized, and the
-    /// [`Error`] the node reports back.
+    /// [`Error::Error`] when an embedded client asks another node to campaign, and when the node's
+    /// own elections are disabled, and the [`Error`] of the campaign itself, locally from
+    /// `openraft` and remotely as [`Error::Token`] when the client has no API secret,
+    /// [`Error::Connect`] when the node does not answer, [`Error::Bincode`] for an answer that
+    /// cannot be deserialized, and the [`Error`] the node reports back.
     pub async fn elect_node(&self, node_id: NodeId) -> Result<ElectionState, Error> {
         if let Some(state) = &self.inner.state {
             if node_id != state.id {
@@ -603,6 +619,41 @@ impl Client {
                 "The cache leader voting process has not finished yet".into(),
             ))
         }
+    }
+
+    /// Whether this node has re-applied the database log it found on its own disk at startup.
+    ///
+    /// While this is `false`, the node is running but its state machine still lags behind its
+    /// own log, and both `/ready` and [`Self::wait_for_cluster_sync`] hold it back. It tells that
+    /// window apart from an unhealthy node without asking any peer. Once `true`, it stays `true`
+    /// until the node restarts.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Error`] for a remote client, because only a node that runs its own Raft knows
+    /// its startup replay progress.
+    #[cfg(feature = "sqlite")]
+    pub fn is_startup_replay_done_db(&self) -> Result<bool, Error> {
+        let state = self.inner.state.as_ref().ok_or_else(|| {
+            Error::Error("Startup replay check works on local clients only".into())
+        })?;
+        Ok(state.raft_db.check_replay().is_ok())
+    }
+
+    /// Whether this node has re-applied the cache log it found on its own disk at startup.
+    ///
+    /// Same as [`Self::is_startup_replay_done_db`], for the cache Raft.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Error`] for a remote client, because only a node that runs its own Raft knows
+    /// its startup replay progress.
+    #[cfg(feature = "cache")]
+    pub fn is_startup_replay_done_cache(&self) -> Result<bool, Error> {
+        let state = self.inner.state.as_ref().ok_or_else(|| {
+            Error::Error("Startup replay check works on local clients only".into())
+        })?;
+        Ok(state.raft_cache.check_replay().is_ok())
     }
 
     /// Wait until the database Raft is healthy.
@@ -1171,16 +1222,12 @@ impl Client {
 
         #[cfg(feature = "cache")]
         {
-            let mut metrics = state.raft_cache.raft.metrics().borrow_watched().clone();
-
-            for _ in 0..5 {
-                if metrics.current_leader.is_some() {
-                    break;
-                }
+            if !await_leader_in_metrics(&state.raft_cache.raft, Some(LEADER_VOTE_SHUTDOWN_WAIT))
+                .await
+            {
                 info!("Delaying cache cluster leave because of no existing leader");
-                time::sleep(Duration::from_secs(1)).await;
-                metrics = state.raft_cache.raft.metrics().borrow_watched().clone();
             }
+            let metrics = state.raft_cache.raft.metrics().borrow_watched().clone();
 
             if !state.raft_cache.cache_storage_disk {
                 // If we run an entirely in-memory cache and therefore lose the Raft state
@@ -1245,19 +1292,9 @@ impl Client {
         {
             info!("Shutting down raft sqlite layer");
 
-            for _ in 0..5 {
-                if state
-                    .raft_db
-                    .raft
-                    .metrics()
-                    .borrow_watched()
-                    .current_leader
-                    .is_some()
-                {
-                    break;
-                }
+            if !await_leader_in_metrics(&state.raft_db.raft, Some(LEADER_VOTE_SHUTDOWN_WAIT)).await
+            {
                 info!("Delaying sqlite raft shutdown because of no existing leader");
-                time::sleep(Duration::from_secs(1)).await;
             }
 
             transfer_leadership_before_shutdown(

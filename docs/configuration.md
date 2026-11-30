@@ -82,12 +82,14 @@ does it: a file at `/run/secrets/hiqlite.toml`, a Kubernetes secret, a systemd c
   `immediate_async` flushes without waiting, `interval_<ms>` flushes on a timer when buffers are
   dirty. Highest throughput is `interval`, highest safety is `immediate`. On a single node, use
   `immediate`: there is no peer to re-sync from.
-- `wal_size` - the write-ahead log size budget, 4 MiB by default. A single log entry has to fit into
+- `wal_size` - the write-ahead log size budget, 8 MiB by default. A single log entry has to fit into
   one WAL file on its own, so this also caps the largest statement a node can accept. Existing files
-  keep their size; a change applies from the next roll-over.
+  keep their size; a change applies from the next roll-over. Size it for the write rate: a node
+  should roll over to a new file no more than every 30 s, and no more than five files should be
+  around at any time.
 - `logs_until_snapshot` - how many log entries accumulate before a snapshot. Higher values give
-  write throughput and cost disk space and slower snapshot creation. Tune it together with
-  `wal_size`.
+  write throughput and cost disk space and slower snapshot creation. Aim at the entries a node
+  writes in about a minute, and tune it together with `wal_size`.
 - `read_pool_size` - the node's local read connections, one per read actor thread. Writes use their
   own single connection, so this only sizes reads. A streaming query takes one of these threads for
   as long as you consume it, so a node runs at most `read_pool_size` streams at once.
@@ -167,13 +169,14 @@ decides when a snapshot is created; `logs_until_snapshot` caps how big the log g
 in `NodeConfig::default_raft_config`, so these numbers are set in code, on the `NodeConfig` you hand
 to `start_node`.
 
-`election_timeout_min` and `election_timeout_max` (1500 ms and 3000 ms) are the two numbers behind a
-leader change. A leader's lease runs for `election_timeout_max` from the last quorum ack of its
-heartbeats, and a node grants a vote only once the lease it relies on has lapsed. A machine loaded
-enough to delay those acks past 3 s therefore changes its leader by itself, with nothing wrong
-beyond the timing - and a node handed a vote it would normally refuse can then take the seat. Raise
-min and max together on shared or busy hardware, keeping the max above the min, which is what
-spreads candidates apart; a higher pair also means a slower takeover when a leader really dies.
+`election_timeout_min` and `election_timeout_max` (250 ms and 500 ms) are the two numbers behind a
+leader change. A node starts an election a random distance inside that window after its last
+successful contact with the leader, so the pair decides how fast a leader that stopped answering is
+replaced, and it is also what a loaded machine can trip: acks delayed past that window change the
+leader by themselves, with nothing wrong beyond the timing - and a node handed a vote it would
+normally refuse can then take the seat. Raise min and max together on shared, busy or far hardware,
+keeping the max above the min, which is what spreads candidates apart; a higher pair also means a
+slower takeover when a leader really dies.
 
 `api_batch_capacity` and `api_batch_linger_ms` decide how writes are collected on the leader. A
 write that arrives while a batch is being built joins it, and the batch goes to the log store in one

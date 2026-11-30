@@ -2,7 +2,8 @@ use crate::app_state::AppState;
 #[cfg(feature = "s3")]
 use crate::helpers::parse_duration;
 use crate::helpers::{
-    atomic_file_switch, set_path_access, sync_file_data, validate_db_backup_snapshot,
+    atomic_file_switch, await_leader_in_metrics, set_path_access, sync_file_data,
+    validate_db_backup_snapshot,
 };
 use crate::store::logs;
 use crate::store::state_machine::sqlite::state_machine::StateMachineSqlite;
@@ -849,8 +850,13 @@ pub async fn restore_backup_finish(
         time::sleep(Duration::from_millis(50)).await;
     }
 
-    while state.raft_db.raft.current_leader().await.is_none() {
-        time::sleep(Duration::from_millis(50)).await;
+    // A restore writes only through the leader of the database group, and the leader check right
+    // below reads that leader from the group's metrics, which is what this wait watches.
+    if !await_leader_in_metrics(&state.raft_db.raft, None).await {
+        error!(
+            "The sqlite Raft group stopped before a leader was elected - the restore stops here"
+        );
+        return;
     }
 
     debug_assert!(

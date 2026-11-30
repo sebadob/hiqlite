@@ -89,6 +89,10 @@ clippy:
 
     # base features, each standalone: sqlite here, cache and external-state-machine below
     cargo clippy --no-default-features --features sqlite,aws_lc_rs
+    # the lib test target on its own per base feature: a test that reaches into a module another
+    # feature gates is invisible to a lib-only clippy, and a default-feature test run never builds
+    # that combination either
+    cargo test -p hiqlite --no-default-features --features sqlite,aws_lc_rs --lib --no-run
 
     cargo clippy --no-default-features --features sqlite,aws_lc_rs,cast_ints
     cargo clippy --no-default-features --features sqlite,aws_lc_rs,cast_ints_unchecked
@@ -101,6 +105,7 @@ clippy:
     cargo clippy --no-default-features --features sqlite,auto-heal,backup,aws_lc_rs
 
     cargo clippy --no-default-features --features cache,aws_lc_rs
+    cargo test -p hiqlite --no-default-features --features cache,aws_lc_rs --lib --no-run
     cargo clippy --no-default-features --features cache,toml,aws_lc_rs
     cargo clippy --no-default-features --features in-memory-snapshots,aws_lc_rs
     cargo clippy --no-default-features --features counters,aws_lc_rs

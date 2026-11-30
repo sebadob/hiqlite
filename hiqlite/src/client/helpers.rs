@@ -244,47 +244,49 @@ impl Client {
     }
 
     /// Check if this instance is the current Raft cluster leader for the database.
+    ///
+    /// An atomic load of a flag openraft updates on every leadership change of the group, so it
+    /// costs no lock and no metrics round trip. It is a routing hint: the Raft layer checks
+    /// leadership again on the write itself, and a stale `true` comes back as a leader redirect.
+    /// A remote client never leads, so it always answers `false`.
     #[cfg(feature = "sqlite")]
-    pub async fn is_leader_db(&self) -> bool {
-        if let Some(state) = &self.inner.state
-            && state.id == self.inner.leader_db.read().await.0
-        {
-            return true;
-        }
-        false
+    #[inline]
+    #[must_use]
+    pub fn is_leader_db(&self) -> bool {
+        self.inner
+            .state
+            .as_ref()
+            .is_some_and(|state| state.is_leader_db.load(Ordering::Acquire))
     }
 
     /// Check if this instance is the current Raft cluster leader for the cache.
+    ///
+    /// See [`Self::is_leader_db`] for what the answer costs and for what it is not.
     #[cfg(feature = "cache")]
-    pub async fn is_leader_cache(&self) -> bool {
-        if let Some(state) = &self.inner.state
-            && state.id == self.inner.leader_cache.read().await.0
-        {
-            return true;
-        }
-        false
+    #[inline]
+    #[must_use]
+    pub fn is_leader_cache(&self) -> bool {
+        self.inner
+            .state
+            .as_ref()
+            .is_some_and(|state| state.is_leader_cache.load(Ordering::Acquire))
     }
 
     #[cfg(feature = "sqlite")]
     #[inline]
-    pub(crate) async fn is_leader_db_with_state(&self) -> Option<&Arc<AppState>> {
-        if let Some(state) = &self.inner.state
-            && state.id == self.inner.leader_db.read().await.0
-        {
-            return Some(state);
-        }
-        None
+    pub(crate) fn is_leader_db_with_state(&self) -> Option<&Arc<AppState>> {
+        let state = self.inner.state.as_ref()?;
+        state.is_leader_db.load(Ordering::Acquire).then_some(state)
     }
 
     #[cfg(feature = "cache")]
     #[inline]
-    pub(crate) async fn is_leader_cache_with_state(&self) -> Option<&Arc<AppState>> {
-        if let Some(state) = &self.inner.state
-            && state.id == self.inner.leader_cache.read().await.0
-        {
-            return Some(state);
-        }
-        None
+    pub(crate) fn is_leader_cache_with_state(&self) -> Option<&Arc<AppState>> {
+        let state = self.inner.state.as_ref()?;
+        state
+            .is_leader_cache
+            .load(Ordering::Acquire)
+            .then_some(state)
     }
 
     #[cfg(not(feature = "dashboard"))]

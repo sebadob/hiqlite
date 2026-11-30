@@ -168,6 +168,7 @@ async fn sqlite_rebuild_after_unclean_stop_is_not_ready_before_replay() {
         .wait_for_cluster_sync_timeout(HEALTHY_WITHIN)
         .await
         .unwrap();
+    assert!(client.is_startup_replay_done_db().unwrap());
     assert_eq!(count(&client).await.unwrap(), ROWS);
     client.shutdown().await.unwrap();
 }
@@ -197,6 +198,16 @@ async fn cache_replay_is_not_ready_before_replay() {
     loop {
         assert!(Instant::now() < deadline, "the node never became ready");
 
+        if client.is_startup_replay_done_cache().unwrap() {
+            let last: Result<Option<i64>, _> =
+                client.get(Cache::One, format!("k{}", ROWS - 1)).await;
+            assert!(
+                matches!(last, Ok(Some(n)) if n == ROWS - 1),
+                "the startup replay was reported done while the last acknowledged key read as \
+                 {last:?}"
+            );
+        }
+
         if http_ready(port).await == Some(200) {
             let last: Result<Option<i64>, _> =
                 client.get(Cache::One, format!("k{}", ROWS - 1)).await;
@@ -204,6 +215,8 @@ async fn cache_replay_is_not_ready_before_replay() {
                 matches!(last, Ok(Some(n)) if n == ROWS - 1),
                 "/ready answered 200 while the last acknowledged key read as {last:?}"
             );
+            // `/ready` waits for the replay, and the result is latched
+            assert!(client.is_startup_replay_done_cache().unwrap());
             break;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;

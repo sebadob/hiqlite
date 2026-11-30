@@ -12,9 +12,10 @@ use tracing::warn;
 
 /// `T::NodeId` MUST be a `u64` for the `LogStore` to work correctly.
 #[derive(Debug)]
-pub struct LogStore<T>
+pub struct LogStore<T, C = crate::codec::WalEntryCodec>
 where
     T: RaftTypeConfig,
+    C: crate::codec::EntryCodec<T> + 'static,
 {
     meta: Arc<RwLock<Metadata>>,
     /// The in-memory `committed` log id, serialized. Written by [`RaftLogStorage::save_committed`]
@@ -34,11 +35,13 @@ where
     readers: Arc<reader::Readers>,
     shutdown: ShutdownHandle,
     _marker: PhantomData<T>,
+    _codec: PhantomData<fn() -> C>,
 }
 
-impl<T> LogStore<T>
+impl<T, C> LogStore<T, C>
 where
     T: RaftTypeConfig,
+    C: crate::codec::EntryCodec<T> + 'static,
 {
     /// Start the `LogStore`
     ///
@@ -102,6 +105,7 @@ where
                 readers,
                 shutdown,
                 _marker: PhantomData,
+                _codec: PhantomData,
             })
         })
         .await??;
@@ -167,23 +171,26 @@ where
         self.shutdown_handle().shutdown().await
     }
 
-    pub(crate) fn spawn_reader(&self) -> LogStoreReader<T> {
+    pub(crate) fn spawn_reader(&self) -> LogStoreReader<T, C> {
         let (tx, closed) = self.readers.spawn(self.meta.clone(), self.wal.clone());
 
         LogStoreReader {
             tx,
             closed,
             _marker: self._marker,
+            _codec: PhantomData,
         }
     }
 }
 
 #[derive(Debug)]
-pub struct LogStoreReader<T>
+pub struct LogStoreReader<T, C = crate::codec::WalEntryCodec>
 where
     T: RaftTypeConfig,
+    C: crate::codec::EntryCodec<T> + 'static,
 {
     pub tx: flume::Sender<reader::Action>,
     pub(crate) closed: flume::Receiver<()>,
     _marker: PhantomData<T>,
+    _codec: PhantomData<fn() -> C>,
 }

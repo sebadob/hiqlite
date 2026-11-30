@@ -53,7 +53,7 @@ pub struct Options {
     /// This config value has probably the biggest impact in very write heavy scenarios. Every
     /// 'logs_until_snapshot' log entries, Hiqlite will trigger a snapshot of the whole DB and purge
     /// old logs.
-    #[clap(short, long, default_value = "10000")]
+    #[clap(short, long, default_value = "1000000")]
     pub logs_until_snapshot: u64,
 }
 
@@ -131,23 +131,31 @@ async fn node_config(nodes: Vec<Node>, options: &Options) -> NodeConfig {
     // on disk is used and the faster a database can be rebuilt, but the more it will have an
     // impact for very high write scenarios, because these snapshots and purging do take time and
     // compute.
-    // By default, Hiqlite triggers a snapshot every 10k logs.
+    // By default, Hiqlite triggers a snapshot every 100k logs.
     let mut raft_config = NodeConfig::default_raft_config(options.logs_until_snapshot);
 
-    // These 3 values have a quite big impact as well.
-    // They decide how quickly a leader switch-over will happen, which means lower downtime in
-    // case of a node crash, but also higher possibility of unnecessary switches because of short
-    // term network issues.
-    // Also, if you are writing a huge amount of data, the Raft may start lagging in the current
-    // implementation if the `heartbeat_interval` is too short. In the next iteration, we will be
-    // able to get rid of this, but this is unstable right now. You may see this especially with
-    // the `bench` example when writing lots of data concurrently.
-    raft_config.heartbeat_interval = 500;
-    raft_config.election_timeout_min = 1500;
-    raft_config.election_timeout_max = 2500;
+    // These 3 values decide how quickly a leader switch-over happens, which is lower downtime on a
+    // node crash and a higher chance of a switch over a short-term network issue. A heartbeat
+    // travels on a socket of its own now, so a heavy write run does not need wider values than the
+    // library defaults, and the `HEARTBEAT_MS`, `ELECTION_MIN_MS` and `ELECTION_MAX_MS` variables
+    // override them for a measurement. openraft uses the heartbeat interval as the timeout of a
+    // single AppendEntries RPC too, and the min must stay above it.
+    if let Ok(value) = std::env::var("HEARTBEAT_MS") {
+        raft_config.heartbeat_interval = value.parse().expect("HEARTBEAT_MS must be a number");
+    }
+    if let Ok(value) = std::env::var("ELECTION_MIN_MS") {
+        raft_config.election_timeout_min = value.parse().expect("ELECTION_MIN_MS must be a number");
+    }
+    if let Ok(value) = std::env::var("ELECTION_MAX_MS") {
+        raft_config.election_timeout_max = value.parse().expect("ELECTION_MAX_MS must be a number");
+    }
 
     // This value may be interesting when you are able to execute high amounts of batched writes.
-    raft_config.max_payload_entries = 128;
+    // `MAX_PAYLOAD_ENTRIES` overrides it for measurements against the append window.
+    raft_config.max_payload_entries = std::env::var("MAX_PAYLOAD_ENTRIES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(128);
 
     let mut config = NodeConfig::from_toml("../../hiqlite.toml", None, None, None)
         .await
@@ -159,18 +167,11 @@ async fn node_config(nodes: Vec<Node>, options: &Options) -> NodeConfig {
     config.data_dir = format!("data/node_{}", 1).into();
     config.log_statements = false;
 
-    if let Some(rps) = options.cache_rps {
-        config.rate_limit_cache = Some(RateLimitConfig {
-            rps,
-            burst: options.cache_burst.unwrap_or(rps),
-        });
-    }
-    if let Some(rps) = options.db_rps {
-        config.rate_limit_db = Some(RateLimitConfig {
-            rps,
-            burst: options.db_burst.unwrap_or(rps),
-        });
-    }
+    // `hiqlite.toml` may carry rate limits, and a benchmark run that asks for none must measure the
+    // machine and not a bucket it never asked for, so the file's limits are dropped here. Only
+    // `--cache-rps` and `--db-rps` can put a limit in, and the run prints what it settled on.
+    config.rate_limit_cache = rate_limit(options.cache_rps, options.cache_burst);
+    config.rate_limit_db = rate_limit(options.db_rps, options.db_burst);
 
     // Hiqlite Caches are (by default) disk-backed. This means they provide the consistency of Raft
     // and can rebuild their in-memory data after a restart and never lose it. With
@@ -186,20 +187,23 @@ async fn node_config(nodes: Vec<Node>, options: &Options) -> NodeConfig {
     //
     config.cache_storage_disk = false;
 
-    // The only reason we set the WAL size to 8MB here is because of the possibly huge transactional
-    // inserts with a high row count and low concurrency. At least for `hiqlite-wal`, the WAL size
-    // should not have any negative impact on performance, as long as you don't go crazy low like
-    // only a few kB. This value basically just needs tuning to each application specifically.
-    // The default value here is `2MB`. If you adjust it, you should do it in combination with
-    // `HQL_LOGS_UNTIL_SNAPSHOT` / `logs_until_snapshot`. Try to aim for having max 3-4 WAL files
-    // around at all times. Exact values cannot be given, since it depends on the size of DB
-    // queries your application uses.
+    // 64 MB keeps a run at the WAL shape the throughput numbers below are measured on: a new WAL
+    // file every 30 s at most, and no more than five of them around at any time. For `hiqlite-wal`
+    // the size itself has no negative impact on performance, as long as it is not crazy low like a
+    // few kB, so tune it together with `HQL_LOGS_UNTIL_SNAPSHOT` / `logs_until_snapshot`, and to
+    // the query size of the application.
     //
     // The only very important thing to note is, that the `wal_size` should be at least 3x your
     // biggest query size. If a query does not fit inside a single WAL, you will get a panic at
     // runtime. Usually, this should never be any issue at all, as long as you're not writing very
     // huge batch queries for instance.
-    config.wal_size = 8 * 1024 * 1024;
+    // `WAL_SIZE_MB` overrides it for measurements (in megabytes).
+    config.wal_size = std::env::var("WAL_SIZE_MB")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(64)
+        * 1024
+        * 1024;
 
     // `hiqlite::LogSync::Immediate` will sync immediately after a chunk of logs to append has
     // been written, but with a huge performance penalty. `hiqlite::LogSync::ImmediateAsync` will
@@ -208,7 +212,14 @@ async fn node_config(nodes: Vec<Node>, options: &Options) -> NodeConfig {
     // However, both `hiqlite::LogSync::Immediate` + `hiqlite::LogSync::ImmediateAsync` will put
     // a lot of stress on your SSD in case of high traffic. The default is to sync every 200ms.
     //
-    config.wal_sync = hiqlite::LogSync::IntervalMillis(200);
+    // `WAL_SYNC_MS` overrides the sync interval in milliseconds for measurements.
+    config.wal_sync = match std::env::var("WAL_SYNC_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        Some(millis) => hiqlite::LogSync::IntervalMillis(millis),
+        None => hiqlite::LogSync::IntervalMillis(200),
+    };
 
     config
 }
@@ -231,28 +242,18 @@ async fn main() -> Result<(), Error> {
     tracing_subscriber::fmt()
         .with_target(true)
         .with_level(true)
-        .with_env_filter(tracing_subscriber::EnvFilter::from("error"))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::builder()
+                .with_default_directive(tracing_subscriber::filter::LevelFilter::ERROR.into())
+                .from_env_lossy(),
+        )
         .init();
 
     if let Args::Remote(opts) = args {
         log(format!("Connecting to remote cluster: {:?}", opts.nodes));
 
-        let rate_limit_cache = if let Some(rps) = opts.cache_rps {
-            Some(RateLimitConfig {
-                rps,
-                burst: opts.cache_burst.unwrap_or(rps),
-            })
-        } else {
-            None
-        };
-        let rate_limit_db = if let Some(rps) = opts.db_rps {
-            Some(RateLimitConfig {
-                rps,
-                burst: opts.db_burst.unwrap_or(rps),
-            })
-        } else {
-            None
-        };
+        let rate_limit_cache = rate_limit(opts.cache_rps, opts.cache_burst);
+        let rate_limit_db = rate_limit(opts.db_rps, opts.db_burst);
 
         let client = Client::remote(
             opts.nodes,
@@ -275,7 +276,7 @@ async fn main() -> Result<(), Error> {
             db_rps: opts.db_rps,
             db_burst: opts.db_burst,
             rows: opts.rows,
-            logs_until_snapshot: 10_000,
+            logs_until_snapshot: 1_000_000,
         };
 
         client.migrate::<Migrations>().await?;
@@ -323,6 +324,14 @@ async fn start_cluster(
     let _ = fs::remove_dir_all("data").await;
 
     let config = node_config(test_nodes(), options).await;
+    // Only worth a line when something is actually limited. An unlimited run prints nothing.
+    if config.rate_limit_cache.is_some() || config.rate_limit_db.is_some() {
+        log(format!(
+            "Rate limits for this run: cache {}, db {}",
+            describe_rate_limit(config.rate_limit_cache.as_ref()),
+            describe_rate_limit(config.rate_limit_db.as_ref()),
+        ));
+    }
     let client_1 = start_node_with_cache::<Cache>(config).await?;
     let mut client_2 = None;
     let mut client_3 = None;
@@ -376,10 +385,50 @@ async fn start_cluster(
 
     log("All Cluster Members online");
 
+    // `METRICS_WATCH=1` prints the Raft metrics of node 1 once per second: leader, last log index,
+    // commit, applied, and the per-follower replication lines. A stall shows as indexes that stop
+    // moving while the load keeps running.
+    if std::env::var("METRICS_WATCH").is_ok_and(|value| value == "1") {
+        let watch = client_1.clone();
+        task::spawn(async move {
+            let mut tick = time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let db = watch.metrics_db().await.unwrap();
+                let cache = watch.metrics_cache().await.unwrap();
+                println!("[db   ] {db}");
+                println!("[cache] {cache}");
+            }
+        });
+    }
+
     Ok((client_1, client_2, client_3))
 }
 
 // this way of logging makes our logs easier to see with all the raft logging enabled
 fn log<S: Display>(s: S) {
     println!("\n\n>>> {s}\n");
+}
+
+/// The rate limit of one layer for this run.
+///
+/// No flag is unlimited, `0` is unlimited, and a number is the limit with its burst defaulting to
+/// that number. The limits of `../../hiqlite.toml` never apply to a run, so a run that sets nothing
+/// measures the machine.
+fn rate_limit(rps: Option<u32>, burst: Option<u32>) -> Option<RateLimitConfig> {
+    match rps {
+        None | Some(0) => None,
+        Some(rps) => Some(RateLimitConfig {
+            rps,
+            burst: burst.unwrap_or(rps),
+        }),
+    }
+}
+
+/// The rate limit of a layer as one readable string, `none` when the layer is unlimited.
+fn describe_rate_limit(limit: Option<&hiqlite::RateLimitConfig>) -> String {
+    match limit {
+        Some(limit) => format!("{} rps, {} burst", limit.rps, limit.burst),
+        None => "none".to_string(),
+    }
 }

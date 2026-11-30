@@ -7,7 +7,6 @@ use crate::store::state_machine::memory::dlock_handler::{
 use crate::store::state_machine::memory::state_machine::{CacheRequest, CacheResponse};
 use crate::{Client, Error};
 use chrono::Utc;
-use std::borrow::Cow;
 use std::ops::Sub;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +18,7 @@ use tracing::{debug, error, warn};
 /// A distributed lock with the feature `dlock`. Releases on drop automatically.
 pub struct Lock {
     id: u64,
-    key: Cow<'static, str>,
+    key: String,
     client: Client,
     cancel: flume::Sender<()>,
     is_locked: Arc<AtomicBool>,
@@ -36,7 +35,7 @@ impl Drop for Lock {
 
         task::spawn(async move {
             if let Err(err) = client
-                .lock_req_retry(CacheRequest::LockRelease((key.clone(), id)), false)
+                .lock_req_retry(CacheRequest::LockRelease((key.clone(), id, None)), false)
                 .await
             {
                 error!(
@@ -66,7 +65,7 @@ impl Lock {
 /// re-granted), after which the lock is gone anyway, so the ticker stops with a warning.
 fn spawn_alive_ticker(
     client: &Client,
-    key: Cow<'static, str>,
+    key: String,
     id: u64,
     is_locked: Arc<AtomicBool>,
 ) -> flume::Sender<()> {
@@ -169,7 +168,7 @@ impl Client {
     /// turn.
     pub async fn lock<K>(&self, key: K) -> Result<Lock, Error>
     where
-        K: Into<Cow<'static, str>>,
+        K: Into<String>,
     {
         self.rate_limit_cache().await?;
 
@@ -187,15 +186,14 @@ impl Client {
                     return Ok(Self::acquired(self, key, id));
                 }
                 LockState::Queued(id) => {
-                    // Wait for our position. The lock may be granted directly while waiting if
-                    // the previous holder's lease expired.
+                    // Wait for our position. The await is answered by whichever node we talk
+                    // to, which may lag behind the log, so its answer only tells us when to
+                    // claim it: the lock is ours only once that claim, written through Raft,
+                    // answers `Locked`.
                     match self.lock_await(key.clone(), id).await? {
-                        LockState::Locked(id) => {
-                            return Ok(Self::acquired(self, key, id));
-                        }
-                        // Released: the handler promoted our ticket. Re-request with the same
-                        // ticket to claim it.
-                        LockState::Released => ticket = Some(id),
+                        // Locked: our ticket was promoted. Released: our ticket left the queue,
+                        // or the key went away. Either way, re-request with the same ticket.
+                        LockState::Locked(_) | LockState::Released => ticket = Some(id),
                         // An `Await` is answered with `Locked` when our ticket is promoted and
                         // with `Released` when the key goes away - a queue position is never
                         // pushed to a waiter.
@@ -214,7 +212,7 @@ impl Client {
     }
 
     /// Build a granted lock and start its heartbeat ticker.
-    fn acquired(client: &Client, key: Cow<'static, str>, id: u64) -> Lock {
+    fn acquired(client: &Client, key: String, id: u64) -> Lock {
         let is_locked = Arc::new(AtomicBool::new(true));
         Lock {
             cancel: spawn_alive_ticker(client, key.clone(), id, is_locked.clone()),
@@ -225,11 +223,7 @@ impl Client {
         }
     }
 
-    pub(crate) async fn lock_await(
-        &self,
-        key: Cow<'static, str>,
-        id: u64,
-    ) -> Result<LockState, Error> {
+    pub(crate) async fn lock_await(&self, key: String, id: u64) -> Result<LockState, Error> {
         if let Some(state) = &self.inner.state {
             let (ack, rx) = oneshot::channel();
             state
@@ -275,7 +269,7 @@ impl Client {
         cache_req: CacheRequest,
         is_remote_await: bool,
     ) -> Result<LockState, Error> {
-        if let Some(state) = self.is_leader_cache_with_state().await {
+        if let Some(state) = self.is_leader_cache_with_state() {
             let res = Self::client_write_local(&state.raft_cache.raft, cache_req).await?;
             let data: CacheResponse = res.data;
             match data {

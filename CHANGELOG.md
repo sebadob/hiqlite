@@ -4,6 +4,20 @@
 
 `openraft` was updated from 0.9 to 0.10 which made quite a few optimizations possible.
 
+`openraft` is pinned to an exact version, `0.10.2`. They ship breaking changes inside patch
+releases, so a floating version moves a build onto a version it was never built against.
+
+An append answer from a peer now names the log id the follower acknowledged, and on a conflict it
+carries the log positions the follower is left with. A leader no longer has to guess where a
+follower's log ends, and a follower whose log went backwards is back in the quorum after fewer
+round trips. That message is not compatible with the `0.10.1` build of this release - do not run
+both builds in one cluster. Nothing you keep on disk changed.
+
+The backup restore's waits, the leader vote at shutdown and the leadership handover read openraft's
+progress watches instead of polling its metrics. A restore takes its snapshot the moment the writes
+behind it are applied, and a shutdown starts its handover the moment a leader vote lands, with no
+polling interval in front of any of them.
+
 Persisted data is unchanged: the WAL logs and WAL metadata, the SQLite state machine's metadata and
 the snapshot files load as they are. Both directions are pinned by tests, so an existing data dir
 can simply be kept.
@@ -23,6 +37,20 @@ increase, and in the worst case it had no effect at all.
 We also dropped `deadpool` and a blocking task spawn for each query to the DB in favor of a custom
 read pool based on channels and actors. Performance was improved by almost 3x in some cases in
 combination with the also improved `query_map*` functions.
+
+A heartbeat travels on a connection of its own per peer and Raft group now, apart from the socket
+that replicates, so replication load can never delay one. That is what lets the Raft timing defaults
+be much tighter than before: `heartbeat_interval` is 100 ms, `election_timeout_min` 250 ms and
+`election_timeout_max` 500 ms. A node starts an election a random distance inside that window after
+its last contact with the leader, which is two and a half to five heartbeats, so a leader that stops
+answering is replaced within about half a second. `wal_size` goes to 8 MiB and
+`logs_until_snapshot` to 100 000. Both were deliberately small while the transport was unstable,
+and both are throughput levers now that it is not.
+
+Every Raft socket message is encoded through bincode-next's derived `Encode` / `Decode` now, which
+is its SIMD path, and not through its serde adapter. openraft 0.10 made the fields of its message
+types public, so each message travels as a data transfer object of ours, and is put back together on
+the receiving side from public fields and public constructors.
 
 ### Breaking
 
@@ -239,6 +267,30 @@ Migration:
 - Code that kept the old `RowOwned` struct around and read it directly reads `Row::Owned` instead.
   The name `RowOwned` belongs to the readable row from now on, never to its bare values.
 
+#### `POST /cluster/election` Refuses A Node That Must Not Lead
+
+`Client::elect_node(node_id)` on a node whose own elections are disabled is an error now, and so is
+the endpoint behind it. The answer names the group that refused and what to do about it: enable the
+node with `set_node_election(node_id, true)`, campaign it, switch it back off.
+
+The `election_disable` marker gated openraft's automatic election only, and openraft lets an explicit
+campaign past that same switch. Without the check on the endpoint, a call carrying the API secret
+could install the leader the cluster is configured to prevent, in any window where the cluster's
+leases have lapsed.
+
+#### `is_leader_db()` and `is_leader_cache()` Do Not Await
+
+`Client::is_leader_db()` and `Client::is_leader_cache()` are plain functions now, so every call site
+loses its `.await`.
+
+The answer comes from a per-group flag that openraft updates on each leadership change of that
+group, so neither a lock nor a metrics round trip stands behind it. On a busy writer the old shape
+was a lock read per statement, right at the start of every local write, transaction and batch.
+
+The flag is a routing hint and never an authority. A write that reaches a cluster whose leadership
+has just moved is still answered by the Raft layer's own leader check, and it comes back as the same
+leader redirect it always did.
+
 ### Changes
 
 #### Pipelined Raft Replication
@@ -354,11 +406,23 @@ log_slow_queries = true
 #### Elections Are Requests, Not Commands
 
 A campaign is openraft's Pre-Vote round and nothing else: the term is untouched when the node cannot
-win, a live leader holding its lease is refused, and a node whose own elections are disabled is
-refused by its own gate. There is no way to bypass that round, and that is deliberate: a campaign
-past the gate needs only its own vote plus one peer's grant to reach a quorum of three, so it can
-install a leader the operator has declared must never lead, and nothing in that cluster moves it off
-the seat afterwards.
+win, and a live leader holding its lease is refused, by the peers that follow it and by the probing
+node itself. `Client::elect_node(node_id)` is that probe, and a healthy cluster answers it with a
+refusal.
+
+What gates a campaign is the lease plus the marker, and the marker is enforced by Hiqlite, not by
+openraft. `enable_elect` gates the automatic side of elections: a marked node never nominates itself
+on its election timer, no matter how long its leader stays unreachable, and a graceful shutdown hands
+the seat to somebody else. openraft gates that timer only, and lets an explicit campaign past the
+same switch, so `POST /cluster/election` now checks the marker itself and refuses a node whose own
+elections are disabled, in every group of that node, before it probes.
+
+That closes a hole that a single API call could open. A campaign needs only the probing node's own
+vote and one peer's grant, which is a quorum of three, and in a window where the cluster's leases
+have lapsed that is enough to install the leader the whole cluster was configured to prevent - a
+geo node that then has to be reached by every commit, with nothing in the cluster moving it off the
+seat. To take the seat on purpose, enable the node first with `set_node_election(node_id, true)`,
+campaign it, and switch it back off.
 
 A leader change that must happen is a graceful one. `Client::transfer_leadership(node_id)` asks the
 node holding the seat to hand it over, `Client::elect_node(node_id)` is the probe a healthy cluster
@@ -761,7 +825,7 @@ one, together with the memory state machine.
 - `PUT`: with `{ "enable_elect": true|false }` changes it for all groups of that node in one call
 - `POST`: makes the node campaign for the leadership of all its groups. openraft runs its Pre-Vote
   round first, so the term is untouched when the node cannot win, and a node whose own elections are
-  disabled is refused by its own gate. A learner is refused on `POST`, it can never win an election.
+  disabled is refused before it probes. A learner is refused on `POST`, it can never win an election.
   A runtime change is in-memory only: a restart applies the node line's marker again, and every
   change is logged.
 
@@ -850,8 +914,33 @@ Up until now, all "documentation" lived either in the readme, or in sources. It 
 and this version starts with adding proper documentation in `docs/`. This is probably not complete
 yet, but a good starting point.
 
+#### Startup Replay State
+
+`Client::is_startup_replay_done_db()` and `Client::is_startup_replay_done_cache()` tell whether
+this node has re-applied the log it found on its own disk at startup. A node that is still
+replaying is running but not ready yet, which an app can now tell apart from an unhealthy node
+without matching an error message. The answer comes from the node itself, never from a peer, and it
+stays `true` once reached. A remote client answers `Error::Error`, because only a node that runs its
+own Raft knows its replay progress.
+
 ### Bugfix
 
+- A Raft append bigger than one WebSocket message was refused by the peer and the stall it caused
+  was invisible.
+- A leader lost its leadership under heavy write traffic while its replication was healthy. A
+  heartbeat is the request a follower's election timer waits for, and it shares the connection that
+  replicates a leader's entries, so a heartbeat that is delayed behind fat appends reads as a leader
+  that stopped talking: the follower calls an election, and writes come back as a forward to a
+  leader that is not there. Heartbeats travel on a connection of their own per peer and Raft group
+  now, apart from replication, so replication load cannot delay one.
+- A response frame that fails to decode left its request unanswered inside the reorder buffer, and
+  every answer behind it waits there on a connection that nobody reconnects. Such a frame drops its
+  connection now, which is what the reader did before the pipelined transport.
+- A heartbeat socket queues its requests while its peer is unreachable. openraft stops waiting for a
+  heartbeat at its own interval, so the queue is drained between reconnect attempts and its callers
+  get their transport errors there instead of a burst of stale requests after the reconnect. The
+  socket also gives up on an answer that never arrives, at the same interval openraft itself waits
+  at, and it never sleeps between attempts for less than 10 ms.
 - `/ready` answered `400 Bad Request` while a node was replaying its log, while it had no leader
   yet, while it was not a member of a healthy group, and while it was shutting down. All four are
   "not usable right now, ask again later", which is `503`, and `docs/operations.md` has always said
@@ -886,6 +975,18 @@ yet, but a good starting point.
   itself: only a statement that modifies the database goes through the Raft. A `PRAGMA` that sets a
   value, transaction control, `ATTACH`, `DETACH` and multiple statements are rejected with a
   `400 Bad Request`. Read connections are opened read-only, so a write never bypassed the Raft.
+- A distributed lock could have two holders. Each node promoted the next waiter on its own once a
+  holder's lease ran out by its own clock, and a client on an embedded node took the `Locked`
+  answer of its local node as the grant. A follower that lagged behind the log, or was cut off from
+  the leader, did not see the holder's heartbeats, handed the lock to its own waiter while the
+  leader still had the original holder, and kept that diverged state after it caught up. Lock
+  state now changes only by applying the Raft log: the leader expires a dead holder by writing its
+  release through Raft, and a waiter always claims the lock through Raft before it gets it. A lock
+  that was waited for costs one more Raft write now. The leader's expiry carries the lease
+  generation it saw and is ignored when a heartbeat or claim renewed the lease in between.
+- A `lock()` call that was cancelled while it waited for its turn killed the lock handler of that
+  node, after which every lock call on it failed or hung. A receiver that went away is ignored now;
+  a grant it did not see expires with its lease.
 
 ## v0.16.0
 

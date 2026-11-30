@@ -71,7 +71,7 @@ pub struct PathLockFile(pub String);
 
 // The variant order is part of the raft log format and must stay stable and
 // feature-independent (see `CacheRequest` for details).
-#[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub enum QueryWrite {
     Execute(Query),
     ExecuteReturning(Query),
@@ -89,7 +89,7 @@ impl fmt::Display for QueryWrite {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
 pub struct Query {
     #[bincode(with_serde)]
     pub sql: Cow<'static, str>,
@@ -1574,29 +1574,53 @@ mod bincode_compat_native_simd {
 /// data dirs can't be kept and a data migration is needed. The vote and snapshot goldens pin the
 /// current shape after the accepted wire break of 0.10 (`VoteRequest` gained
 /// `leadership_transfer_from`), which is what stops 0.9 and 0.10 nodes from talking to each other.
+/// The append answer is pinned on its error half only. openraft gives that answer as a result with
+/// no serialization of its own, so its bytes are ours, and they moved again with 0.10.2, when the
+/// answer started carrying the acknowledged log id and the follower's conflict hint.
 #[cfg(test)]
 mod raft_wire_goldens {
-    use super::{Query, QueryWrite, TypeConfigSqlite};
+    use super::{Params, Query, QueryWrite, TypeConfigSqlite};
     use crate::Node;
+    use crate::dto::{
+        DtoAppendEntriesRequest, DtoAppendEntriesResponse, DtoEntry, DtoEntryView, DtoLeaderId,
+        DtoLogId, DtoMembership, DtoRaftError, DtoSnapshotMeta, DtoSnapshotResponse,
+        DtoStoredMembership, DtoStreamingError, DtoTransferLeaderError, DtoTransferLeaderRequest,
+        DtoVote, DtoVoteRequest, DtoVoteResponse,
+    };
     use crate::migration::Migration;
-    use crate::network::raft_server::{RaftStreamRequest, SnapshotWireRequest};
-    use crate::network::{TypeConfigWire, WireSnapshotMeta, WireVote};
+    use crate::network::raft_server::{
+        RaftStreamRequest, RaftStreamResponsePayload, SnapshotWireRequest,
+    };
     use crate::store::state_machine::sqlite::param::Param;
     use std::borrow::Cow;
     use std::collections::BTreeMap;
 
-    use openraft::impls::leader_id_adv::LeaderId;
-    use openraft::raft::{AppendEntriesRequest, VoteRequest};
-    use openraft::type_config::alias::{
-        EntryOf, EntryPayloadOf, LogIdOf, MembershipOf, SnapshotMetaOf, StoredMembershipOf, VoteOf,
+    use bincode_next::{Decode, Encode};
+
+    use openraft::RPCTypes;
+    use openraft::StorageError;
+    use openraft::entry::EntryPayload;
+    use openraft::errors::ErrorSource;
+    use openraft::errors::NetworkError;
+    use openraft::errors::Timeout;
+    use openraft::errors::{
+        ClientWriteError, Fatal, ForwardReason, ForwardToLeader, LinearizableReadError, RaftError,
+        ReplicationClosed, StreamingError, Unreachable,
     };
+    use openraft::impls::leader_id_adv::LeaderId;
+    use openraft::raft::{
+        AppendEntriesRequest, AppendError, AppendResult, ConflictHint, SnapshotResponse,
+        TransferLeaderError, TransferLeaderRequest, VoteRequest, VoteResponse,
+    };
+    use openraft::type_config::alias::{EntryOf, EntryPayloadOf, LogIdOf, MembershipOf, VoteOf};
+    use openraft::type_config::alias::{SnapshotMetaOf, StoredMembershipOf};
 
     // Pinned golden references (see module docs). Regenerate with:
     //   cargo test -p hiqlite --offline --lib raft_wire_goldens::dump_wire_goldens -- --nocapture
     const GOLDEN_APPEND_DB: &str = "AAAAAAcAAAAAAAAABQAAAAAAAAABAAAAAAAAAAEBBAAAAAAAAAAAAAAAAAAAAAoAAAAAAAAACQAAAAAAAAAFAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAABQAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAQAAAAAAAAArAAAAAAAAAElOU0VSVCBJTlRPIHQgKGEsIGIsIGMpIFZBTFVFUyAoPzEsID8yLCA/MykHAAAAAAAAAAAAAAABAAAA/////////38CAAAAAAAAAAAA+L8DAAAACgAAAAAAAAB0ZXh0IHBhcmFtBAAAAAQAAAAAAAAAAAECAwUAAAACAAAAAAAAAAMAAAAAAAAABgAAAAEAAAAAAAAAAwAAAAAAAABjb2wFAAAAAAAAAAEAAAAAAAAAAgAAAAAAAAABAAAAAQAAACsAAAAAAAAASU5TRVJUIElOVE8gdCAoYSwgYiwgYykgVkFMVUVTICg/MSwgPzIsID8zKQcAAAAAAAAAAAAAAAEAAAD/////////fwIAAAAAAAAAAAD4vwMAAAAKAAAAAAAAAHRleHQgcGFyYW0EAAAABAAAAAAAAAAAAQIDBQAAAAIAAAAAAAAAAwAAAAAAAAAGAAAAAQAAAAAAAAADAAAAAAAAAGNvbAUAAAAAAAAAAQAAAAAAAAADAAAAAAAAAAEAAAACAAAAAgAAAAAAAAArAAAAAAAAAElOU0VSVCBJTlRPIHQgKGEsIGIsIGMpIFZBTFVFUyAoPzEsID8yLCA/MykHAAAAAAAAAAAAAAABAAAA/////////38CAAAAAAAAAAAA+L8DAAAACgAAAAAAAAB0ZXh0IHBhcmFtBAAAAAQAAAAAAAAAAAECAwUAAAACAAAAAAAAAAMAAAAAAAAABgAAAAEAAAAAAAAAAwAAAAAAAABjb2wrAAAAAAAAAElOU0VSVCBJTlRPIHQgKGEsIGIsIGMpIFZBTFVFUyAoPzEsID8yLCA/MykHAAAAAAAAAAAAAAABAAAA/////////38CAAAAAAAAAAAA+L8DAAAACgAAAAAAAAB0ZXh0IHBhcmFtBAAAAAQAAAAAAAAAAAECAwUAAAACAAAAAAAAAAMAAAAAAAAABgAAAAEAAAAAAAAAAwAAAAAAAABjb2wFAAAAAAAAAAEAAAAAAAAABAAAAAAAAAABAAAAAwAAABcAAAAAAAAAQkVHSU47IFNFTEVDVCAxOyBDT01NSVQFAAAAAAAAAAEAAAAAAAAABQAAAAAAAAABAAAABAAAAAEAAAAAAAAAAQAAAAgAAAAAAAAAY3JlYXRlX3QCAAAAAAAAAGFiGgAAAAAAAABDUkVBVEUgVEFCTEUgdCAoYSBJTlRFR0VSKQUAAAAAAAAAAQAAAAAAAAAGAAAAAAAAAAEAAAAFAAAAAQAAAAAAAAAAAAAAAAAAAAUAAAAAAAAAAQAAAAAAAAAHAAAAAAAAAAEAAAAGAAAABQAAAAAAAAABAAAAAAAAAGMAAAAAAAAAAgAAAAEAAAAAAAAAAgAAAAAAAAABAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAABAAAAAAAAAAEAAAAAAAAADgAAAAAAAAAxMjcuMC4wLjE6MzA4MQ4AAAAAAAAAMTI3LjAuMC4xOjMwODACAAAAAAAAAAIAAAAAAAAADgAAAAAAAAAxMjcuMC4wLjE6NDA4MQ4AAAAAAAAAMTI3LjAuMC4xOjQwODABBQAAAAAAAAABAAAAAAAAAAkAAAAAAAAA";
     const GOLDEN_VOTE_DB: &str =
         "AQAAAAgAAAAAAAAAAwAAAAAAAAACAAAAAAAAAAABAgAAAAAAAAABAAAAAAAAAAUAAAAAAAAAAA==";
-    const GOLDEN_SNAPSHOT_DB: &str = "AgAAAAkAAAAAAAAABgAAAAAAAAABAAAAAAAAAAABBgAAAAAAAAABAAAAAAAAACoAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGwAAAAAAAABzbmFwc2hvdC1wYXlsb2FkLTAxMjM0NTY3ODkBAQ==";
+    const GOLDEN_SNAPSHOT_DB: &str = "AgAAAAkAAAAAAAAABgAAAAAAAAABAAAAAAAAAAABBgAAAAAAAAABAAAAAAAAACoAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABsAAAAAAAAAc25hcHNob3QtcGF5bG9hZC0wMTIzNDU2Nzg5AQE=";
 
     /// Minimal RFC 4648 standard-alphabet base64 encoder (with padding). No external dep.
     fn b64_encode(data: &[u8]) -> String {
@@ -1666,7 +1690,12 @@ mod raft_wire_goldens {
 
     /// The exact wire envelope for `AppendDB`, with entries carrying *every* [`QueryWrite`] variant
     /// plus the Blank and Membership [`EntryPayload`] variants, so one golden pins the whole tree.
-    fn build_append_db() -> RaftStreamRequest {
+    /// The append request of a peer, as openraft builds it and as it travels on the socket.
+    fn build_append_db() -> (
+        AppendEntriesRequest<TypeConfigSqlite>,
+        DtoAppendEntriesRequest<QueryWrite, DtoMembership>,
+    ) {
+        // Every payload a write can carry, so the golden covers each variant of the app data.
         let q = sample_query();
         let m = sample_migration();
         let data_variants = vec![
@@ -1680,7 +1709,6 @@ mod raft_wire_goldens {
         ];
 
         let mut entries: Vec<EntryOf<TypeConfigSqlite>> = vec![];
-        // EntryPayload::Blank
         entries.push(EntryOf::<TypeConfigSqlite> {
             log_id: LogIdOf::<TypeConfigSqlite> {
                 leader_id: LeaderId {
@@ -1691,7 +1719,6 @@ mod raft_wire_goldens {
             },
             payload: EntryPayloadOf::<TypeConfigSqlite>::Blank,
         });
-        // EntryPayload::Normal carrying every QueryWrite variant.
         for (i, qw) in data_variants.into_iter().enumerate() {
             entries.push(EntryOf::<TypeConfigSqlite> {
                 log_id: LogIdOf::<TypeConfigSqlite> {
@@ -1704,7 +1731,7 @@ mod raft_wire_goldens {
                 payload: EntryPayloadOf::<TypeConfigSqlite>::Normal(qw),
             });
         }
-        // EntryPayload::Membership (exercises the Membership/Node serialization layout).
+        // A membership entry exercises the node list and the joint configs of a real membership.
         let mut nodes = BTreeMap::new();
         nodes.insert(
             1u64,
@@ -1738,161 +1765,931 @@ mod raft_wire_goldens {
             payload: EntryPayloadOf::<TypeConfigSqlite>::Membership(membership),
         });
 
-        RaftStreamRequest::AppendDB((
-            7usize,
-            AppendEntriesRequest::<TypeConfigSqlite> {
-                vote: VoteOf::<TypeConfigSqlite> {
-                    leader_id: LeaderId {
-                        term: 5u64,
-                        node_id: 1u64,
-                    },
-                    committed: true,
-                },
-                prev_log_id: Some(LogIdOf::<TypeConfigSqlite> {
-                    leader_id: LeaderId {
-                        term: 4u64,
-                        node_id: 0u64,
-                    },
-                    index: 10u64,
-                }),
-                entries,
-                leader_commit: Some(LogIdOf::<TypeConfigSqlite> {
-                    leader_id: LeaderId {
-                        term: 5u64,
-                        node_id: 1u64,
-                    },
-                    index: 9u64,
-                }),
-            },
-        ))
-    }
-
-    fn build_vote_db() -> RaftStreamRequest {
-        RaftStreamRequest::VoteDB((
-            8usize,
-            VoteRequest::<TypeConfigSqlite> {
-                vote: VoteOf::<TypeConfigSqlite> {
-                    leader_id: LeaderId {
-                        term: 3u64,
-                        node_id: 2u64,
-                    },
-                    committed: false,
-                },
-                last_log_id: Some(LogIdOf::<TypeConfigSqlite> {
-                    leader_id: LeaderId {
-                        term: 2u64,
-                        node_id: 1u64,
-                    },
-                    index: 5u64,
-                }),
-                leadership_transfer_from: None,
-            },
-        ))
-    }
-
-    fn build_snapshot_db() -> RaftStreamRequest {
-        RaftStreamRequest::SnapshotDB(SnapshotWireRequest {
-            request_id: 9usize,
-            vote: WireVote {
+        let raft = AppendEntriesRequest::<TypeConfigSqlite> {
+            vote: VoteOf::<TypeConfigSqlite> {
                 leader_id: LeaderId {
-                    term: 6u64,
+                    term: 5u64,
                     node_id: 1u64,
+                },
+                committed: true,
+            },
+            prev_log_id: Some(LogIdOf::<TypeConfigSqlite> {
+                leader_id: LeaderId {
+                    term: 4u64,
+                    node_id: 0u64,
+                },
+                index: 10u64,
+            }),
+            entries,
+            leader_commit: Some(LogIdOf::<TypeConfigSqlite> {
+                leader_id: LeaderId {
+                    term: 5u64,
+                    node_id: 1u64,
+                },
+                index: 9u64,
+            }),
+        };
+        let socket = DtoAppendEntriesRequest::from(raft.clone());
+        (raft, socket)
+    }
+
+    /// The vote request of a peer, in both shapes.
+    fn build_vote_db() -> (VoteRequest<TypeConfigSqlite>, DtoVoteRequest) {
+        let raft = VoteRequest::<TypeConfigSqlite> {
+            vote: VoteOf::<TypeConfigSqlite> {
+                leader_id: LeaderId {
+                    term: 3u64,
+                    node_id: 2u64,
                 },
                 committed: false,
             },
-            meta: WireSnapshotMeta {
-                last_log_id: Some(LogIdOf::<TypeConfigWire> {
-                    leader_id: LeaderId {
-                        term: 6u64,
-                        node_id: 1u64,
+            last_log_id: Some(LogIdOf::<TypeConfigSqlite> {
+                leader_id: LeaderId {
+                    term: 2u64,
+                    node_id: 1u64,
+                },
+                index: 5u64,
+            }),
+            leadership_transfer_from: None,
+        };
+        let socket = DtoVoteRequest::from(raft.clone());
+        (raft, socket)
+    }
+
+    /// A snapshot chunk, which is a type of ours on both sides of the socket.
+    fn build_snapshot_db() -> SnapshotWireRequest {
+        SnapshotWireRequest {
+            request_id: 9usize,
+            vote: DtoVote {
+                leader_id: DtoLeaderId {
+                    term: 6,
+                    node_id: 1,
+                },
+                committed: false,
+            },
+            meta: DtoSnapshotMeta {
+                last_log_id: Some(DtoLogId {
+                    leader_id: DtoLeaderId {
+                        term: 6,
+                        node_id: 1,
                     },
-                    index: 42u64,
+                    index: 42,
                 }),
-                last_membership: StoredMembershipOf::<TypeConfigWire>::new(
-                    None,
-                    MembershipOf::<TypeConfigWire>::new(
-                        vec![std::collections::BTreeSet::new()],
-                        BTreeMap::<u64, Node>::new(),
-                    )
-                    .unwrap(),
-                ),
+                last_membership: DtoStoredMembership {
+                    log_id: None,
+                    membership: DtoMembership {
+                        configs: vec![std::collections::BTreeSet::new()],
+                        nodes: BTreeMap::new(),
+                    },
+                },
             },
             data: b"snapshot-payload-0123456789".to_vec(),
             first: true,
             last: true,
-        })
+        }
     }
 
-    /// Shared assertions for one wire variant (see module docs).
-    fn assert_golden<T>(payload: &T, golden: &str, label: &str)
+    /// A request exactly as it travels on the socket: the id of the request and its payload.
+    fn wire_append(
+        request: DtoAppendEntriesRequest<QueryWrite, DtoMembership>,
+    ) -> RaftStreamRequest {
+        RaftStreamRequest::AppendDB((7usize, request))
+    }
+
+    /// A vote request exactly as it travels on the socket.
+    fn wire_vote(request: DtoVoteRequest) -> RaftStreamRequest {
+        RaftStreamRequest::VoteDB((8usize, request))
+    }
+
+    /// The socket bytes of one request, and the checks that make them trustworthy.
+    fn assert_wire<T>(socket: &T, golden: &str, label: &str)
     where
-        T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug,
+        T: Encode + Decode<()> + PartialEq + std::fmt::Debug,
     {
-        // The exact bytes on the wire today (helpers::serialize == bincode2 serde, legacy()).
-        let b2 = bincode::serde::encode_to_vec(payload, bincode::config::legacy()).unwrap();
-
-        // 1. Golden pin: catches any openraft struct-layout change across versions.
+        // 1. Golden pin: catches any layout change in our own wire types and in the mirrors.
+        let bytes = bincode_next::encode_to_vec(socket, bincode_next::config::legacy()).unwrap();
         assert_eq!(
-            b64_encode(&b2),
+            b64_encode(&bytes),
             golden,
-            "{label}: wire bytes differ from the pinned golden — did the openraft layout change?"
+            "{label}: socket bytes differ from the pinned golden"
         );
 
-        // 2. Codec 1:1 on the real wire type: bincode-next serde must emit identical bytes.
-        let bn =
-            bincode_next::serde::encode_to_vec(payload, bincode_next::config::legacy()).unwrap();
-        assert_eq!(
-            b2, bn,
-            "{label}: bincode-next serde wire bytes != bincode2 serde wire bytes"
-        );
-
-        // 3. Cross-decode: read the production bytes with bincode-next serde; re-encoding must
-        //    round-trip to the same bytes (bincode is injective).
-        let (dec, n) =
-            bincode_next::serde::decode_from_slice::<T, _>(&b2, bincode_next::config::legacy())
+        // 2. Round trip through the derived codec, with the consumed length checked so a trailing
+        //    byte can never hide.
+        let (decoded, n) =
+            bincode_next::decode_from_slice::<T, _>(&bytes, bincode_next::config::legacy())
                 .unwrap();
+        assert_eq!(n, bytes.len(), "{label}: consumed length mismatch");
+        assert_eq!(&decoded, socket, "{label}: round trip changed the value");
         assert_eq!(
-            n,
-            b2.len(),
-            "{label}: bincode-next serde consumed-length mismatch"
-        );
-        assert_eq!(
-            bincode::serde::encode_to_vec(&dec, bincode::config::legacy()).unwrap(),
-            b2,
-            "{label}: cross-decoded value re-encodes differently"
+            bincode_next::encode_to_vec(&decoded, bincode_next::config::legacy()).unwrap(),
+            bytes,
+            "{label}: re-encode differs"
         );
     }
 
     #[test]
     fn golden_append_db() {
-        assert_golden(&build_append_db(), GOLDEN_APPEND_DB, "AppendDB");
+        let (raft, socket) = build_append_db();
+        let request = wire_append(socket.clone());
+        assert_wire(&request, GOLDEN_APPEND_DB, "AppendDB");
+        // The mirror is lossless both ways: openraft's request goes to the socket shape and the
+        // socket shape comes back to openraft's, and the second trip over the mirror changes
+        // nothing. openraft's request has no equality of its own, so the check runs on the socket
+        // side, which is the side that crosses the wire.
+        assert_eq!(
+            DtoAppendEntriesRequest::from(
+                AppendEntriesRequest::<TypeConfigSqlite>::try_from(socket.clone())
+                    .expect("a mirrored request converts back")
+            ),
+            socket,
+            "AppendDB: the socket mirror is not stable across a round trip"
+        );
+        assert_eq!(
+            DtoAppendEntriesRequest::from(raft),
+            socket,
+            "AppendDB: the mirror of openraft's request differs"
+        );
     }
 
     #[test]
     fn golden_vote_db() {
-        assert_golden(&build_vote_db(), GOLDEN_VOTE_DB, "VoteDB");
+        let (raft, socket) = build_vote_db();
+        let request = wire_vote(socket.clone());
+        assert_wire(&request, GOLDEN_VOTE_DB, "VoteDB");
+        assert_eq!(
+            DtoVoteRequest::from(VoteRequest::<TypeConfigSqlite>::from(socket.clone())),
+            socket,
+            "VoteDB: the socket mirror is not stable across a round trip"
+        );
+        assert_eq!(
+            DtoVoteRequest::from(raft),
+            socket,
+            "VoteDB: the mirror of openraft's request differs"
+        );
     }
 
     #[test]
     fn golden_snapshot_db() {
-        assert_golden(&build_snapshot_db(), GOLDEN_SNAPSHOT_DB, "SnapshotDB");
+        let request = RaftStreamRequest::SnapshotDB(build_snapshot_db());
+        assert_wire(&request, GOLDEN_SNAPSHOT_DB, "SnapshotDB");
     }
 
-    /// Prints the base64 of each wire variant's production-encoded bytes so they can be pasted into
-    /// the `GOLDEN_*` constants above. Run with `--nocapture`.
+    /// The socket shape is openraft's own shape, so the bytes a node puts on the wire are the
+    /// bytes a node built without this change puts on the wire. This is the check that keeps the
+    /// move to the derived encoder from being a wire break for the messages it covers.
     #[test]
-    fn dump_wire_goldens() {
-        for (name, p) in [
-            ("GOLDEN_APPEND_DB", build_append_db()),
-            ("GOLDEN_VOTE_DB", build_vote_db()),
-            ("GOLDEN_SNAPSHOT_DB", build_snapshot_db()),
-        ] {
-            let b2 = bincode::serde::encode_to_vec(&p, bincode::config::legacy()).unwrap();
-            eprintln!(
-                "\n=== {name} ({} bytes) ===\nconst {name}: &str = \"{}\";",
-                b2.len(),
-                b64_encode(&b2)
+    fn dto_bytes_match_the_openraft_layout() {
+        // Requests: the same message as openraft's types through the codec of before, and as our
+        // socket types through the derived encoder.
+        let (append_entries, append) = build_append_db();
+        // The log entries a WAL file stores: openraft's entry through the codec of before, our DTO
+        // through the derived encoder. The WAL writes one of these per log index.
+        for entry in &append_entries.entries {
+            assert_eq!(
+                codec_of_before(entry),
+                dto_bytes(&DtoEntry::from(entry.clone())),
+                "WAL entry: the DTO layout differs from the openraft layout"
+            );
+            // The WAL codec writes through the borrowed view, so its bytes are pinned to the very
+            // same layout, a membership payload included.
+            assert_eq!(
+                codec_of_before(entry),
+                dto_bytes(&DtoEntryView::from(entry)),
+                "WAL entry: the borrowed view differs from the openraft layout"
             );
         }
+        let (vote_request, vote) = build_vote_db();
+        let handover = TransferLeaderRequest::<TypeConfigSqlite>::new(
+            vote_fixture(),
+            3u64,
+            Some(log_id_fixture()),
+        );
+        let requests: Vec<(&str, OldRequest, RaftStreamRequest)> = vec![
+            (
+                "AppendDB",
+                OldRequest::Append((7usize, append_entries)),
+                wire_append(append),
+            ),
+            (
+                "VoteDB",
+                OldRequest::Vote((8usize, vote_request)),
+                wire_vote(vote),
+            ),
+            (
+                "TransferLeaderDB",
+                OldRequest::TransferLeader((9usize, handover.clone())),
+                RaftStreamRequest::TransferLeaderDB((
+                    9usize,
+                    DtoTransferLeaderRequest::from(handover),
+                )),
+            ),
+        ];
+        for (label, raft, socket) in requests {
+            assert_eq!(
+                codec_of_before(&raft),
+                dto_bytes(&socket),
+                "{label}: the DTO layout differs from the openraft layout"
+            );
+        }
+
+        // The membership a `/cluster/membership` answer carries. That answer goes out on the serde
+        // adapter today, for the JSON a client can ask for, and the DTO of the same value has the
+        // same bytes, which is what keeps a move of it a codec change and not a wire change.
+        let membership = membership_fixture();
+        assert_eq!(
+            codec_of_before(&membership),
+            dto_bytes(&DtoMembership::from(membership.clone())),
+            "Membership: the DTO layout differs from the openraft layout"
+        );
+
+        // Answers: every shape one can take, including each half of the `Result`.
+        let log_id = LogIdOf::<TypeConfigSqlite> {
+            leader_id: LeaderId {
+                term: 4u64,
+                node_id: 1u64,
+            },
+            index: 10u64,
+        };
+        let vote = VoteOf::<TypeConfigSqlite> {
+            leader_id: LeaderId {
+                term: 5u64,
+                node_id: 1u64,
+            },
+            committed: true,
+        };
+        let stopped = RaftError::<TypeConfigSqlite>::Fatal(Fatal::Stopped);
+        let cases: Vec<(&str, OldAnswer, RaftStreamResponsePayload)> = vec![
+            // The append answer is compared on its error half: the accepted half has no openraft
+            // type to encode, and `Result`'s error slot is the same bytes whatever the ok slot
+            // would hold.
+            (
+                "AppendDB fatal",
+                OldAnswer::AppendDB(Err(stopped.clone())),
+                RaftStreamResponsePayload::AppendDB(Err(DtoRaftError(stopped.clone()))),
+            ),
+            (
+                "AppendDB storage",
+                OldAnswer::AppendDB(Err(RaftError::<TypeConfigSqlite>::Fatal(
+                    Fatal::StorageError(storage_error("disk full")),
+                ))),
+                RaftStreamResponsePayload::AppendDB(Err(DtoRaftError(RaftError::Fatal(
+                    Fatal::StorageError(storage_error("disk full")),
+                )))),
+            ),
+            (
+                "VoteDB granted",
+                OldAnswer::VoteDB(Ok(VoteResponse::new(vote, Some(log_id), true))),
+                RaftStreamResponsePayload::VoteDB(Ok(DtoVoteResponse::from(VoteResponse::<
+                    TypeConfigSqlite,
+                >::new(
+                    vote,
+                    Some(log_id),
+                    true,
+                )))),
+            ),
+            (
+                "VoteDB refused",
+                OldAnswer::VoteDB(Ok(VoteResponse::new(vote, None, false))),
+                RaftStreamResponsePayload::VoteDB(Ok(DtoVoteResponse::from(VoteResponse::<
+                    TypeConfigSqlite,
+                >::new(
+                    vote, None, false
+                )))),
+            ),
+            (
+                "VoteDB panicked",
+                OldAnswer::VoteDB(Err(RaftError::<TypeConfigSqlite>::Fatal(Fatal::Panicked))),
+                RaftStreamResponsePayload::VoteDB(Err(DtoRaftError(RaftError::Fatal(
+                    Fatal::Panicked,
+                )))),
+            ),
+            (
+                "SnapshotDB ack",
+                OldAnswer::SnapshotDB(Ok(SnapshotResponse::new(vote))),
+                RaftStreamResponsePayload::SnapshotDB(Ok(DtoSnapshotResponse::from(
+                    SnapshotResponse::<TypeConfigSqlite>::new(vote),
+                ))),
+            ),
+            (
+                "SnapshotDB unreachable",
+                OldAnswer::SnapshotDB(Err(StreamingError::Unreachable(Unreachable::from_string(
+                    "peer is down",
+                )))),
+                RaftStreamResponsePayload::SnapshotDB(Err(DtoStreamingError(
+                    StreamingError::Unreachable(Unreachable::from_string("peer is down")),
+                ))),
+            ),
+            (
+                "SnapshotDB closed",
+                OldAnswer::SnapshotDB(Err(StreamingError::Closed(ReplicationClosed::new(
+                    "cancelled",
+                )))),
+                RaftStreamResponsePayload::SnapshotDB(Err(DtoStreamingError(
+                    StreamingError::Closed(ReplicationClosed::new("cancelled")),
+                ))),
+            ),
+            (
+                "TransferLeaderDB accepted",
+                OldAnswer::TransferLeaderDB(Ok(Ok(()))),
+                RaftStreamResponsePayload::TransferLeaderDB(Ok(Ok(()))),
+            ),
+            (
+                "TransferLeaderDB refused",
+                OldAnswer::TransferLeaderDB(Ok(Err(
+                    TransferLeaderError::<TypeConfigSqlite>::VoteChanged {
+                        expected: vote,
+                        actual: vote,
+                    },
+                ))),
+                RaftStreamResponsePayload::TransferLeaderDB(Ok(Err(DtoTransferLeaderError(
+                    TransferLeaderError::<TypeConfigSqlite>::VoteChanged {
+                        expected: vote,
+                        actual: vote,
+                    },
+                )))),
+            ),
+            (
+                "TransferLeaderDB fatal",
+                OldAnswer::TransferLeaderDB(Err(stopped.clone())),
+                RaftStreamResponsePayload::TransferLeaderDB(Err(DtoRaftError(stopped))),
+            ),
+        ];
+        for (label, raft, socket) in cases {
+            assert_eq!(
+                codec_of_before(&raft),
+                dto_bytes(&socket),
+                "{label}: the DTO layout differs from the openraft layout"
+            );
+        }
+    }
+
+    /// The requests as openraft's own types, in the shape the message had on the socket: openraft's
+    /// types are what a node without this change puts on the wire.
+    /// The request enum of before, with the variant slots in the order the production enum has
+    /// them. The snapshot slot is a placeholder: that is the one shape whose bytes changed on
+    /// purpose, and `golden_snapshot_db` pins it.
+    #[derive(serde::Serialize)]
+    enum OldRequest {
+        Append((usize, AppendEntriesRequest<TypeConfigSqlite>)),
+        Vote((usize, VoteRequest<TypeConfigSqlite>)),
+        Snapshot(()),
+        TransferLeader((usize, TransferLeaderRequest<TypeConfigSqlite>)),
+    }
+
+    /// The answers as openraft's own types, in the shape the message had on the socket. The append
+    /// answer's ok half is `()` because openraft has no serializable type for it; only the error
+    /// half of that answer is compared.
+    #[derive(serde::Serialize)]
+    enum OldAnswer {
+        AppendDB(Result<(), RaftError<TypeConfigSqlite>>),
+        VoteDB(Result<VoteResponse<TypeConfigSqlite>, RaftError<TypeConfigSqlite>>),
+        SnapshotDB(Result<SnapshotResponse<TypeConfigSqlite>, StreamingError<TypeConfigSqlite>>),
+        TransferLeaderDB(
+            Result<Result<(), TransferLeaderError<TypeConfigSqlite>>, RaftError<TypeConfigSqlite>>,
+        ),
+    }
+
+    /// Every answer an `AppendEntries` can come back with: the two acknowledgements, a conflict with
+    /// and without the follower's hint, and a higher vote.
+    fn append_answer_fixtures(
+        log_id: LogIdOf<TypeConfigSqlite>,
+        vote: VoteOf<TypeConfigSqlite>,
+    ) -> Vec<AppendResult<TypeConfigSqlite>> {
+        let mut later = log_id;
+        later.index += 1;
+        let hint = ConflictHint::new(vec![log_id, later]);
+
+        vec![
+            Ok(Some(log_id)),
+            Ok(None),
+            Err(AppendError::Conflict { log_id, hint: None }),
+            Err(AppendError::Conflict {
+                log_id,
+                hint: Some(hint),
+            }),
+            Err(AppendError::HigherVote(vote)),
+        ]
+    }
+
+    /// A membership with a joint config and two nodes, the shape a `/cluster/membership` answer
+    /// carries.
+    fn membership_fixture() -> MembershipOf<TypeConfigSqlite> {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            1u64,
+            Node {
+                id: 1,
+                addr_raft: "127.0.0.1:3081".into(),
+                addr_api: "127.0.0.1:3080".into(),
+            },
+        );
+        nodes.insert(
+            2u64,
+            Node {
+                id: 2,
+                addr_raft: "127.0.0.1:4081".into(),
+                addr_api: "127.0.0.1:4080".into(),
+            },
+        );
+        MembershipOf::<TypeConfigSqlite>::new(
+            vec![std::collections::BTreeSet::from_iter([1u64, 2u64])],
+            nodes,
+        )
+        .expect("a membership that names every node")
+    }
+
+    /// A storage error with a source a test can build.
+    fn storage_error(msg: &str) -> StorageError<TypeConfigSqlite> {
+        StorageError::write(
+            <TypeConfigSqlite as openraft::RaftTypeConfig>::ErrorSource::from_string(msg),
+        )
+    }
+
+    /// The bytes the codec of before wrote for a message: openraft's own types through the serde
+    /// adapter, shaped the way the production message was shaped.
+    /// A log id a fixture can hand around.
+    fn log_id_fixture() -> LogIdOf<TypeConfigSqlite> {
+        LogIdOf::<TypeConfigSqlite> {
+            leader_id: LeaderId {
+                term: 4u64,
+                node_id: 1u64,
+            },
+            index: 10u64,
+        }
+    }
+
+    /// A committed vote a fixture can hand around.
+    fn vote_fixture() -> VoteOf<TypeConfigSqlite> {
+        VoteOf::<TypeConfigSqlite> {
+            leader_id: LeaderId {
+                term: 5u64,
+                node_id: 1u64,
+            },
+            committed: true,
+        }
+    }
+
+    /// Encode with the disk codec, decode with the native one, and the other way round, on the real
+    /// types and not on a mirror of them.
+    ///
+    /// The WAL logs and the `_metadata` row are written with the serde adapter of bincode 2, the
+    /// crate the format was built with. A type those files carry is only safe to keep if the derived
+    /// decoder reads those exact bytes into the same value, and if what the derived encoder writes
+    /// is the same format the serde adapter writes.
+    fn assert_disk_bytes_decode_natively<T>(value: &T)
+    where
+        T: serde::Serialize
+            + serde::de::DeserializeOwned
+            + Encode
+            + Decode<()>
+            + PartialEq
+            + std::fmt::Debug,
+    {
+        let disk = bincode::serde::encode_to_vec(value, bincode::config::legacy())
+            .expect("the disk encode");
+        let native: T =
+            crate::helpers::deserialize(&disk).expect("the native decode of disk bytes");
+        assert_eq!(
+            native, *value,
+            "the native decoder read other values from the disk format"
+        );
+
+        let native_bytes = crate::helpers::serialize(value).expect("the native encode");
+        assert_eq!(
+            native_bytes, disk,
+            "the native encode is not the disk format"
+        );
+
+        let back: T = crate::helpers::deserialize_serde(&native_bytes)
+            .expect("the serde decode of native bytes");
+        assert_eq!(
+            back, *value,
+            "the serde decoder read the native bytes wrongly"
+        );
+    }
+
+    #[test]
+    fn disk_bytes_decode_into_the_native_types() {
+        // Every shape a log entry of the database group can be, with the queries, params and
+        // migrations inside it.
+        let (append_entries, _) = build_append_db();
+        let mut cases = Vec::new();
+        for entry in append_entries.entries {
+            if let EntryPayload::Normal(write) = entry.payload {
+                cases.push(write);
+            }
+        }
+        cases.extend([
+            QueryWrite::Batch("select 1".into()),
+            QueryWrite::Migration(vec![Migration {
+                id: 1,
+                name: "init".into(),
+                hash: "abcd".into(),
+                content: "create table t (a)".into(),
+            }]),
+            QueryWrite::Transaction(vec![Query {
+                sql: "update t set a = ?".into(),
+                params: vec![
+                    Param::Null,
+                    Param::Integer(-7),
+                    Param::Real(1.5),
+                    Param::Text("text".into()),
+                    Param::Blob(vec![1, 2, 3]),
+                    Param::StmtOutputIndexed(0, 1),
+                    Param::StmtOutputNamed(0, "a".into()),
+                ],
+            }]),
+            QueryWrite::Backup((1, -2)),
+            QueryWrite::RTT,
+        ]);
+        for case in &cases {
+            assert_disk_bytes_decode_natively(case);
+        }
+
+        // The cache group carries its own log payload, with the bridges of `Cow` leaves. Its
+        // module only exists with the `cache` feature, so the whole block is gated with it and the
+        // sqlite-only build compiles its tests too.
+        #[cfg(feature = "cache")]
+        {
+            use crate::store::state_machine::memory::state_machine::CacheRequest;
+            let cases = vec![
+                CacheRequest::Get {
+                    cache: "cache".into(),
+                    key: "key".into(),
+                },
+                CacheRequest::Put {
+                    cache: "cache".into(),
+                    key: "key".into(),
+                    value: vec![4, 5, 6],
+                    expires: Some(99),
+                },
+                CacheRequest::GetRemove {
+                    cache: "cache".into(),
+                    key: "key".into(),
+                },
+                CacheRequest::Delete {
+                    cache: "cache".into(),
+                    key: "key".into(),
+                },
+                CacheRequest::Clear {
+                    cache: "cache".into(),
+                },
+                CacheRequest::ClearAll,
+                CacheRequest::Notify((7, vec![8, 9])),
+                CacheRequest::Lock(("cache".into(), Some(3))),
+                CacheRequest::LockAlive(("cache".into(), 3)),
+            ];
+            for case in &cases {
+                assert_disk_bytes_decode_natively(case);
+            }
+        }
+    }
+
+    /// Encode, decode and encode again on the serde adapter, which is the format openraft's own
+    /// types travel in: the metrics answer, the error half of an answer and the persisted files.
+    ///
+    /// This is the proof that the serde feature we keep is a round trip and not a one-way print.
+    /// A value that comes back changed, or that encodes to other bytes the second time, means the
+    /// format we persist and the format a peer answers in are not stable.
+    fn assert_serde_round_trip<T>(value: &T)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let config = bincode_next::config::legacy();
+        let bytes = bincode_next::serde::encode_to_vec(value, config).expect("a serde encode");
+        let read: T = bincode_next::serde::decode_from_slice(bytes.as_slice(), config)
+            .expect("a serde decode")
+            .0;
+        assert_eq!(read, *value, "the serde round trip changed the value");
+        assert_eq!(
+            bincode_next::serde::encode_to_vec(&read, config).expect("a serde re-encode"),
+            bytes,
+            "the serde re-encode differs from the first encode"
+        );
+    }
+
+    /// Encode, decode and encode again on the derived codecs, the format the sockets carry.
+    fn assert_dto_round_trip<T>(value: &T)
+    where
+        T: Encode + Decode<()> + PartialEq + std::fmt::Debug,
+    {
+        let config = bincode_next::config::legacy();
+        let bytes = bincode_next::encode_to_vec(value, config).expect("a DTO encode");
+        let (read, consumed) = bincode_next::decode_from_slice::<T, _>(bytes.as_slice(), config)
+            .expect("a DTO decode");
+        assert_eq!(consumed, bytes.len(), "the DTO decode left bytes unread");
+        assert_eq!(read, *value, "the DTO round trip changed the value");
+        assert_eq!(
+            bincode_next::encode_to_vec(&read, config).expect("a DTO re-encode"),
+            bytes,
+            "the DTO re-encode differs from the first encode"
+        );
+    }
+
+    #[test]
+    fn openraft_types_round_trip_on_their_serde_format() {
+        let log_id = log_id_fixture();
+        assert_serde_round_trip(&log_id);
+
+        let vote = vote_fixture();
+        assert_serde_round_trip(&vote);
+
+        let membership = membership_fixture();
+        assert_serde_round_trip(&membership);
+
+        let stored = StoredMembershipOf::<TypeConfigSqlite>::new(Some(log_id), membership.clone());
+        assert_serde_round_trip(&stored);
+
+        let meta = SnapshotMetaOf::<TypeConfigSqlite> {
+            last_log_id: Some(log_id),
+            last_membership: stored,
+        };
+        assert_serde_round_trip(&meta);
+
+        // The request that replicates a write has no `PartialEq` in openraft, so its shape is
+        // pinned by the byte comparison above and by the DTO round trip, not here.
+        let (vote_request, _) = build_vote_db();
+        assert_serde_round_trip(&vote_request);
+
+        let response = VoteResponse::<TypeConfigSqlite>::new(vote, Some(log_id), true);
+        assert_serde_round_trip(&response);
+
+        let response = SnapshotResponse::<TypeConfigSqlite>::new(vote);
+        assert_serde_round_trip(&response);
+
+        let handover = TransferLeaderRequest::<TypeConfigSqlite>::new(vote, 3u64, Some(log_id));
+        assert_serde_round_trip(&handover);
+
+        // The socket answers carry `RaftError` with an uninhabitable API half, so the only value
+        // in it is a fatal. The API answers of a client box the rich API errors next to it.
+        for fatal in [
+            Fatal::Stopped,
+            Fatal::Panicked,
+            Fatal::StorageError(storage_error("disk full")),
+        ] {
+            assert_serde_round_trip(&fatal);
+            assert_serde_round_trip(&RaftError::<TypeConfigSqlite>::Fatal(fatal));
+        }
+
+        assert_serde_round_trip(&storage_error("write failed"));
+        assert_serde_round_trip(&Unreachable::<TypeConfigSqlite>::from_string("peer gone"));
+        assert_serde_round_trip(&timeout_fixture());
+        assert_serde_round_trip(&NetworkError::<TypeConfigSqlite>::from_string("reset"));
+        assert_serde_round_trip(&ReplicationClosed::new("leader stepped down"));
+
+        let forward = forward_fixture();
+        assert_serde_round_trip(&forward);
+        assert_serde_round_trip(&ClientWriteError::ForwardToLeader(forward.clone()));
+        assert_serde_round_trip(&ClientWriteError::LogEntryDiscarded(forward.clone()));
+        assert_serde_round_trip(&RaftError::<
+            TypeConfigSqlite,
+            ClientWriteError<TypeConfigSqlite>,
+        >::APIError(ClientWriteError::ForwardToLeader(
+            forward.clone(),
+        )));
+        // `LinearizableReadError` has no `PartialEq` in openraft, so its shape is covered by the
+        // `PartialEq` half of the answer types above and by the socket bytes.
+
+        for error in [
+            StreamingError::<TypeConfigSqlite>::Closed(ReplicationClosed::new("leader gone")),
+            StreamingError::StorageError(storage_error("disk full")),
+            StreamingError::Timeout(timeout_fixture()),
+            StreamingError::Unreachable(Unreachable::from_string("peer gone")),
+            StreamingError::Network(NetworkError::from_string("connection reset")),
+        ] {
+            assert_serde_round_trip(&error);
+        }
+
+        for error in [
+            TransferLeaderError::<TypeConfigSqlite>::VoteChanged {
+                expected: vote,
+                actual: vote_fixture(),
+            },
+            TransferLeaderError::<TypeConfigSqlite>::LogNotFlushed {
+                expected: Some(log_id),
+                actual: None,
+            },
+        ] {
+            assert_serde_round_trip(&error);
+        }
+    }
+
+    #[test]
+    fn dto_types_round_trip_on_the_derived_format() {
+        let log_id = log_id_fixture();
+        assert_dto_round_trip(&DtoLogId::from(log_id));
+        assert_dto_round_trip(&DtoLeaderId::from(log_id.leader_id));
+
+        let vote = vote_fixture();
+        assert_dto_round_trip(&DtoVote::from(vote));
+
+        let membership = membership_fixture();
+        assert_dto_round_trip(&DtoMembership::from(membership.clone()));
+
+        let stored = StoredMembershipOf::<TypeConfigSqlite>::new(Some(log_id), membership.clone());
+        assert_dto_round_trip(&DtoStoredMembership::from(stored.clone()));
+        assert_dto_round_trip(&DtoSnapshotMeta::from(SnapshotMetaOf::<TypeConfigSqlite> {
+            last_log_id: Some(log_id),
+            last_membership: stored,
+        }));
+
+        let (_, append) = build_append_db();
+        assert_dto_round_trip(&append);
+
+        let (_, vote_request) = build_vote_db();
+        assert_dto_round_trip(&vote_request);
+
+        for answer in append_answer_fixtures(log_id, vote) {
+            assert_dto_round_trip(&DtoAppendEntriesResponse::from(answer));
+        }
+        assert_dto_round_trip(&DtoVoteResponse::from(
+            VoteResponse::<TypeConfigSqlite>::new(vote, Some(log_id), true),
+        ));
+        assert_dto_round_trip(&DtoSnapshotResponse::from(SnapshotResponse::<
+            TypeConfigSqlite,
+        >::new(vote)));
+        assert_dto_round_trip(&DtoTransferLeaderRequest::from(TransferLeaderRequest::<
+            TypeConfigSqlite,
+        >::new(
+            vote, 3u64, Some(log_id)
+        )));
+
+        // The serde leaves ride inside the derived encoding, so their round trip is the leaf
+        // bridge being proven, not openraft's serde impls alone.
+        for error in [
+            RaftError::<TypeConfigSqlite>::Fatal(Fatal::Stopped),
+            RaftError::Fatal(Fatal::Panicked),
+            RaftError::Fatal(Fatal::StorageError(storage_error("disk full"))),
+        ] {
+            assert_dto_round_trip(&DtoRaftError(error));
+        }
+        for error in [
+            StreamingError::<TypeConfigSqlite>::Closed(ReplicationClosed::new("leader gone")),
+            StreamingError::StorageError(storage_error("disk full")),
+            StreamingError::Timeout(timeout_fixture()),
+            StreamingError::Unreachable(Unreachable::from_string("peer gone")),
+            StreamingError::Network(NetworkError::from_string("connection reset")),
+        ] {
+            assert_dto_round_trip(&DtoStreamingError(error));
+        }
+        assert_dto_round_trip(&DtoTransferLeaderError(TransferLeaderError::<
+            TypeConfigSqlite,
+        >::LogNotFlushed {
+            expected: Some(log_id),
+            actual: Some(log_id),
+        }));
+        assert_dto_round_trip(&DtoTransferLeaderError(TransferLeaderError::<
+            TypeConfigSqlite,
+        >::VoteChanged {
+            expected: vote,
+            actual: vote_fixture(),
+        }));
+    }
+
+    /// A timeout a fixture can hand around, with the shape a peer reports on a socket.
+    fn timeout_fixture() -> Timeout<TypeConfigSqlite> {
+        Timeout {
+            action: RPCTypes::Vote,
+            id: 1,
+            target: 3,
+            timeout: std::time::Duration::from_millis(10),
+        }
+    }
+
+    /// A forward-to-leader answer with the leader it names.
+    fn forward_fixture() -> ForwardToLeader<TypeConfigSqlite> {
+        ForwardToLeader {
+            leader_id: Some(1),
+            leader_node: Some(Node {
+                id: 1,
+                addr_raft: "127.0.0.1:3081".into(),
+                addr_api: "127.0.0.1:3080".into(),
+            }),
+            reason: ForwardReason::default(),
+        }
+    }
+
+    /// Assert that a value survives a full trip through the DTO and back, from both sides.
+    ///
+    /// A field openraft adds to a type shows up in the trip that starts on the openraft side,
+    /// because the DTO has nowhere to put it. A field it renames does not compile at all.
+    fn assert_round_trip<Open, Wire>(raft: Open, dto: Wire)
+    where
+        Open: Clone + PartialEq + std::fmt::Debug + From<Wire>,
+        Wire: Clone + PartialEq + std::fmt::Debug + From<Open>,
+    {
+        let via_dto = Open::from(dto.clone());
+        assert_eq!(raft, via_dto, "openraft - DTO - openraft");
+        let via_raft = Wire::from(via_dto.clone());
+        assert_eq!(dto, via_raft, "DTO - openraft - DTO");
+    }
+
+    /// The same trip for the shapes whose inbound side is a `TryFrom`: a complete membership
+    /// converts, and the trip proves the validation lets a real one through.
+    fn assert_try_round_trip<Open, Wire>(raft: Open, dto: Wire)
+    where
+        Open: Clone + PartialEq + std::fmt::Debug + TryFrom<Wire>,
+        Open::Error: std::fmt::Debug,
+        Wire: Clone + PartialEq + std::fmt::Debug + From<Open>,
+    {
+        let via_dto = Open::try_from(dto.clone())
+            .expect("a membership built from openraft's own converts back");
+        assert_eq!(raft, via_dto, "openraft - DTO - openraft");
+        let via_raft = Wire::from(via_dto.clone());
+        assert_eq!(dto, via_raft, "DTO - openraft - DTO");
+    }
+
+    #[test]
+    fn dto_conversions_round_trip_in_both_directions() {
+        let log_id = log_id_fixture();
+        assert_round_trip(log_id, DtoLogId::from(log_id));
+
+        let vote = vote_fixture();
+        assert_round_trip(vote, DtoVote::from(vote));
+
+        let membership = membership_fixture();
+        assert_try_round_trip(membership.clone(), DtoMembership::from(membership.clone()));
+
+        let stored = StoredMembershipOf::<TypeConfigSqlite>::new(
+            Some(log_id),
+            DtoMembership::from(membership.clone())
+                .try_into()
+                .expect("a complete membership converts"),
+        );
+        assert_try_round_trip(stored.clone(), DtoStoredMembership::from(stored.clone()));
+
+        let meta = SnapshotMetaOf::<TypeConfigSqlite> {
+            last_log_id: Some(log_id),
+            last_membership: stored,
+        };
+        assert_try_round_trip(meta.clone(), DtoSnapshotMeta::from(meta));
+
+        // A heartbeat, a write and a membership change are the three shapes an entry takes. The
+        // openraft request has no `PartialEq`, so the trip is taken from the DTO side.
+        let (_, append) = build_append_db();
+        let back = DtoAppendEntriesRequest::<QueryWrite, DtoMembership>::from(
+            AppendEntriesRequest::<TypeConfigSqlite>::try_from(append.clone())
+                .expect("a mirrored append converts back"),
+        );
+        assert_eq!(
+            back, append,
+            "the DTO trip through openraft changed the message"
+        );
+
+        let (vote_request, vote_request_dto) = build_vote_db();
+        assert_round_trip(vote_request, vote_request_dto);
+
+        for answer in append_answer_fixtures(log_id, vote) {
+            assert_round_trip(
+                answer.clone(),
+                DtoAppendEntriesResponse::from(answer.clone()),
+            );
+        }
+
+        for granted in [true, false] {
+            let response = VoteResponse::<TypeConfigSqlite>::new(vote, Some(log_id), granted);
+            assert_round_trip(response.clone(), DtoVoteResponse::from(response.clone()));
+        }
+
+        let response = SnapshotResponse::<TypeConfigSqlite>::new(vote);
+        assert_round_trip(response.clone(), DtoSnapshotResponse::from(response));
+
+        let handover = TransferLeaderRequest::<TypeConfigSqlite>::new(vote, 3u64, Some(log_id));
+        assert_round_trip(handover.clone(), DtoTransferLeaderRequest::from(handover));
+    }
+
+    fn codec_of_before<T: serde::Serialize>(payload: &T) -> Vec<u8> {
+        bincode::serde::encode_to_vec(payload, bincode::config::legacy()).unwrap()
+    }
+
+    /// The bytes the wire carries today: our own types through the derived encoder.
+    fn dto_bytes<T: Encode>(payload: &T) -> Vec<u8> {
+        bincode_next::encode_to_vec(payload, bincode_next::config::legacy()).unwrap()
+    }
+
+    /// Prints the base64 of each wire variant's socket bytes so they can be pasted into the
+    /// `GOLDEN_*` constants above. Run with `--nocapture`.
+    #[test]
+    fn dump_wire_goldens() {
+        let (name, p) = ("GOLDEN_APPEND_DB", wire_append(build_append_db().1));
+        eprintln!("\n=== {name} ===\nconst {name}: &str = \"{}\";", dump(&p));
+        let (name, p) = ("GOLDEN_VOTE_DB", wire_vote(build_vote_db().1));
+        eprintln!("\n=== {name} ===\nconst {name}: &str = \"{}\";", dump(&p));
+        let (name, p) = (
+            "GOLDEN_SNAPSHOT_DB",
+            RaftStreamRequest::SnapshotDB(build_snapshot_db()),
+        );
+        eprintln!("\n=== {name} ===\nconst {name}: &str = \"{}\";", dump(&p));
+    }
+
+    /// The base64 of one wire value's socket bytes.
+    fn dump<T>(p: &T) -> String
+    where
+        T: Encode,
+    {
+        let bytes = bincode_next::encode_to_vec(p, bincode_next::config::legacy()).unwrap();
+        eprint!("({} bytes) ", bytes.len());
+        b64_encode(&bytes)
     }
 }

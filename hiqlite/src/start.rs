@@ -118,6 +118,21 @@ where
 
     let (api_server_alive, servers_closed) = flume::bounded(0);
     let raft_server_alive = api_server_alive.clone();
+
+    // openraft calls `start` on a committed vote naming this node and `stop` when the leader id
+    // moves away from it, which is exactly what `RaftMetrics::current_leader == Some(id)` reports,
+    // because openraft names a leader only for a committed vote. The flags turn the client's
+    // "am I the leader" check into an atomic load, and they are seeded from the metrics here
+    // because the callbacks fire on changes only, never for the state a node starts in.
+    #[cfg(feature = "sqlite")]
+    let is_leader_db = AppState::leader_flag(&raft_db.raft, node_config.node_id).await;
+    #[cfg(feature = "sqlite")]
+    let leader_watch_db = AppState::watch_leader(&raft_db.raft, &is_leader_db);
+    #[cfg(feature = "cache")]
+    let is_leader_cache = AppState::leader_flag(&raft_cache.raft, node_config.node_id).await;
+    #[cfg(feature = "cache")]
+    let leader_watch_cache = AppState::watch_leader(&raft_cache.raft, &is_leader_cache);
+
     let state = Arc::new(AppState {
         app_start: Utc::now(),
         is_shutting_down: AtomicBool::new(false),
@@ -134,6 +149,14 @@ where
         raft_db,
         #[cfg(feature = "cache")]
         raft_cache,
+        #[cfg(feature = "sqlite")]
+        is_leader_db,
+        #[cfg(feature = "cache")]
+        is_leader_cache,
+        #[cfg(feature = "sqlite")]
+        leader_watch_db,
+        #[cfg(feature = "cache")]
+        leader_watch_cache,
         raft_lock: Arc::new(Mutex::new(())),
         secret_api: node_config.secret_api,
         secret_metrics: node_config.secret_metrics,
@@ -169,7 +192,15 @@ where
     let router_internal = Router::new()
         // .route("/stream", get(raft_server_split::stream))
         .route("/stream/sqlite", get(raft_server::stream_sqlite))
+        .route(
+            "/stream/sqlite/heartbeat",
+            get(raft_server::stream_sqlite_heartbeat),
+        )
         .route("/stream/cache", get(raft_server::stream_cache))
+        .route(
+            "/stream/cache/heartbeat",
+            get(raft_server::stream_cache_heartbeat),
+        )
         .route("/health", get(api::health))
         .route("/ping", get(api::ping))
         .route("/version", get(api::get_version))

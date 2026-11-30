@@ -1,6 +1,7 @@
 #![allow(unused)]
 
 use crate::app_state::{AppState, RaftType};
+use crate::dto::DtoEntryCodec;
 use crate::network::NetworkStreaming;
 use crate::{CacheVariants, Error, NodeConfig, NodeId, RaftConfig, init};
 use hiqlite_wal::LogSync;
@@ -83,15 +84,14 @@ pub(crate) async fn start_raft_db(
     // We always want to start stopped and set to `false` as soon as we found out,
     // that we are not pristine node and need cleanup.
     let is_raft_stopped = Arc::new(AtomicBool::new(true));
-    // The runtime mirror of openraft's `enable_elect`, seeded from our config value.
-    let enable_elect = Arc::new(AtomicBool::new(raft_config.enable_elect));
 
-    let mut log_store = hiqlite_wal::LogStore::<TypeConfigSqlite>::start(
-        logs::logs_dir_db(&node_config.data_dir),
-        node_config.wal_sync,
-        node_config.wal_size,
-    )
-    .await?;
+    let mut log_store =
+        hiqlite_wal::LogStore::<TypeConfigSqlite, DtoEntryCodec<TypeConfigSqlite>>::start(
+            logs::logs_dir_db(&node_config.data_dir),
+            node_config.wal_sync,
+            node_config.wal_size,
+        )
+        .await?;
     let startup_replay_target =
         startup_replay_target(&mut log_store, node_config.nodes.len() == 1).await?;
     let state_machine_store = StateMachineSqlite::new(
@@ -153,7 +153,6 @@ pub(crate) async fn start_raft_db(
         log_statements: node_config.log_statements,
         is_raft_stopped,
         is_startup_finished,
-        enable_elect,
         startup_replay_target,
         startup_replay_done: AtomicBool::new(false),
         #[cfg(feature = "backup")]
@@ -202,8 +201,6 @@ where
     // that we are not pristine node and need cleanup.
     let is_raft_stopped = Arc::new(AtomicBool::new(true));
     let is_startup_finished = Arc::new(AtomicBool::new(false));
-    // The runtime mirror of openraft's `enable_elect`, seeded from our config value.
-    let enable_elect = Arc::new(AtomicBool::new(raft_config.enable_elect));
 
     drop_index_based_cache_data(&node_config.data_dir).await?;
 
@@ -238,12 +235,13 @@ where
     // the shared `Arc` Raft config is used here as-is.
 
     let (raft, shutdown_handle, startup_replay_target) = if node_config.cache_storage_disk {
-        let mut log_store = hiqlite_wal::LogStore::<TypeConfigCache>::start(
-            logs::logs_dir_cache(&node_config.data_dir),
-            node_config.wal_sync,
-            node_config.wal_size,
-        )
-        .await?;
+        let mut log_store =
+            hiqlite_wal::LogStore::<TypeConfigCache, DtoEntryCodec<TypeConfigCache>>::start(
+                logs::logs_dir_cache(&node_config.data_dir),
+                node_config.wal_sync,
+                node_config.wal_size,
+            )
+            .await?;
         let startup_replay_target =
             startup_replay_target(&mut log_store, node_config.nodes.len() == 1).await?;
         let shutdown_handle = log_store.shutdown_handle();
@@ -274,6 +272,13 @@ where
 
     init::init_pristine_node_1_cache(&raft, node_config).await?;
 
+    #[cfg(feature = "dlock")]
+    crate::store::state_machine::memory::dlock_handler::spawn_expiry(
+        raft.clone(),
+        node_config.node_id,
+        tx_dlock.clone(),
+    );
+
     Ok(StateRaftCache {
         raft,
         tx_caches,
@@ -285,7 +290,6 @@ where
         tx_dlock,
         is_raft_stopped,
         is_startup_finished,
-        enable_elect,
         shutdown_handle,
         path_snapshots,
         startup_replay_target,
