@@ -898,6 +898,16 @@ stops the node instead of a log line and a normal boot: an `s3:` source on a bui
 feature, and a value without the `s3:` or `file:` prefix. Restoring from a backup is a deliberate
 act, and a disaster-recovery request that gets quietly ignored is the worst way to find that out.
 
+#### `Client::snapshot_db()`
+
+`Client::snapshot_db()` builds a snapshot of the database Raft and purges the logs it covers, so
+that the log does not start at ID 1 anymore. A node that joins later then always receives the
+snapshot instead of replaying the log from ID 1. Hiqlite already does the same on its own after a
+backup restore and after a Raft state reset on a single node, and all three share the same code.
+It writes a few logs first, so it only runs on the current leader and on an embedded client. It
+returns once the logs have been purged and gives up after 60 seconds, e.g. when the leader has lost
+its quorum. `Client::snapshot_db_timeout(timeout)` takes a different limit.
+
 #### Documentation
 
 Up until now, all "documentation" lived either in the readme, or in sources. It got kind of messy,
@@ -955,6 +965,9 @@ own Raft knows its replay progress.
 - `wait_for_cluster_sync()`'s single-instance fast path only looked at the node list, which a local
   client never has, so it never fired for an embedded single node. A local client now takes the
   member count from its own Raft membership, like `shutdown_execute` does.
+- A node that joined after a Raft state reset (`HQL_DANGER_RAFT_STATE_RESET`) on a single node
+  replayed the new log from ID 1 and never received the data that was in the database before the
+  reset. The reset now builds a snapshot and purges the first log ID, like a backup restore does.
 - The dashboard query picked the read or the write path from the first word of the SQL. A
   `WITH ... SELECT`, a `VALUES (...)` or a `SELECT` behind a comment went through the Raft and
   failed there, while a `PRAGMA` that sets a value, such as `PRAGMA query_only = 0`, changed a read

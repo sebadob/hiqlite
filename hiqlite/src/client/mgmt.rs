@@ -66,6 +66,54 @@ impl Client {
         }
     }
 
+    /// Build a snapshot of the database Raft and purge the logs it covers, so that the log does
+    /// not start at ID 1 anymore.
+    ///
+    /// A node that joins later then always receives this snapshot instead of replaying the log
+    /// from ID 1. Hiqlite does this on its own after a backup restore and after a Raft state
+    /// reset on a single node. It writes a few logs first, so it must run on the current leader,
+    /// and only an embedded client can do that. It returns once the logs have been purged, and
+    /// gives up after 60 seconds, e.g. when the leader has lost its quorum. Use
+    /// [`Self::snapshot_db_timeout`] for a large database.
+    ///
+    /// # Errors
+    ///
+    /// Everything [`Self::snapshot_db_timeout`] can return.
+    #[cfg(feature = "sqlite")]
+    pub async fn snapshot_db(&self) -> Result<(), Error> {
+        self.snapshot_db_timeout(Duration::from_secs(60)).await
+    }
+
+    /// Like [`Self::snapshot_db`], but gives up after `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] for a remote client that has no local node, [`Error::LeaderChange`]
+    /// when this node is not the leader of the database Raft, [`Error::RaftErrorFatalDb`] when
+    /// the Raft is shutting down or has a storage error, and [`Error::Timeout`] when the logs
+    /// have not been purged within `timeout`.
+    #[cfg(feature = "sqlite")]
+    pub async fn snapshot_db_timeout(&self, timeout: Duration) -> Result<(), Error> {
+        let Some(state) = &self.inner.state else {
+            return Err(Error::Config(
+                "A remote client cannot build a snapshot, use an embedded client".into(),
+            ));
+        };
+        let leader = state.raft_db.raft.metrics().borrow_watched().current_leader;
+        if leader != Some(state.id) {
+            return Err(Error::LeaderChange(
+                format!("This node is not the DB leader, the current leader is {leader:?}").into(),
+            ));
+        }
+        time::timeout(timeout, state.raft_db.snapshot_purge_logs())
+            .await
+            .map_err(|_| {
+                Error::Timeout(format!(
+                    "Building the DB snapshot and purging the logs timed out after {timeout:?}"
+                ))
+            })?
+    }
+
     /// Get cluster metrics for the cache Raft.
     ///
     /// # Errors

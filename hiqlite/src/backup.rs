@@ -6,7 +6,7 @@ use crate::helpers::{
     validate_db_backup_snapshot,
 };
 use crate::store::logs;
-use crate::store::state_machine::sqlite::state_machine::{QueryWrite, StateMachineSqlite};
+use crate::store::state_machine::sqlite::state_machine::StateMachineSqlite;
 use crate::{Client, Error, NodeConfig, NodeId};
 use chrono::Utc;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
@@ -16,7 +16,6 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::Instant;
 use tokio::{fs, task, time};
 use tracing::{debug, error, info, warn};
 
@@ -865,76 +864,10 @@ pub async fn restore_backup_finish(
         "It should never happen that node 1 is not the raft leader during backup restore"
     );
 
-    let reqs = 10;
-    for _ in 0..reqs {
-        let start = Instant::now();
-        match state.raft_db.raft.client_write(QueryWrite::RTT).await {
-            Ok(_) => {
-                info!("Raft RTT: {} micros", start.elapsed().as_micros());
-            }
-            Err(err) => {
-                error!("Raft RTT request error: {}", err);
-            }
-        }
-    }
-
-    // The snapshot must cover the RTT writes, so the restore waits for them to be applied before it
-    // asks for the snapshot.
-    let mut applied = state.raft_db.raft.watch_apply_progress();
-    let last_log = match applied
-        .wait_until(|last| last.as_ref().is_some_and(|id| id.index >= reqs))
-        .await
-    {
-        Ok(Some(id)) => {
-            debug!("Found high enough last_applied log id");
-            id.index
-        }
-        Ok(None) => {
-            error!(
-                "The apply progress of the sqlite group answered without a log id - the restore \
-                 stops here"
-            );
-            return;
-        }
-        Err(_) => {
-            error!(
-                "The sqlite Raft group stopped before the restore's RTT writes were applied - the \
-                 restore stops here"
-            );
-            return;
-        }
-    };
-
-    debug!("Taking snapshot now");
-    if let Err(err) = state.raft_db.raft.trigger().snapshot().await {
-        // e.g. the raft is shutting down: do not panic the task, just bail out - the snapshot
-        // wait below would never finish anyway
+    if let Err(err) = state.raft_db.snapshot_purge_logs().await {
+        // e.g. the raft is shutting down: do not panic the task, just bail out
         error!("Error triggering snapshot: {err}");
         return;
-    }
-
-    // A snapshot has to be on the disk before any log behind it can be purged. openraft publishes
-    // its snapshot progress the moment a snapshot is persisted, which is the point the purge below
-    // is allowed to start at.
-    info!("Waiting for snapshot build to finish");
-    let mut snapshot = state.raft_db.raft.watch_snapshot_progress();
-    if snapshot
-        .wait_until(|snapshot| snapshot.is_some())
-        .await
-        .is_err()
-    {
-        error!("The sqlite Raft group stopped while the restore's snapshot was being built");
-        return;
-    }
-
-    debug!("Purging logs");
-    while let Err(err) = state.raft_db.raft.trigger().purge_log(last_log).await {
-        // It's very important to retry until success. If we had an upper limit and exit early,
-        // the only thing we could do is actually panic. This is important because the first
-        // WAL logs entry MUST NOT start fresh. Otherwise, it would screw up the backup logic.
-        // -> retry until success, which will usually succeed instantly
-        error!("Error during logs purge: {}", err);
-        time::sleep(Duration::from_millis(100)).await;
     }
 
     if let Some(src) = src
