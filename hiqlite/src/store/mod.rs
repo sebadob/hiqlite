@@ -84,8 +84,6 @@ pub(crate) async fn start_raft_db(
     // We always want to start stopped and set to `false` as soon as we found out,
     // that we are not pristine node and need cleanup.
     let is_raft_stopped = Arc::new(AtomicBool::new(true));
-    // The runtime mirror of openraft's `enable_elect`, seeded from our config value.
-    let enable_elect = Arc::new(AtomicBool::new(raft_config.enable_elect));
 
     let mut log_store =
         hiqlite_wal::LogStore::<TypeConfigSqlite, DtoEntryCodec<TypeConfigSqlite>>::start(
@@ -159,7 +157,6 @@ pub(crate) async fn start_raft_db(
         log_statements: node_config.log_statements,
         is_raft_stopped,
         is_startup_finished,
-        enable_elect,
         startup_replay_target,
         startup_replay_done: AtomicBool::new(false),
         #[cfg(feature = "backup")]
@@ -208,8 +205,6 @@ where
     // that we are not pristine node and need cleanup.
     let is_raft_stopped = Arc::new(AtomicBool::new(true));
     let is_startup_finished = Arc::new(AtomicBool::new(false));
-    // The runtime mirror of openraft's `enable_elect`, seeded from our config value.
-    let enable_elect = Arc::new(AtomicBool::new(raft_config.enable_elect));
 
     drop_index_based_cache_data(&node_config.data_dir).await?;
 
@@ -299,7 +294,6 @@ where
         tx_dlock,
         is_raft_stopped,
         is_startup_finished,
-        enable_elect,
         shutdown_handle,
         path_snapshots,
         startup_replay_target,

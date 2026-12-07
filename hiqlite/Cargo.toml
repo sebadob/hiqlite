@@ -1,6 +1,6 @@
 [package]
 name = "hiqlite"
-version = "0.17.0-20261117"
+version = "0.17.0"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -210,9 +210,9 @@ __cluster = [
 __profiling = ["dep:console-subscriber"]
 
 [dependencies]
-#hiqlite-derive = { version = "0.15.1", optional = true }
+# hiqlite-derive = { version = "0.17", optional = true }
 hiqlite-derive = { path = "../hiqlite-derive", optional = true }
-#hiqlite-wal = { version = "0.15.1", optional = true }
+# hiqlite-wal = { version = "0.17", optional = true }
 hiqlite-wal = { path = "../hiqlite-wal", optional = true }
 
 argon2 = { workspace = true, optional = true }
@@ -227,7 +227,7 @@ console-subscriber = { workspace = true, optional = true }
 constant_time_eq = { workspace = true, optional = true }
 cron = { workspace = true, optional = true }
 crossbeam = { workspace = true, optional = true }
-cryptr = { workspace = true, optional = true, default-features = false }
+cryptr = { workspace = true, optional = true }
 ctrlc = { workspace = true, optional = true }
 dotenvy = { workspace = true, optional = true }
 fastwebsockets = { workspace = true, optional = true }

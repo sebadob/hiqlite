@@ -69,10 +69,10 @@ pub enum LogLevel {
 impl LogLevel {
     pub fn as_str(&self) -> &str {
         match self {
-            LogLevel::Debug => "debug",
-            LogLevel::Info => "info",
-            LogLevel::Warn => "warn",
-            LogLevel::Error => "error",
+            LogLevel::Debug => "debug,openraft=warn",
+            LogLevel::Info => "info,openraft=warn",
+            LogLevel::Warn => "warn,openraft=warn",
+            LogLevel::Error => "error,openraft=warn",
         }
     }
 }

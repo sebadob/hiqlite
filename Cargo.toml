@@ -66,7 +66,9 @@ crc = "3.3.0"
 criterion = "0.8"
 cron = { version = "0.17" }
 crossbeam = "0.8.4"
-cryptr = "0.13"
+# `default-features` lives here because a member may not override it for an inherited dependency.
+# Hiqlite always builds cryptr with its features named one by one.
+cryptr = { version = "0.13", default-features = false }
 ctrlc = { version = "3.4.4", features = ["termination"] }
 deadpool = { version = "0.13", features = ["rt_tokio_1"] }
 dotenvy = "0.15.7"
@@ -87,7 +89,9 @@ hyper-util = { version = "0.1.6", features = ["client", "http2", "tokio"] }
 libc = "0.2"
 memmap2 = "0.9.5"
 mime_guess = "2.0.5"
-openraft = { version = "0.10.1", default-features = false, features = [
+# openraft must be pinned: They do not follow usual cargo behavior with releases. A patch
+# version often introduces breaking changes.
+openraft = { version = "=0.10.2", default-features = false, features = [
   "serde",
   "tokio-rt",
 ] }

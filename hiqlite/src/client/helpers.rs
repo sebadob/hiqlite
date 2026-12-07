@@ -91,9 +91,15 @@ impl Client {
             {
                 let metrics = state.raft_db.raft.metrics().borrow_watched().clone();
                 let mut find_leader = Self::find_set_leader(metrics, &self.inner.leader_db).await;
+                let mut logged = false;
 
                 while let Err(err) = find_leader {
-                    warn!("Find DB leader error: {}", err);
+                    if logged {
+                        debug!("Find DB leader error: {}", err);
+                    } else {
+                        warn!("Find DB leader error: {}", err);
+                        logged = true;
+                    }
                     time::sleep(Duration::from_millis(500)).await;
                     let metrics = state.raft_db.raft.metrics().borrow_watched().clone();
                     find_leader = Self::find_set_leader(metrics, &self.inner.leader_db).await;
@@ -105,9 +111,15 @@ impl Client {
                 let metrics = state.raft_cache.raft.metrics().borrow_watched().clone();
                 let mut find_leader =
                     Self::find_set_leader(metrics, &self.inner.leader_cache).await;
+                let mut logged = false;
 
                 while let Err(err) = find_leader {
-                    warn!("Find cache leader error: {}", err);
+                    if logged {
+                        debug!("Find cache leader error: {}", err);
+                    } else {
+                        warn!("Find cache leader error: {}", err);
+                        logged = true;
+                    }
                     time::sleep(Duration::from_millis(500)).await;
                     let metrics = state.raft_cache.raft.metrics().borrow_watched().clone();
                     find_leader = Self::find_set_leader(metrics, &self.inner.leader_cache).await;

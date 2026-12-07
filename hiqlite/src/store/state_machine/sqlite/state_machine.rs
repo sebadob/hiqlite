@@ -1617,6 +1617,9 @@ mod bincode_compat_native_simd {
 /// data dirs can't be kept and a data migration is needed. The vote and snapshot goldens pin the
 /// current shape after the accepted wire break of 0.10 (`VoteRequest` gained
 /// `leadership_transfer_from`), which is what stops 0.9 and 0.10 nodes from talking to each other.
+/// The append answer is pinned on its error half only. openraft gives that answer as a result with
+/// no serialization of its own, so its bytes are ours, and they moved again with 0.10.2, when the
+/// answer started carrying the acknowledged log id and the follower's conflict hint.
 #[cfg(test)]
 mod raft_wire_goldens {
     use super::{Params, Query, QueryWrite, TypeConfigSqlite};
@@ -1649,8 +1652,8 @@ mod raft_wire_goldens {
     };
     use openraft::impls::leader_id_adv::LeaderId;
     use openraft::raft::{
-        AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, TransferLeaderError,
-        TransferLeaderRequest, VoteRequest, VoteResponse,
+        AppendEntriesRequest, AppendError, AppendResult, ConflictHint, SnapshotResponse,
+        TransferLeaderError, TransferLeaderRequest, VoteRequest, VoteResponse,
     };
     use openraft::type_config::alias::{EntryOf, EntryPayloadOf, LogIdOf, MembershipOf, VoteOf};
     use openraft::type_config::alias::{SnapshotMetaOf, StoredMembershipOf};
@@ -2060,30 +2063,9 @@ mod raft_wire_goldens {
         };
         let stopped = RaftError::<TypeConfigSqlite>::Fatal(Fatal::Stopped);
         let cases: Vec<(&str, OldAnswer, RaftStreamResponsePayload)> = vec![
-            (
-                "AppendDB success",
-                OldAnswer::AppendDB(Ok(AppendEntriesResponse::Success)),
-                RaftStreamResponsePayload::AppendDB(Ok(DtoAppendEntriesResponse::Success)),
-            ),
-            (
-                "AppendDB partial",
-                OldAnswer::AppendDB(Ok(AppendEntriesResponse::PartialSuccess(Some(log_id)))),
-                RaftStreamResponsePayload::AppendDB(Ok(DtoAppendEntriesResponse::PartialSuccess(
-                    Some(log_id.into()),
-                ))),
-            ),
-            (
-                "AppendDB conflict",
-                OldAnswer::AppendDB(Ok(AppendEntriesResponse::Conflict)),
-                RaftStreamResponsePayload::AppendDB(Ok(DtoAppendEntriesResponse::Conflict)),
-            ),
-            (
-                "AppendDB higher vote",
-                OldAnswer::AppendDB(Ok(AppendEntriesResponse::HigherVote(vote))),
-                RaftStreamResponsePayload::AppendDB(Ok(DtoAppendEntriesResponse::HigherVote(
-                    vote.into(),
-                ))),
-            ),
+            // The append answer is compared on its error half: the accepted half has no openraft
+            // type to encode, and `Result`'s error slot is the same bytes whatever the ok slot
+            // would hold.
             (
                 "AppendDB fatal",
                 OldAnswer::AppendDB(Err(stopped.clone())),
@@ -2198,15 +2180,39 @@ mod raft_wire_goldens {
         TransferLeader((usize, TransferLeaderRequest<TypeConfigSqlite>)),
     }
 
-    /// The answers as openraft's own types, in the shape the message had on the socket.
+    /// The answers as openraft's own types, in the shape the message had on the socket. The append
+    /// answer's ok half is `()` because openraft has no serializable type for it; only the error
+    /// half of that answer is compared.
     #[derive(serde::Serialize)]
     enum OldAnswer {
-        AppendDB(Result<AppendEntriesResponse<TypeConfigSqlite>, RaftError<TypeConfigSqlite>>),
+        AppendDB(Result<(), RaftError<TypeConfigSqlite>>),
         VoteDB(Result<VoteResponse<TypeConfigSqlite>, RaftError<TypeConfigSqlite>>),
         SnapshotDB(Result<SnapshotResponse<TypeConfigSqlite>, StreamingError<TypeConfigSqlite>>),
         TransferLeaderDB(
             Result<Result<(), TransferLeaderError<TypeConfigSqlite>>, RaftError<TypeConfigSqlite>>,
         ),
+    }
+
+    /// Every answer an `AppendEntries` can come back with: the two acknowledgements, a conflict with
+    /// and without the follower's hint, and a higher vote.
+    fn append_answer_fixtures(
+        log_id: LogIdOf<TypeConfigSqlite>,
+        vote: VoteOf<TypeConfigSqlite>,
+    ) -> Vec<AppendResult<TypeConfigSqlite>> {
+        let mut later = log_id;
+        later.index += 1;
+        let hint = ConflictHint::new(vec![log_id, later]);
+
+        vec![
+            Ok(Some(log_id)),
+            Ok(None),
+            Err(AppendError::Conflict { log_id, hint: None }),
+            Err(AppendError::Conflict {
+                log_id,
+                hint: Some(hint),
+            }),
+            Err(AppendError::HigherVote(vote)),
+        ]
     }
 
     /// A membership with a joint config and two nodes, the shape a `/cluster/membership` answer
@@ -2449,15 +2455,6 @@ mod raft_wire_goldens {
         let (vote_request, _) = build_vote_db();
         assert_serde_round_trip(&vote_request);
 
-        for response in [
-            AppendEntriesResponse::<TypeConfigSqlite>::Success,
-            AppendEntriesResponse::PartialSuccess(Some(log_id)),
-            AppendEntriesResponse::Conflict,
-            AppendEntriesResponse::HigherVote(vote),
-        ] {
-            assert_serde_round_trip(&response);
-        }
-
         let response = VoteResponse::<TypeConfigSqlite>::new(vote, Some(log_id), true);
         assert_serde_round_trip(&response);
 
@@ -2546,13 +2543,8 @@ mod raft_wire_goldens {
         let (_, vote_request) = build_vote_db();
         assert_dto_round_trip(&vote_request);
 
-        for response in [
-            DtoAppendEntriesResponse::Success,
-            DtoAppendEntriesResponse::PartialSuccess(Some(log_id.into())),
-            DtoAppendEntriesResponse::Conflict,
-            DtoAppendEntriesResponse::HigherVote(vote.into()),
-        ] {
-            assert_dto_round_trip(&response);
+        for answer in append_answer_fixtures(log_id, vote) {
+            assert_dto_round_trip(&DtoAppendEntriesResponse::from(answer));
         }
         assert_dto_round_trip(&DtoVoteResponse::from(
             VoteResponse::<TypeConfigSqlite>::new(vote, Some(log_id), true),
@@ -2691,13 +2683,8 @@ mod raft_wire_goldens {
         let (vote_request, vote_request_dto) = build_vote_db();
         assert_round_trip(&vote_request, &vote_request_dto);
 
-        for response in [
-            AppendEntriesResponse::<TypeConfigSqlite>::Success,
-            AppendEntriesResponse::PartialSuccess(Some(log_id)),
-            AppendEntriesResponse::Conflict,
-            AppendEntriesResponse::HigherVote(vote),
-        ] {
-            assert_round_trip(&response, &DtoAppendEntriesResponse::from(response.clone()));
+        for answer in append_answer_fixtures(log_id, vote) {
+            assert_round_trip(&answer, &DtoAppendEntriesResponse::from(answer.clone()));
         }
 
         for granted in [true, false] {

@@ -1,8 +1,22 @@
 # Changelog
 
-## UNRELEASED
+## v0.17.0
 
 `openraft` was updated from 0.9 to 0.10 which made quite a few optimizations possible.
+
+`openraft` is pinned to an exact version, `0.10.2`. They ship breaking changes inside patch
+releases, so a floating version moves a build onto a version it was never built against.
+
+An append answer from a peer now names the log id the follower acknowledged, and on a conflict it
+carries the log positions the follower is left with. A leader no longer has to guess where a
+follower's log ends, and a follower whose log went backwards is back in the quorum after fewer
+round trips. That message is not compatible with the `0.10.1` build of this release - do not run
+both builds in one cluster. Nothing you keep on disk changed.
+
+The backup restore's waits, the leader vote at shutdown and the leadership handover read openraft's
+progress watches instead of polling its metrics. A restore takes its snapshot the moment the writes
+behind it are applied, and a shutdown starts its handover the moment a leader vote lands, with no
+polling interval in front of any of them.
 
 Persisted data is unchanged: the WAL logs and WAL metadata, the SQLite state machine's metadata and
 the snapshot files load as they are. Both directions are pinned by tests, so an existing data dir
@@ -900,11 +914,30 @@ stops the node instead of a log line and a normal boot: an `s3:` source on a bui
 feature, and a value without the `s3:` or `file:` prefix. Restoring from a backup is a deliberate
 act, and a disaster-recovery request that gets quietly ignored is the worst way to find that out.
 
+#### `Client::snapshot_db()`
+
+`Client::snapshot_db()` builds a snapshot of the database Raft and purges the logs it covers, so
+that the log does not start at ID 1 anymore. A node that joins later then always receives the
+snapshot instead of replaying the log from ID 1. Hiqlite already does the same on its own after a
+backup restore and after a Raft state reset on a single node, and all three share the same code.
+It writes a few logs first, so it only runs on the current leader and on an embedded client. It
+returns once the logs have been purged and gives up after 60 seconds, e.g. when the leader has lost
+its quorum. `Client::snapshot_db_timeout(timeout)` takes a different limit.
+
 #### Documentation
 
 Up until now, all "documentation" lived either in the readme, or in sources. It got kind of messy,
 and this version starts with adding proper documentation in `docs/`. This is probably not complete
 yet, but a good starting point.
+
+#### Startup Replay State
+
+`Client::is_startup_replay_done_db()` and `Client::is_startup_replay_done_cache()` tell whether
+this node has re-applied the log it found on its own disk at startup. A node that is still
+replaying is running but not ready yet, which an app can now tell apart from an unhealthy node
+without matching an error message. The answer comes from the node itself, never from a peer, and it
+stays `true` once reached. A remote client answers `Error::Error`, because only a node that runs its
+own Raft knows its replay progress.
 
 ### Bugfix
 
@@ -948,6 +981,9 @@ yet, but a good starting point.
 - `wait_for_cluster_sync()`'s single-instance fast path only looked at the node list, which a local
   client never has, so it never fired for an embedded single node. A local client now takes the
   member count from its own Raft membership, like `shutdown_execute` does.
+- A node that joined after a Raft state reset (`HQL_DANGER_RAFT_STATE_RESET`) on a single node
+  replayed the new log from ID 1 and never received the data that was in the database before the
+  reset. The reset now builds a snapshot and purges the first log ID, like a backup restore does.
 - The dashboard query picked the read or the write path from the first word of the SQL. A
   `WITH ... SELECT`, a `VALUES (...)` or a `SELECT` behind a comment went through the Raft and
   failed there, while a `PRAGMA` that sets a value, such as `PRAGMA query_only = 0`, changed a read

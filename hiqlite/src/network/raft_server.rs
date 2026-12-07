@@ -26,7 +26,7 @@ use crate::store::state_machine::memory::TypeConfigCache;
 use crate::store::state_machine::sqlite::TypeConfigSqlite;
 
 #[cfg(any(feature = "cache", feature = "sqlite"))]
-use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse};
+use openraft::raft::{AppendEntriesRequest, SnapshotResponse};
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use openraft::type_config::alias::SnapshotOf;
 
@@ -323,16 +323,16 @@ pub async fn stream_cache_heartbeat(
     state: AppStateExt,
     ws: upgrade::IncomingUpgrade,
 ) -> Result<impl IntoResponse, Error> {
-    tracing::info!("Incoming heartbeat socket for Cache");
+    debug!("Incoming heartbeat socket for Cache");
 
     #[cfg(feature = "cache")]
     {
         if !state.raft_cache.is_startup_finished.load(Ordering::Relaxed) {
-            warn!("Cache Raft still starting up - rejecting the heartbeat socket");
+            debug!("Cache Raft still starting up - rejecting the heartbeat socket");
             return Err(Error::BadRequest("Raft is still starting up".into()));
         }
         if state.raft_cache.is_raft_stopped.load(Ordering::Relaxed) {
-            warn!("Cache Raft has been stopped - rejecting the heartbeat socket");
+            debug!("Cache Raft has been stopped - rejecting the heartbeat socket");
             return Err(Error::BadRequest("Raft has been stopped".into()));
         }
     }
@@ -351,16 +351,16 @@ pub async fn stream_sqlite_heartbeat(
     state: AppStateExt,
     ws: upgrade::IncomingUpgrade,
 ) -> Result<impl IntoResponse, Error> {
-    tracing::info!("Incoming heartbeat socket for SQLite");
+    debug!("Incoming heartbeat socket for SQLite");
 
     #[cfg(feature = "sqlite")]
     {
         if !state.raft_db.is_startup_finished.load(Ordering::Relaxed) {
-            warn!("Sqlite Raft still starting up - rejecting the heartbeat socket");
+            debug!("Sqlite Raft still starting up - rejecting the heartbeat socket");
             return Err(Error::BadRequest("Raft is still starting up".into()));
         }
         if state.raft_db.is_raft_stopped.load(Ordering::Relaxed) {
-            warn!("Sqlite Raft has been stopped - rejecting the heartbeat socket");
+            debug!("Sqlite Raft has been stopped - rejecting the heartbeat socket");
             return Err(Error::BadRequest("Raft has been stopped".into()));
         }
     }
@@ -404,12 +404,7 @@ async fn handle_request(
                     ));
                 }
             };
-            let res = state
-                .raft_db
-                .raft
-                .append_entries(req)
-                .await
-                .map(AppendEntriesResponse::from);
+            let res = state.raft_db.raft.append_entries(req).await;
             if let Err(RaftError::Fatal(Fatal::Stopped)) = &res {
                 debug!("Raft DB stopped - exiting");
                 state.raft_db.is_raft_stopped.store(true, Ordering::Relaxed);
@@ -455,12 +450,7 @@ async fn handle_request(
                     ));
                 }
             };
-            let res = state
-                .raft_cache
-                .raft
-                .append_entries(req)
-                .await
-                .map(AppendEntriesResponse::from);
+            let res = state.raft_cache.raft.append_entries(req).await;
             if let Err(RaftError::Fatal(Fatal::Stopped)) = &res {
                 debug!("Raft Cache stopped - exiting");
                 state

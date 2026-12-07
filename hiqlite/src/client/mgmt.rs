@@ -1,7 +1,9 @@
 use crate::app_state::{AppState, RaftType};
-use crate::helpers::{deserialize, deserialize_serde, serialize};
 #[cfg(any(feature = "sqlite", feature = "cache"))]
-use crate::helpers::{shutdown_transfer_deadline, transfer_leadership_before_shutdown};
+use crate::helpers::{
+    await_leader_in_metrics, shutdown_transfer_deadline, transfer_leadership_before_shutdown,
+};
+use crate::helpers::{deserialize, deserialize_serde, serialize};
 use crate::{Client, Error, NodeId};
 use openraft::Instant;
 use openraft::RaftTypeConfig;
@@ -35,6 +37,13 @@ use std::sync::atomic::Ordering;
 /// match - instead callers wait until the gap drops to this bound or below.
 const CLUSTER_SYNC_ALLOWED_DIFF: u64 = 100;
 
+/// How long a shutdown gives a group to finish the leader vote it is already running.
+///
+/// A node that stops while no leader is in place hands its cluster straight into an election, so
+/// the group gets this window to elect before the handover and the shutdown start.
+#[cfg(any(feature = "sqlite", feature = "cache"))]
+const LEADER_VOTE_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
 impl Client {
     /// Get cluster metrics for the database Raft.
     ///
@@ -55,6 +64,54 @@ impl Client {
                 .await;
             self.get_metrics_remote(url).await
         }
+    }
+
+    /// Build a snapshot of the database Raft and purge the logs it covers, so that the log does
+    /// not start at ID 1 anymore.
+    ///
+    /// A node that joins later then always receives this snapshot instead of replaying the log
+    /// from ID 1. Hiqlite does this on its own after a backup restore and after a Raft state
+    /// reset on a single node. It writes a few logs first, so it must run on the current leader,
+    /// and only an embedded client can do that. It returns once the logs have been purged, and
+    /// gives up after 60 seconds, e.g. when the leader has lost its quorum. Use
+    /// [`Self::snapshot_db_timeout`] for a large database.
+    ///
+    /// # Errors
+    ///
+    /// Everything [`Self::snapshot_db_timeout`] can return.
+    #[cfg(feature = "sqlite")]
+    pub async fn snapshot_db(&self) -> Result<(), Error> {
+        self.snapshot_db_timeout(Duration::from_secs(60)).await
+    }
+
+    /// Like [`Self::snapshot_db`], but gives up after `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] for a remote client that has no local node, [`Error::LeaderChange`]
+    /// when this node is not the leader of the database Raft, [`Error::RaftErrorFatalDb`] when
+    /// the Raft is shutting down or has a storage error, and [`Error::Timeout`] when the logs
+    /// have not been purged within `timeout`.
+    #[cfg(feature = "sqlite")]
+    pub async fn snapshot_db_timeout(&self, timeout: Duration) -> Result<(), Error> {
+        let Some(state) = &self.inner.state else {
+            return Err(Error::Config(
+                "A remote client cannot build a snapshot, use an embedded client".into(),
+            ));
+        };
+        let leader = state.raft_db.raft.metrics().borrow_watched().current_leader;
+        if leader != Some(state.id) {
+            return Err(Error::LeaderChange(
+                format!("This node is not the DB leader, the current leader is {leader:?}").into(),
+            ));
+        }
+        time::timeout(timeout, state.raft_db.snapshot_purge_logs())
+            .await
+            .map_err(|_| {
+                Error::Timeout(format!(
+                    "Building the DB snapshot and purging the logs timed out after {timeout:?}"
+                ))
+            })?
     }
 
     /// Get cluster metrics for the cache Raft.
@@ -562,6 +619,41 @@ impl Client {
                 "The cache leader voting process has not finished yet".into(),
             ))
         }
+    }
+
+    /// Whether this node has re-applied the database log it found on its own disk at startup.
+    ///
+    /// While this is `false`, the node is running but its state machine still lags behind its
+    /// own log, and both `/ready` and [`Self::wait_for_cluster_sync`] hold it back. It tells that
+    /// window apart from an unhealthy node without asking any peer. Once `true`, it stays `true`
+    /// until the node restarts.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Error`] for a remote client, because only a node that runs its own Raft knows
+    /// its startup replay progress.
+    #[cfg(feature = "sqlite")]
+    pub fn is_startup_replay_done_db(&self) -> Result<bool, Error> {
+        let state = self.inner.state.as_ref().ok_or_else(|| {
+            Error::Error("Startup replay check works on local clients only".into())
+        })?;
+        Ok(state.raft_db.check_replay().is_ok())
+    }
+
+    /// Whether this node has re-applied the cache log it found on its own disk at startup.
+    ///
+    /// Same as [`Self::is_startup_replay_done_db`], for the cache Raft.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Error`] for a remote client, because only a node that runs its own Raft knows
+    /// its startup replay progress.
+    #[cfg(feature = "cache")]
+    pub fn is_startup_replay_done_cache(&self) -> Result<bool, Error> {
+        let state = self.inner.state.as_ref().ok_or_else(|| {
+            Error::Error("Startup replay check works on local clients only".into())
+        })?;
+        Ok(state.raft_cache.check_replay().is_ok())
     }
 
     /// Wait until the database Raft is healthy.
@@ -1130,16 +1222,12 @@ impl Client {
 
         #[cfg(feature = "cache")]
         {
-            let mut metrics = state.raft_cache.raft.metrics().borrow_watched().clone();
-
-            for _ in 0..5 {
-                if metrics.current_leader.is_some() {
-                    break;
-                }
+            if !await_leader_in_metrics(&state.raft_cache.raft, Some(LEADER_VOTE_SHUTDOWN_WAIT))
+                .await
+            {
                 info!("Delaying cache cluster leave because of no existing leader");
-                time::sleep(Duration::from_secs(1)).await;
-                metrics = state.raft_cache.raft.metrics().borrow_watched().clone();
             }
+            let metrics = state.raft_cache.raft.metrics().borrow_watched().clone();
 
             if !state.raft_cache.cache_storage_disk {
                 // If we run an entirely in-memory cache and therefore lose the Raft state
@@ -1204,19 +1292,9 @@ impl Client {
         {
             info!("Shutting down raft sqlite layer");
 
-            for _ in 0..5 {
-                if state
-                    .raft_db
-                    .raft
-                    .metrics()
-                    .borrow_watched()
-                    .current_leader
-                    .is_some()
-                {
-                    break;
-                }
+            if !await_leader_in_metrics(&state.raft_db.raft, Some(LEADER_VOTE_SHUTDOWN_WAIT)).await
+            {
                 info!("Delaying sqlite raft shutdown because of no existing leader");
-                time::sleep(Duration::from_secs(1)).await;
             }
 
             transfer_leadership_before_shutdown(
