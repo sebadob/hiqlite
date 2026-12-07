@@ -3,7 +3,6 @@ use crate::migration::Migration;
 use crate::query::rows::{ColumnInfo, RowValues, RowsOwnedChecked, ValueOwned};
 use crate::store::logs;
 use crate::store::state_machine::sqlite::TypeConfigSqlite;
-use crate::store::state_machine::sqlite::incremental;
 use crate::store::state_machine::sqlite::state_machine;
 use crate::store::state_machine::sqlite::state_machine::{
     Params, StateMachineData, StoredSnapshot,
@@ -857,36 +856,10 @@ Got:      {}
 }
 
 #[inline]
-pub(crate) fn create_snapshot(
-    conn: &rusqlite::Connection,
-    path: impl AsRef<Path>,
-) -> Result<(), Error> {
-    // Publishing a snapshot file into the snapshots folder is serialized on the build lock; the
-    // writer keeps it only for the microseconds of its atomic rename.
-    let path = path.as_ref();
-    let lock_path =
-        incremental::BuildLock::path(path.parent().and_then(|p| p.to_str()).unwrap_or_default());
-    let lock_file = incremental::BuildLock::open(&lock_path)
-        .map_err(|err| Error::Sqlite(format!("opening snapshot build lock: {err}").into()))?;
-    let lock_res = std::thread::scope(|s| {
-        let file = &lock_file;
-        let path = &lock_path;
-        s.spawn(move || {
-            incremental::BuildLock::acquire_blocking(file, path, Duration::from_secs(60))
-        })
-        .join()
-        .map_err(|_| Error::Sqlite("snapshot publish aborted on the build lock".into()))
-    })?;
-    lock_res?;
-
-    let res = vacuum_publish(conn, path, |_| Ok(()));
-    if let Err(err) = lock_file.unlock() {
-        warn!("Error unlocking the build lock after snapshot publish: {err}");
-    }
-    // A fresh classic publish supersedes every older snapshot file right away.
-    res?;
-    incremental::cleanup_after_publish(path);
-    Ok(())
+fn create_snapshot(conn: &rusqlite::Connection, path: impl AsRef<Path>) -> Result<(), Error> {
+    // The writer is a single task and publishes into a fresh, randomly named file: it never
+    // mutates or removes a file another operation could be using, so it needs no lock.
+    vacuum_publish(conn, path.as_ref(), |_| Ok(()))
 }
 
 fn vacuum_publish(
@@ -957,36 +930,15 @@ fn create_backup(
     let path_full = format!("{target_folder}/{file}");
     info!("Creating database backup into {path_full}");
 
-    // A backup becomes visible only after its old Raft metadata has been cleared. The publish
-    // takes the snapshot build lock, so it can never overlap a snapshot build.
-    let lock_path = {
-        let mut parts: Vec<&str> = target_folder.split('/').collect();
-        parts.pop();
-        format!("{}/snapshots/build.lock", parts.join("/"))
-    };
-    let lock_file = incremental::BuildLock::open(&lock_path)
-        .map_err(|err| Error::Sqlite(format!("opening snapshot build lock: {err}").into()))?;
-    let lock_res = std::thread::scope(|s| {
-        let file = &lock_file;
-        let path = &lock_path;
-        s.spawn(move || {
-            incremental::BuildLock::acquire_blocking(file, path, Duration::from_secs(60))
-        })
-        .join()
-        .map_err(|_| Error::Sqlite("backup publish aborted on the build lock".into()))
-    })?;
-    lock_res?;
-
-    let publish = vacuum_publish(conn, Path::new(&path_full), |staged| {
+    // A backup becomes visible only after its old Raft metadata has been cleared. The backup is
+    // published into its own fresh file and never touches the snapshots folder, so it needs no
+    // lock against snapshot builds.
+    vacuum_publish(conn, Path::new(&path_full), |staged| {
         let backup = rusqlite::Connection::open(staged)?;
         persist_metadata(&backup, &StateMachineData::default())?;
         backup.close().map_err(|(_, err)| err)?;
         Ok(())
-    });
-    if let Err(err) = lock_file.unlock() {
-        warn!("Error unlocking the build lock after backup publish: {err}");
-    }
-    publish?;
+    })?;
 
     info!("Database backup finished");
 

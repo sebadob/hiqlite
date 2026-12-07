@@ -8,9 +8,10 @@ use crate::migration::Migration;
 use crate::query::rows::RowsOwnedChecked;
 use crate::reader::{self, ReadPool};
 use crate::store::state_machine::sqlite::TypeConfigSqlite;
-use crate::store::state_machine::sqlite::incremental;
 use crate::store::state_machine::sqlite::param::Param;
-use crate::store::state_machine::sqlite::snapshot_builder::SQLiteSnapshotBuilder;
+use crate::store::state_machine::sqlite::snapshot_builder::{
+    SQLiteSnapshotBuilder, SnapshotBuildMode,
+};
 use crate::store::state_machine::sqlite::writer::WriterRequest::MetadataRead;
 use crate::store::state_machine::sqlite::writer::{
     self, MetaPersistRequest, SqlBatch, SqlTransaction, WriterRequest,
@@ -35,6 +36,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 use tokio::sync::oneshot;
 use tokio::{fs, task, time};
 use tracing::{debug, error, info, warn};
@@ -152,8 +154,14 @@ pub struct StateMachineSqlite {
     s3_config: Option<Arc<crate::s3::S3Config>>,
 
     /// The handle into the WAL log store that lets snapshot builds fetch a missing log window.
-    /// `Some` enables incremental builds, `None` keeps the full-copy behavior.
-    log_reader: Option<LogStoreReader<TypeConfigSqlite, DtoEntryCodec<TypeConfigSqlite>>>,
+    log_reader: LogStoreReader<TypeConfigSqlite, DtoEntryCodec<TypeConfigSqlite>>,
+    /// Whether snapshot builds rebuild the latest snapshot in place (the default) or build a fresh
+    /// copy of it first. Shared with the snapshot builder.
+    snapshot_in_place: SnapshotBuildMode,
+    /// The in-memory lock that serializes every mutation of the snapshots folder: a snapshot build,
+    /// a snapshot install and the streaming lease all take it, so no two folder mutations
+    /// interleave. Shared with the snapshot builder.
+    snapshot_lock: Arc<RwLock<()>>,
     /// Capacity of the prepared statement cache on the writer and the read connections.
     prepared_statement_cache_capacity: usize,
 
@@ -175,7 +183,8 @@ impl StateMachineSqlite {
         saturated_pool_threshold: Duration,
         slow_query_threshold: Duration,
         log_slow_queries: bool,
-        log_reader: Option<LogStoreReader<TypeConfigSqlite, DtoEntryCodec<TypeConfigSqlite>>>,
+        log_reader: LogStoreReader<TypeConfigSqlite, DtoEntryCodec<TypeConfigSqlite>>,
+        snapshot_in_place: SnapshotBuildMode,
         #[cfg(feature = "s3")] s3_config: Option<Arc<crate::s3::S3Config>>,
         do_reset_metadata: bool,
         #[cfg(feature = "backup")] local_backup_keep_for: Duration,
@@ -253,6 +262,8 @@ impl StateMachineSqlite {
             #[cfg(feature = "s3")]
             s3_config,
             log_reader,
+            snapshot_in_place,
+            snapshot_lock: Arc::new(RwLock::new(())),
             prepared_statement_cache_capacity,
             read_actors: Arc::new(ReadPool::new(read_sender, read_closed)),
             write_tx,
@@ -738,6 +749,31 @@ impl StateMachineSqlite {
 
         Ok(Some(snapshot))
     }
+
+    /// Reads the `_metadata` row of one snapshot file, the boundary it carries.
+    async fn read_snapshot_metadata(&self, name: &str) -> Result<StateMachineData, io::Error> {
+        // The name is owned, so the blocking read task can outlive this borrow.
+        let name = name.to_string();
+        let conn = Self::connect(self.path_snapshots.clone(), name.clone(), 2)
+            .await
+            .map_err(|err| {
+                io::Error::other(format!("open snapshot {name} for metadata read: {err}"))
+            })?;
+        task::spawn_blocking(move || {
+            let bytes: Vec<u8> = conn
+                .query_row("SELECT data FROM _metadata WHERE key = 'meta'", (), |row| {
+                    row.get(0)
+                })
+                .map_err(|err| {
+                    io::Error::other(format!("read _metadata from snapshot {name}: {err}"))
+                })?;
+            deserialize_serde::<StateMachineData>(&bytes).map_err(|err| {
+                io::Error::other(format!("deserialize _metadata from snapshot {name}: {err}"))
+            })
+        })
+        .await
+        .map_err(|err| io::Error::other(format!("metadata read task panicked: {err}")))?
+    }
 }
 
 impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
@@ -953,6 +989,8 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
             path_snapshots: self.path_snapshots.clone(),
             write_tx: self.write_tx.clone(),
             log_reader: self.log_reader.clone(),
+            snapshot_in_place: self.snapshot_in_place,
+            snapshot_lock: self.snapshot_lock.clone(),
         }
     }
 
@@ -976,35 +1014,18 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
         // database was never restored from. Publishing first would leave exactly that behind.
         self.update_state_machine_(src.clone()).await?;
 
-        // Publishing, superseding and sweeping must not overlap a snapshot build. A node installs
-        // snapshots while it is inactive, so waiting on the lock with a generous deadline is safe.
-        let lock_path = incremental::BuildLock::path(&self.path_snapshots);
-        let lock_file = task::spawn_blocking({
-            let lock_path = lock_path.clone();
-            move || -> Result<std::fs::File, io::Error> {
-                let file = incremental::BuildLock::open(&lock_path)?;
-                loop {
-                    match file.try_lock() {
-                        Ok(()) => return Ok(file),
-                        Err(std::fs::TryLockError::Error(err)) => {
-                            warn!("install_snapshot cannot lock the build lock yet: {err}");
-                        }
-                        Err(std::fs::TryLockError::WouldBlock) => {}
-                    }
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-            }
-        })
-        .await??;
+        // Publishing, superseding and sweeping must not overlap a snapshot build: the in-memory
+        // folder lock serializes them. A node installs snapshots while it is inactive, so waiting
+        // for the lock is safe.
+        let _folder = self.snapshot_lock.write().await;
 
         atomic_file_switch(src, &dest).await?;
 
         // Installing a snapshot supersedes this node's previous one, and the node runs on exactly
         // one snapshot file.
-        incremental::delete_old_snapshots(&self.path_snapshots, &dest_filename).await;
-        incremental::sweep(&self.path_snapshots, None).await;
+        SQLiteSnapshotBuilder::delete_old_snapshots(&self.path_snapshots, &dest_filename).await;
+        SQLiteSnapshotBuilder::sweep(&self.path_snapshots).await;
 
-        drop(lock_file);
         Ok(())
     }
 
@@ -1012,23 +1033,18 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<SnapshotOf<TypeConfigSqlite, Self::SnapshotData>>, io::Error> {
-        // `read_current_snapshot` only ever tries to read the snapshot with the highest ID, which
-        // is against the trait contract by definition. However, we only ever store a single
-        // snapshot anyway, so there is no need to even look for other ones. All snapshots expect
-        // the latest one are being cleaned up pretty much directly.
-        match self.read_current_snapshot().await? {
-            None => Ok(None),
-            Some(snap) => {
-                // The returned file is openraft's snapshot handle: it is opened under a shared
-                // lease so no build, publish or install can mutate it while it is being streamed.
-                let snapshot = incremental::publish_lease(&snap.path).await?;
+        // This node runs on exactly one snapshot, so the highest id is the only candidate. The
+        // lease is taken before the boundary is read: an in-place rebuild then cannot mutate the
+        // file between reading its boundary and streaming it, so the meta and the file that go to
+        // a peer can never disagree.
+        let Some(name) = SQLiteSnapshotBuilder::latest_snapshot(&self.path_snapshots).await else {
+            return Ok(None);
+        };
+        let path = format!("{}/{}", self.path_snapshots, name);
+        let lease = SQLiteSnapshotBuilder::publish_lease(&path).await?;
+        let metadata = self.read_snapshot_metadata(&name).await?;
 
-                Ok(Some(Snapshot {
-                    meta: snap.meta,
-                    snapshot,
-                }))
-            }
-        }
+        Ok(Some(SQLiteSnapshotBuilder::snapshot_of(lease, metadata)))
     }
 }
 

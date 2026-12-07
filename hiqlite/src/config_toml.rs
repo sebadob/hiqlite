@@ -156,6 +156,13 @@ impl NodeConfig {
             .map_or_else(|| "data".into(), Cow::from);
         let filename_db = t_str(&mut map, t_name, "filename_db", "HQL_FILENAME_DB")?
             .map_or_else(|| "hiqlite.db".into(), Cow::from);
+        let snapshot_in_place = t_bool(
+            &mut map,
+            t_name,
+            "snapshot_in_place",
+            "HQL_SNAPSHOT_IN_PLACE",
+        )?
+        .unwrap_or(true);
         let log_statements =
             t_bool(&mut map, t_name, "log_statements", "HQL_LOG_STATEMENTS")?.unwrap_or(false);
         let prepared_statement_cache_capacity =
@@ -475,6 +482,7 @@ impl NodeConfig {
             listen_addr_raft,
             data_dir,
             filename_db,
+            snapshot_in_place,
             log_statements,
             prepared_statement_cache_capacity,
             read_pool_size,

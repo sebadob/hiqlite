@@ -275,8 +275,6 @@ webpki-root-certs = { workspace = true, optional = true }
 rust_decimal = { workspace = true, optional = true }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-# flock for the snapshot build lock, and EWOULDBLOCK for the busy case
-libc.workspace = true
 tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
