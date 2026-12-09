@@ -90,6 +90,12 @@ does it: a file at `/run/secrets/hiqlite.toml`, a Kubernetes secret, a systemd c
 - `logs_until_snapshot` - how many log entries accumulate before a snapshot. Higher values give
   write throughput and cost disk space and slower snapshot creation. Aim at the entries a node
   writes in about a minute, and tune it together with `wal_size`.
+- `snapshot_in_place` - how a snapshot rebuild works, `true` by default. In place mutates the
+  existing snapshot file directly, so the node never holds more than one snapshot file. It is best
+  effort for resource usage: when the file is busy at rebuild time, most often because it is being
+  sent to a peer, that rebuild produces a fresh copy instead. `false` always rebuilds on a fresh
+  copy, so a send never waits for a rebuild, at the cost of two snapshot files and the copying time
+  during each rebuild.
 - `read_pool_size` - the node's local read connections, one per read actor thread. Writes use their
   own single connection, so this only sizes reads. A streaming query takes one of these threads for
   as long as you consume it, so a node runs at most `read_pool_size` streams at once.

@@ -22,10 +22,13 @@ pub async fn is_client_db_healthy(client: &Client, id: Option<u64>) -> Result<()
     let members = metrics.membership_config.nodes().count();
     assert_eq!(members, 3);
 
-    // we will do the select 1 to catch leader switches that may have
-    // happened in between and trigger a client stream switch that way
+    // A no-op modifying statement to catch leader switches that may have happened in between and
+    // trigger a client stream switch that way.  The writer only executes modifying queries, so
+    // the probe must be one - an UPDATE that matches no row changes nothing.
     log("client batch");
-    client.batch("SELECT 1;").await?;
+    client
+        .batch("UPDATE test SET ts = ts WHERE id = -1;")
+        .await?;
     log("client batch returned");
 
     // make sure our before inserted data exists

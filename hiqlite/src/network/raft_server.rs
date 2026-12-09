@@ -24,6 +24,8 @@ use tracing::{debug, error, warn};
 use crate::store::state_machine::memory::TypeConfigCache;
 #[cfg(feature = "sqlite")]
 use crate::store::state_machine::sqlite::TypeConfigSqlite;
+#[cfg(feature = "sqlite")]
+use crate::store::state_machine::sqlite::snapshot_builder::LeasedSnapshot;
 
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use openraft::raft::{AppendEntriesRequest, SnapshotResponse};
@@ -801,9 +803,9 @@ async fn snapshot_chunk_db(
         }
     };
 
-    let snapshot = SnapshotOf::<TypeConfigSqlite, tokio::fs::File> {
+    let snapshot = SnapshotOf::<TypeConfigSqlite, LeasedSnapshot> {
         meta,
-        snapshot: receiver,
+        snapshot: LeasedSnapshot::from_received_file(receiver),
     };
 
     state

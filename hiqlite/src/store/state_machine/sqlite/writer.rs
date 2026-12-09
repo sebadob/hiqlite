@@ -95,7 +95,10 @@ pub struct Migrate {
 
 #[derive(Debug)]
 pub struct SnapshotRequest {
-    pub snapshot_id: Uuid,
+    /// The identity the published file carries in its `_metadata` row. It names the file itself, so a
+    /// snapshot never claims another file as its own - the classic seed and the test twin both pass
+    /// their own name here.
+    pub snapshot_id: String,
     pub path: String,
     pub ack: oneshot::Sender<Result<SnapshotResponse, io::Error>>,
 }
@@ -472,8 +475,8 @@ CREATE TABLE IF NOT EXISTS _metadata
                         // A batch is one atomic unit: every statement runs inside one
                         // transaction, so a failing statement rolls the whole batch back and the
                         // database is never left with half a logged batch.  Snapshot replays use
-                        // the same unit, which is what keeps a rebuilt snapshot byte-for-byte
-                        // consistent with the live database.
+                        // the same unit, which is what keeps the user data of a rebuilt snapshot
+                        // identical to the live database at the same log boundary.
                         let txn = match conn.transaction() {
                             Ok(txn) => txn,
                             Err(err) => {
@@ -549,7 +552,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                     // last_membership,
                     ack,
                 }) => {
-                    sm_data.last_snapshot_id = Some(snapshot_id.to_string());
+                    sm_data.last_snapshot_id = Some(snapshot_id);
                     persist_metadata(&conn, &sm_data).expect("Metadata persist to never fail");
 
                     match create_snapshot(

@@ -10,7 +10,7 @@ use crate::reader::{self, ReadPool};
 use crate::store::state_machine::sqlite::TypeConfigSqlite;
 use crate::store::state_machine::sqlite::param::Param;
 use crate::store::state_machine::sqlite::snapshot_builder::{
-    SQLiteSnapshotBuilder, SnapshotBuildMode,
+    LeasedSnapshot, SQLiteSnapshotBuilder, SnapshotBuildMode,
 };
 use crate::store::state_machine::sqlite::writer::WriterRequest::MetadataRead;
 use crate::store::state_machine::sqlite::writer::{
@@ -43,7 +43,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 type Entry = EntryOf<TypeConfigSqlite>;
-type SnapshotData = tokio::fs::File;
+type SnapshotData = LeasedSnapshot;
 
 pub type Params = Vec<Param>;
 
@@ -158,9 +158,10 @@ pub struct StateMachineSqlite {
     /// Whether snapshot builds rebuild the latest snapshot in place (the default) or build a fresh
     /// copy of it first. Shared with the snapshot builder.
     snapshot_in_place: SnapshotBuildMode,
-    /// The in-memory lock that serializes every mutation of the snapshots folder: a snapshot build,
-    /// a snapshot install and the streaming lease all take it, so no two folder mutations
-    /// interleave. Shared with the snapshot builder.
+    /// The in-memory lock that serializes every mutation of the snapshots folder: builds and
+    /// installs take it for write, so no two folder mutations interleave. Streaming reads and
+    /// startup recovery deliberately stay outside it - see `get_current_snapshot` for why - and
+    /// coordinate through the per-file streaming lease instead. Shared with the snapshot builder.
     snapshot_lock: Arc<RwLock<()>>,
     /// Capacity of the prepared statement cache on the writer and the read connections.
     prepared_statement_cache_capacity: usize,
@@ -571,6 +572,12 @@ impl StateMachineSqlite {
         read_only: bool,
         prepared_statement_cache_capacity: usize,
     ) -> Result<(), rusqlite::Error> {
+        // The busy timeout goes first on purpose: every pragma below can write, and a write that
+        // meets contention must wait out the 30 s instead of failing with `SQLITE_BUSY`, which
+        // must never surface on any of our paths. Backups and snapshot restores hold their locks
+        // for whole windows, so later pragmas would otherwise run with a zero timeout.
+        conn.busy_timeout(Duration::from_secs(30))?;
+
         if !read_only {
             conn.pragma_update(None, "journal_mode", "WAL")?;
             conn.pragma_update(None, "page_size", 4096)?;
@@ -593,10 +600,6 @@ impl StateMachineSqlite {
         // conn.pragma_update(None, "temp_store", "memory")?;
 
         conn.pragma_update(None, "foreign_keys", "ON")?;
-
-        // backups/snapshot restores hold an exclusive lock; 30s busy timeout stops
-        // concurrent reads failing with `SQLITE_BUSY` during those windows
-        conn.busy_timeout(Duration::from_secs(30))?;
 
         // note:
         // in tests, `mmap_size` did not show any performance benefit with the settings above
@@ -777,7 +780,7 @@ impl StateMachineSqlite {
 }
 
 impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
-    type SnapshotData = tokio::fs::File;
+    type SnapshotData = LeasedSnapshot;
     type SnapshotBuilder = SQLiteSnapshotBuilder;
 
     async fn applied_state(
@@ -1014,9 +1017,13 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
         // database was never restored from. Publishing first would leave exactly that behind.
         self.update_state_machine_(src.clone()).await?;
 
-        // Publishing, superseding and sweeping must not overlap a snapshot build: the in-memory
-        // folder lock serializes them. A node installs snapshots while it is inactive, so waiting
-        // for the lock is safe.
+        // Publishing, superseding and sweeping must not overlap a snapshot build or another install:
+        // the in-memory folder lock serializes all of them, and this install holds it across the
+        // rename and the cleanup so no build can publish beside a file being moved into place. The
+        // restore above runs before the lock on purpose - it is the long part, and a node installs
+        // snapshots while it is inactive, so waiting for the lock here is safe. A build that already
+        // holds the lock simply delays this publish until its rebuild ends; neither side waits on the
+        // other for anything the lock does not cover, so the wait always ends.
         let _folder = self.snapshot_lock.write().await;
 
         atomic_file_switch(src, &dest).await?;
@@ -1033,10 +1040,18 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<SnapshotOf<TypeConfigSqlite, Self::SnapshotData>>, io::Error> {
-        // This node runs on exactly one snapshot, so the highest id is the only candidate. The
-        // lease is taken before the boundary is read: an in-place rebuild then cannot mutate the
-        // file between reading its boundary and streaming it, so the meta and the file that go to
-        // a peer can never disagree.
+        // This read path deliberately stays outside the in-memory folder lock: a snapshot install
+        // holds that lock across its publish during a startup self-heal while openraft's recovery asks
+        // for the current snapshot, and taking the lock here would contend with it and risk a startup
+        // deadlock. The per-file streaming lease below is the read side's coordination instead, taken
+        // before the boundary is read so an in-place rebuild cannot mutate the file between reading
+        // its boundary and streaming it - the meta and the file that go to a peer can never disagree.
+        // The cost of staying outside the folder lock is that a concurrent build or install can
+        // mutate the folder between this listing and the open: a listed file gone or replaced in
+        // between fails the read (openraft retries it), and a file re-created empty by the
+        // read-write `SQLITE_OPEN_CREATE` keeps an older UUID that the next cleanup reaps. Both are
+        // bounded failures with a retry behind them, never silent corruption.
+        // This node runs on exactly one snapshot, so the highest id is the only candidate.
         let Some(name) = SQLiteSnapshotBuilder::latest_snapshot(&self.path_snapshots).await else {
             return Ok(None);
         };

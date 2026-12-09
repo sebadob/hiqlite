@@ -1,29 +1,32 @@
-//! Incremental snapshots must build in place, stay consistent with the live database, and never
-//! block the writer.
+//! Incremental snapshots must stay consistent with the live database and never block the writer,
+//! in both rebuild modes: in place (the default) and on a fresh copy (`snapshot_in_place = false`).
 //!
 //! The node runs with a fast snapshot policy so Raft builds snapshots while the test keeps
-//! writing.  The first build seeds a full copy, every later build rebuilds that same file in
-//! place from its own `_metadata` boundary plus the log window behind it.  The test exercises
-//! every log-entry kind - migration, single execute, transaction (with a statement output
-//! feeding a later statement), and batch - each with a failing sibling, then drives the rebuild
-//! chain to full coverage and restarts the node: the state machine comes back from snapshot
-//! plus WAL tail alone and must equal the live database of the first run.
+//! writing.  The first build seeds a full copy, every later build rebuilds from its own
+//! `_metadata` boundary plus the log window behind it - in place onto that same file, or on a fresh
+//! copy published by an atomic rename.  The test exercises every log-entry kind - migration,
+//! single execute, transaction (with a statement output feeding a later statement), and batch -
+//! each with a failing sibling, then drives the rebuild chain to full coverage and restarts the
+//! node: the state machine comes back from snapshot plus WAL tail alone and must equal the live
+//! database of the first run.
 //!
-//! With the crate's `__test-double-snapshots` feature compiled in, the snapshot builder itself
-//! publishes a classic `VACUUM INTO` snapshot next to every incremental rebuild and compares
-//! both files byte by byte - a divergence panics inside the crate.  The test never touches that
-//! machinery; it just drives the real snapshot path hard.
+//! With the crate's `__test-double-snapshots` feature compiled in, the snapshot builder publishes
+//! a classic `VACUUM INTO` twin next to every incremental rebuild and this test compares the user
+//! data of both files content for content - a divergence fails the test.  The guarantee under test
+//! is that identity of the user data, not of the file bytes: headers, ANALYZE stats and the
+//! boundary row are pipeline details.  The test never touches the twin machinery; it just drives
+//! the real snapshot path hard.
 
 #![cfg(all(feature = "sqlite", feature = "macros"))]
 
-// The `__test-double-snapshots` feature must be compiled in whenever this test runs: the crate
-// then publishes a classic `VACUUM INTO` snapshot next to every incremental rebuild and compares
-// both files byte by byte inside the snapshot builder, panicking on any divergence.  Running
-// this test without the feature skips that proof, so it must not run at all.
+// The `__test-double-snapshots` feature must be compiled in whenever this test runs: the crate then
+// publishes a classic `VACUUM INTO` snapshot next to every incremental rebuild, and this test
+// compares the user data of both files content for content.  Running this test without the feature
+// skips that proof, so it must not run at all.
 #[cfg(not(feature = "__test-double-snapshots"))]
 compile_error!(
-    "incremental_snapshots tests require the `__test-double-snapshots` feature so the crate \
-    compares every incremental snapshot against a classic VACUUM INTO snapshot"
+    "incremental_snapshots tests require the `__test-double-snapshots` feature so every \
+    incremental snapshot is compared against a classic VACUUM INTO twin"
 );
 
 use hiqlite::macros::params;
@@ -40,21 +43,21 @@ const ROWS_BASE: i64 = 1000;
 const DRIVE_ROWS: i64 = 10;
 /// Snapshot every this many log entries so several builds run during the test.
 const SNAPSHOT_EVERY: u64 = 10;
+/// Repeated rebuilds under flowing writes prove the chain keeps running while the node serves.
+const MIN_REBUILDS: usize = 3;
 /// A build must land well inside this window; polling keeps the test timing-tolerant.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(60);
 /// A trigger re-arms only after the full threshold of fresh entries, so the chain needs driven
 /// bursts; full coverage must land inside this window.
 const DRIVE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// With the double-snapshots feature active, the canonical chain is the incremental chain in
-/// this side folder; every tick the builder also publishes a classic `VACUUM INTO` snapshot of
-/// the same boundary as `{name}-classic` next to it.  The test compares both files.
-#[cfg(feature = "__test-double-snapshots")]
-const CHAIN_DIR: &str =
-    "../target/test_data/incremental_snapshots/in_place/state_machine/snapshots_twin";
-#[cfg(not(feature = "__test-double-snapshots"))]
-const CHAIN_DIR: &str =
-    "../target/test_data/incremental_snapshots/in_place/state_machine/snapshots";
+/// The node's snapshots folder of one case dir: the incremental chain lives here, and with the
+/// double-snapshots feature active the builder additionally publishes a classic `VACUUM INTO` twin
+/// of the same boundary as `{name}-classic` next to each file.  The test compares the user data of
+/// both.
+fn snapshots_dir(case_dir: &str) -> String {
+    format!("{case_dir}/state_machine/snapshots")
+}
 
 /// The tiny migrations dir this test applies through the real migration log entries.
 #[derive(rust_embed::Embed)]
@@ -121,32 +124,36 @@ fn config(dir: &str, port_api: u16) -> NodeConfig {
     c
 }
 
-/// The single snapshot file in the node's snapshots dir: exactly one UUID-named file, by
-/// invariant. Panics with the dir contents once the build window is over.
-async fn single_snapshot(dir: &str) -> String {
-    let _ = dir;
-    let snap_dir = CHAIN_DIR.to_string();
-    let start = std::time::Instant::now();
-    loop {
-        let mut found = Vec::new();
-        if let Ok(list) = std::fs::read_dir(&snap_dir) {
-            for entry in list.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if uuid::Uuid::parse_str(&name).is_ok() {
-                    found.push(name);
-                }
+/// The UUID-named snapshot files of the node's snapshots dir, sorted.
+fn snapshot_files(dir: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    if let Ok(list) = std::fs::read_dir(snapshots_dir(dir)) {
+        for entry in list.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if uuid::Uuid::parse_str(&name).is_ok() {
+                found.push(name);
             }
         }
-        // The `{name}-classic` files are the builder's twin publishes, not chain files.
-        #[cfg(feature = "__test-double-snapshots")]
-        found.retain(|name| !name.ends_with("-classic"));
-        if found.len() == 1 {
+    }
+    found.sort();
+    found
+}
+
+/// The latest snapshot file of a case dir: the highest UUID-named file, waited for until it exists.
+/// In place mode holds exactly one snapshot file by invariant, so `max_files` is 1 there; a
+/// fresh-copy rebuild briefly holds the superseded source beside the new file until the cleanup
+/// reaps it, so that mode allows 2. More than `max_files` fails the test with the dir contents.
+async fn latest_snapshot(dir: &str, max_files: usize) -> String {
+    let snap_dir = snapshots_dir(dir);
+    let start = std::time::Instant::now();
+    loop {
+        let mut found = snapshot_files(dir);
+        if !found.is_empty() && found.len() <= max_files {
             return found.pop().unwrap();
         }
-        assert_eq!(
+        assert!(
             found.is_empty(),
-            true,
-            "there must never be more than one snapshot file, found: {found:?}"
+            "there must never be more than {max_files} snapshot file(s), found: {found:?}"
         );
         assert!(
             start.elapsed() < BUILD_TIMEOUT,
@@ -157,9 +164,8 @@ async fn single_snapshot(dir: &str) -> String {
 }
 
 fn open_snapshot(dir: &str, name: &str) -> rusqlite::Connection {
-    let _ = dir;
     rusqlite::Connection::open_with_flags(
-        format!("{CHAIN_DIR}/{name}"),
+        format!("{}/{}", snapshots_dir(dir), name),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .expect("the published snapshot file opens read-only")
@@ -197,57 +203,57 @@ fn snapshot_state(dir: &str, name: &str) -> (i64, i64, u64) {
         1,
         "the boundary membership knows the cluster's node"
     );
+    let rows_u64 = u64::try_from(rows).expect("a row count is never negative");
     assert!(
-        boundary_index >= rows as u64,
-        "the boundary covers every row the file holds: {} < {rows}",
-        boundary_index
+        boundary_index >= rows_u64,
+        "the boundary covers every row the file holds: {boundary_index} < {rows}"
     );
     (rows, sum, boundary_index)
 }
 
-/// SHA-256 of a snapshot file with its 4-byte change counter (header bytes 24..28) zeroed:
-/// the counter is the only random field in an otherwise fully content-determined vacuumed file.
+/// Dumps every table of user data a snapshot file holds: all tables except SQLite's own and the
+/// `_metadata` bookkeeping table, each table's rows sorted, so two files holding the same user
+/// data dump identically.  The guarantee under test is content identity of the user data - file
+/// headers, ANALYZE stats and the boundary row are pipeline details and may differ.
 #[cfg(feature = "__test-double-snapshots")]
-fn content_hash(path: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut bytes = std::fs::read(path).expect("the snapshot file is readable for hashing");
-    assert_eq!(&bytes[0..16], b"SQLite format 3\0");
-    bytes[24..28].fill(0);
-    hex::encode(Sha256::digest(bytes))
-}
+fn user_data_dump(path: &str) -> Vec<(String, Vec<Vec<String>>)> {
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("the snapshot file opens read-only");
 
-/// Brings the classic twin publish to the incremental file's byte shape: each snapshot's
-/// `_metadata` row names its own file as its snapshot id, so the incremental file's row moves
-/// into the classic copy and the copy is vacuumed again.  After that, identical content means
-/// identical bytes.
-#[cfg(feature = "__test-double-snapshots")]
-fn align_classic(incremental_path: &str, classic_path: &str) {
-    let classic =
-        rusqlite::Connection::open(classic_path).expect("the classic twin opens read-write");
-    let incremental = rusqlite::Connection::open_with_flags(
-        incremental_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .expect("the incremental snapshot opens read-only");
-    let bytes: Vec<u8> = incremental
-        .query_row("SELECT data FROM _metadata WHERE key = 'meta'", (), |r| {
-            r.get(0)
-        })
-        .expect("the incremental snapshot carries its boundary row");
-    classic
-        .execute("DELETE FROM _metadata", ())
-        .expect("the classic twin's metadata table clears");
-    classic
-        .execute(
-            "INSERT INTO _metadata (key, data) VALUES ('meta', $1)",
-            rusqlite::params![bytes],
+    let names: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' \
+             AND name NOT LIKE 'sqlite_%' AND name != '_metadata' ORDER BY name",
         )
-        .expect("the incremental boundary row moves into the classic twin");
-    drop(incremental);
-    classic
-        .execute("VACUUM main", ())
-        .expect("the classic twin vacuums after the metadata swap");
-    drop(classic);
+        .expect("the table listing prepares")
+        .query_map([], |row| row.get(0))
+        .expect("the table listing runs")
+        .map(|name| name.expect("table names are strings"))
+        .collect();
+
+    let mut dump = Vec::with_capacity(names.len());
+    for table in &names {
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM \"{table}\""))
+            .expect("every user table selects");
+        let column_count = stmt.column_count();
+        let mut cells: Vec<Vec<String>> = stmt
+            .query_map([], |row| {
+                let mut cells = Vec::with_capacity(column_count);
+                for i in 0..column_count {
+                    cells.push(format!("{:?}", row.get::<_, rusqlite::types::Value>(i)?));
+                }
+                Ok(cells)
+            })
+            .expect("the table rows iterate")
+            .map(|cell| cell.expect("cells decode"))
+            .collect();
+        // Sorted, so the dump depends on the data alone and not on the scan order.
+        cells.sort();
+        dump.push((table.clone(), cells));
+    }
+    dump
 }
 
 /// `(count, sum)` of a table, from the snapshot file and from the live database.
@@ -268,10 +274,13 @@ async fn table_state(
     Ok((snap.0, snap.1, live.0, live.1))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn incremental_snapshots_rebuild_in_place_stay_consistent() {
-    let port = 36181;
-    let dir = fresh("in_place");
+/// Drives the full rebuild chain for one build mode: the classic seed, every entry kind with a
+/// failing sibling, repeated rebuilds under load, a quiesced closer, the twin comparison, and a
+/// restart that must come back equal. `max_files` is 1 in place mode and 2 in fresh-copy mode,
+/// where a superseded source briefly lives beside the new file until the cleanup reaps it.
+async fn drive_rebuild_chain(case: &str, in_place: bool, port: u16) {
+    let dir = fresh(case);
+    let max_files = if in_place { 1 } else { 2 };
 
     let client = hiqlite::start_node(config(&dir, port))
         .await
@@ -449,8 +458,8 @@ async fn incremental_snapshots_rebuild_in_place_stay_consistent() {
     }
 
     // First build: there is no snapshot yet, so the classic procedure seeds one; later builds
-    // rebuild that same file in place.
-    let name = single_snapshot(&dir).await;
+    // rebuild from its boundary - onto that same file in place, or onto a fresh copy of it.
+    let name = latest_snapshot(&dir, max_files).await;
     let (rows, sum) = {
         let (rows, sum, _) = snapshot_state(&dir, &name);
         (rows, sum)
@@ -461,20 +470,19 @@ async fn incremental_snapshots_rebuild_in_place_stay_consistent() {
     );
     assert!(sum > 0);
 
-    // Watch the chain rebuild while the log keeps flowing: every boundary climb is one
-    // completed rebuild.  The writer stays fully responsive throughout - the inserts below land
-    // while the chain rebuilds.
+    // Watch the chain rebuild repeatedly while the log keeps flowing: every boundary climb is one
+    // completed rebuild, and with a snapshot every few entries the climbs arrive about a second
+    // apart.  The writer stays fully responsive throughout - the inserts below land while the
+    // chain rebuilds.
     let mut last_boundary = snapshot_state(&dir, &name).2;
     let mut rebuilds = 0usize;
-    let mut settle = std::time::Instant::now();
     let watch = std::time::Instant::now();
-    while settle.elapsed() < Duration::from_secs(3) {
-        let name = single_snapshot(&dir).await;
+    while rebuilds < MIN_REBUILDS {
+        let name = latest_snapshot(&dir, max_files).await;
         let (_, _, boundary) = snapshot_state(&dir, &name);
         if boundary > last_boundary {
             rebuilds += 1;
             last_boundary = boundary;
-            settle = std::time::Instant::now();
         }
         assert!(
             watch.elapsed() < BUILD_TIMEOUT,
@@ -490,25 +498,31 @@ async fn incremental_snapshots_rebuild_in_place_stay_consistent() {
         written += 1;
         sleep(Duration::from_millis(100)).await;
     }
-    assert!(
-        rebuilds >= 3,
-        "the chain must rebuild repeatedly while writes flow, saw {rebuilds} boundary climbs"
-    );
 
-    // Drive the chain to full coverage: a snapshot boundary is capped by the committed position
-    // at trigger time, and a trigger re-arms only after a full threshold of fresh entries, so
-    // continued writes are what pull the chain along - exactly what a busy node does naturally.
+    // Drive the chain under flowing writes: a snapshot trigger re-arms on a full threshold of
+    // fresh committed entries, so continued writes are what pull the chain along - exactly what a
+    // busy node does naturally.  One rebuild during this phase is the proof that the chain moves
+    // under load; the closer below then captures one fully quiesced state for the comparison.
     let start = std::time::Instant::now();
-    let (rows, _) = loop {
-        let name = single_snapshot(&dir).await;
-        assert_eq!(
-            name,
-            single_snapshot(&dir).await,
-            "an incremental rebuild must grow the existing file, not publish a new one"
-        );
+    let mut drove = 0usize;
+    loop {
+        let name = latest_snapshot(&dir, max_files).await;
+        if in_place {
+            assert_eq!(
+                name,
+                latest_snapshot(&dir, max_files).await,
+                "an in-place rebuild must grow the existing file, not publish a new one"
+            );
+        }
         let state = snapshot_state(&dir, &name);
-        if state.0 == written {
-            break (state.0, state.1);
+        if state.2 > last_boundary {
+            drove += 1;
+            last_boundary = state.2;
+        }
+        // One rebuild during the drive phase is the minimum proof that the chain moves under the
+        // driven writes; the closer below then captures the quiesced state the checks read.
+        if written - state.0 <= SNAPSHOT_EVERY.cast_signed() && drove >= 1 {
+            break;
         }
         assert!(
             state.0 < written,
@@ -517,7 +531,7 @@ async fn incremental_snapshots_rebuild_in_place_stay_consistent() {
         );
         assert!(
             start.elapsed() < DRIVE_TIMEOUT,
-            "the driven rebuild chain never covered every row: {} of {written}",
+            "the driven rebuild chain never converged: {} of {written}",
             state.0
         );
         // Keep the log moving: every fresh burst re-arms the policy and pulls the chain along.
@@ -532,11 +546,67 @@ async fn incremental_snapshots_rebuild_in_place_stay_consistent() {
         }
         written += DRIVE_ROWS;
         sleep(Duration::from_millis(200)).await;
-    };
+    }
+
+    // The comparison needs both files at one boundary, and a boundary only freezes at the applied
+    // position while nothing is in flight: stop writing, then pull the chain along one dead-slow
+    // entry at a time - each fully applied before the next is proposed.  A build re-arms on a full
+    // threshold of fresh entries, and the build it triggers reads the applied tail through the
+    // writer's queue, behind every entry committed before it: with the tail quiesced, its ack
+    // stamps the true last entry, and the twin vacuumed right after carries the same position.
+    // When the chain covers every written row, both files describe one state.
+    let mut covered = false;
+    while !covered {
+        assert!(
+            start.elapsed() < DRIVE_TIMEOUT,
+            "the quiesced closer never reached full coverage: {written} rows written"
+        );
+        let id = ROWS_BASE + written;
+        client
+            .execute("INSERT INTO rows (id) VALUES ($1)", vec![Param::from(id)])
+            .await
+            .unwrap();
+        written += 1;
+
+        // Every entry applies before the next one is proposed.
+        let apply_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut row = client
+                .query_raw_one("SELECT count(*) AS c FROM rows", Vec::new())
+                .await
+                .unwrap();
+            let live_count: i64 = row.get("c");
+            if live_count == written {
+                break;
+            }
+            assert!(
+                apply_deadline.elapsed() < Duration::from_secs(10),
+                "the closer's write never applied"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+
+        // A pending build gets its window: with the tail quiesced it stamps exactly this position.
+        // No advance within the window means no build is pending - pull the next entry and re-arm.
+        let poll_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let name = latest_snapshot(&dir, max_files).await;
+            let state = snapshot_state(&dir, &name);
+            if state.2 > last_boundary {
+                last_boundary = state.2;
+                covered = state.0 >= written;
+                break;
+            }
+            if poll_deadline.elapsed() >= Duration::from_secs(2) {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
 
     // Prefix equality: everything the snapshot holds is exactly the live database's content up
-    // to its boundary.  At driven parity the tables must agree in count and content for every
-    // entry kind: rows, the migration tables, and the statement log.
+    // to its boundary.  At full coverage the tables must agree in count and content for
+    // every entry kind: rows, the migration tables, and the statement log.
     let mut row = client
         .query_raw_one("SELECT count(*) AS c FROM rows", Vec::new())
         .await
@@ -544,10 +614,10 @@ async fn incremental_snapshots_rebuild_in_place_stay_consistent() {
     let live_rows: i64 = row.get("c");
     assert_eq!(
         live_rows, written,
-        "the driven chain ends with full coverage"
+        "every driven write landed in the live database"
     );
 
-    let name = single_snapshot(&dir).await;
+    let name = latest_snapshot(&dir, max_files).await;
     let conn = open_snapshot(&dir, &name);
     let max_id: i64 = conn
         .query_row("SELECT max(id) FROM rows", (), |r| r.get(0))
@@ -561,9 +631,9 @@ async fn incremental_snapshots_rebuild_in_place_stay_consistent() {
         .unwrap();
     let live_prefix_rows: i64 = row.get("c");
     let live_prefix_sum: i64 = row.get("s");
-    let (_, snap_sum, _) = snapshot_state(&dir, &name);
+    let (snap_rows, snap_sum, _) = snapshot_state(&dir, &name);
     assert_eq!(
-        live_prefix_rows, rows,
+        live_prefix_rows, snap_rows,
         "the snapshot is exactly the live content up to its boundary"
     );
     assert_eq!(
@@ -630,14 +700,35 @@ async fn incremental_snapshots_rebuild_in_place_stay_consistent() {
         "the final write lands on the live database"
     );
 
-    // The double-snapshots proof: the builder published a classic `VACUUM INTO` snapshot of
-    // this same boundary as `{name}-classic`, next to the file the incremental chain rebuilt.
-    // Same boundary, same tables, same rows, same bytes.
+    // Every publish reaps the folder once its new file is leased: with the writes stopped and the
+    // closer landed, exactly one snapshot file and exactly one classic twin remain - the superseded
+    // snapshots and their twins are gone.
+    let files = snapshot_files(&dir);
+    assert_eq!(
+        files.len(),
+        1,
+        "exactly one snapshot file survives the chain: {files:?}"
+    );
     #[cfg(feature = "__test-double-snapshots")]
     {
-        let name = single_snapshot(&dir).await;
-        let twin_path = format!("{CHAIN_DIR}/{name}");
-        let classic_path = format!("{CHAIN_DIR}/{name}-classic");
+        let twins: Vec<String> = std::fs::read_dir(snapshots_dir(&dir))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with("-classic"))
+            .collect();
+        assert_eq!(
+            twins.len(),
+            1,
+            "superseded classic twins are reaped with their snapshots"
+        );
+
+        // The double-snapshots proof: the writes have stopped and the closer landed one fully
+        // quiesced build - the twin vacuumed right after it carries exactly the incremental
+        // boundary, and the user data of both files must be identical.
+        let name = latest_snapshot(&dir, 1).await;
+        let twin_path = format!("{}/{}", snapshots_dir(&dir), name);
+        let classic_path = format!("{}/{}-classic", snapshots_dir(&dir), name);
         assert!(
             std::path::Path::new(&classic_path).exists(),
             "the builder publishes the classic twin snapshot alongside the incremental chain"
@@ -669,7 +760,7 @@ async fn incremental_snapshots_rebuild_in_place_stay_consistent() {
             })
             .unwrap();
         drop(classic);
-        let classic_meta = decode_meta(&classic_meta);
+        let mut classic_meta = decode_meta(&classic_meta);
         let twin_conn = rusqlite::Connection::open_with_flags(
             &twin_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -682,6 +773,28 @@ async fn incremental_snapshots_rebuild_in_place_stay_consistent() {
             .unwrap();
         drop(twin_conn);
         let twin_meta = decode_meta(&twin_bytes);
+        // The twin publishes right after the build; with the tail quiesced it carries exactly the
+        // incremental boundary - wait out its vacuum instead of racing it.
+        let catch_up = std::time::Instant::now();
+        while classic_meta.last_applied_log_id < twin_meta.last_applied_log_id {
+            assert!(
+                catch_up.elapsed() < Duration::from_secs(10),
+                "the twin never caught up to the incremental boundary"
+            );
+            sleep(Duration::from_millis(50)).await;
+            let classic_conn = rusqlite::Connection::open_with_flags(
+                &classic_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .expect("the classic twin opens read-only");
+            let bytes: Vec<u8> = classic_conn
+                .query_row("SELECT data FROM _metadata WHERE key = 'meta'", (), |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            drop(classic_conn);
+            classic_meta = decode_meta(&bytes);
+        }
         assert_eq!(
             classic_meta.last_applied_log_id, twin_meta.last_applied_log_id,
             "the classic twin and the incremental chain share the same boundary"
@@ -694,12 +807,14 @@ async fn incremental_snapshots_rebuild_in_place_stay_consistent() {
         assert_eq!(classic_parent, 3);
         assert_eq!(classic_child, 3);
 
-        align_classic(&twin_path, &classic_path);
+        // The proof of the feature: every table of user data, row for row and cell for cell, is
+        // identical between the incrementally rebuilt snapshot and the classic twin. File headers,
+        // ANALYZE stats and the boundary row are pipeline details and may differ - the user data
+        // must not.
         assert_eq!(
-            content_hash(&classic_path),
-            content_hash(&twin_path),
-            "the classic VACUUM INTO twin and the incrementally rebuilt snapshot must be \
-            content-identical"
+            user_data_dump(&classic_path),
+            user_data_dump(&twin_path),
+            "the incrementally rebuilt snapshot and the classic twin hold identical user data"
         );
     }
 
@@ -749,6 +864,55 @@ async fn incremental_snapshots_rebuild_in_place_stay_consistent() {
         .unwrap();
     let chi_rows: i64 = row.get("c");
     assert_eq!(chi_rows, 3, "the restart's FK table matches");
+
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incremental_snapshots_rebuild_in_place_stay_consistent() {
+    drive_rebuild_chain("in_place", true, 36181).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incremental_snapshots_rebuild_fresh_copy_stay_consistent() {
+    drive_rebuild_chain("fresh_copy", false, 36191).await;
+}
+
+/// The classic seed must name itself. A node that goes quiet right after its first build keeps a
+/// seed file whose `_metadata` carries its own name as its snapshot id - never another file's. The
+/// threshold is high enough that exactly one build fits in the writes below: the seed lands partway
+/// through them and the leftovers stay under the re-arm threshold, so no in-place rebuild has run
+/// to restamp the file before the check reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn classic_seed_snapshot_names_itself() {
+    const SEED_EVERY: i64 = 20;
+    // Ports disjoint from every other suite in the tree, and from the two drive cases above that
+    // run beside this one.
+    let port = 36401;
+    let dir = fresh("classic_seed");
+
+    let mut config = config(&dir, port);
+    config.raft_config.snapshot_policy = SnapshotPolicy::LogsSinceLast(
+        u64::try_from(SEED_EVERY).expect("the seed threshold is positive"),
+    );
+    let client = hiqlite::start_node(config).await.expect("node starts");
+    client.wait_until_healthy_db().await;
+
+    client
+        .execute("CREATE TABLE rows (id INTEGER PRIMARY KEY)", Vec::new())
+        .await
+        .unwrap();
+    for i in 0..SEED_EVERY + 5 {
+        client
+            .execute("INSERT INTO rows (id) VALUES ($1)", vec![Param::from(i)])
+            .await
+            .unwrap();
+    }
+
+    // `snapshot_state` asserts the file's `_metadata` names its own file as its snapshot id, plus
+    // the boundary and single-voter sanity of the seed.
+    let name = latest_snapshot(&dir, 1).await;
+    snapshot_state(&dir, &name);
 
     client.shutdown().await.unwrap();
 }

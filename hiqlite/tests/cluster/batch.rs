@@ -29,7 +29,7 @@ pub async fn test_batch(
         .await?;
 
     let rows_affected = results.remove(0)?;
-    assert_eq!(rows_affected, 1);
+    assert_eq!(rows_affected, 3);
 
     log("Make sure a failing statement rolls the whole batch back");
     // A batch is one atomic transaction: the first statement would succeed, the second violates

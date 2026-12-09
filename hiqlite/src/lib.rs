@@ -78,7 +78,6 @@ pub use crate::{client::Client, error::Error};
 pub use backup::{BackupSource, DEFAULT_BACKUP_FILE_PREFIX};
 #[cfg(feature = "config-embed")]
 pub use config::REFERENCE_CONFIG;
-#[cfg(feature = "sqlite")]
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 pub use config::{
     DEFAULT_SHUTDOWN_DELAY, EncKeysArg, MIN_CLUSTER_SHUTDOWN_DELAY, NodeConfig, RaftConfig,

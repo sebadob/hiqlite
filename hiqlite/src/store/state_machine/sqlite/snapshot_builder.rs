@@ -19,9 +19,16 @@
 //!
 //! Builds, snapshot installs and the streaming lease of a snapshot file serialize on two locks. An
 //! in-memory [`RwLock`], shared with the state machine, guards every mutation of the snapshots
-//! folder, so no two folder mutations interleave. A per-file `flock` is the streaming lease: it
-//! keeps a file a peer is reading from being mutated underneath it, and an in-place build takes it
-//! exclusively for the duration of its mutation.
+//! folder, so no two folder mutations interleave. A per-file `flock` on a `{name}.lock` sidecar is
+//! the streaming lease: it keeps a file a peer is reading from being mutated underneath it, and an
+//! in-place build takes it exclusively for the duration of its mutation. The lock lives on the
+//! sidecar, never on the database file itself, because SQLite's own locking and `flock` contend on
+//! one file while builds write through SQLite under their exclusive lease.
+//!
+//! The guarantee a rebuild carries is identity of user data: the rows of the rebuilt file equal the
+//! rows of the live database at the same log boundary, compared row for row in tests against a
+//! classic `VACUUM INTO` twin. File bytes are not part of the guarantee - SQLite header fields,
+//! ANALYZE statistics and the boundary row itself are pipeline details.
 
 use crate::dto::DtoEntryCodec;
 use crate::helpers::deserialize_serde;
@@ -42,7 +49,10 @@ use rusqlite::types::Value;
 use std::fs::File as StdFile;
 use std::io;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::{RwLock, oneshot};
 use tokio::{fs, task};
 use tracing::{error, info, warn};
@@ -57,17 +67,18 @@ const FETCH_CHUNK: u64 = 2048;
 /// memory the streaming window can occupy.
 const FETCH_CHANNEL_CHUNKS: usize = 2;
 
-/// The stable file name of the classic `VACUUM` twin that the `__test-double-snapshots` feature
-/// publishes next to the incremental snapshot, so the integration test can compare them byte for
-/// byte. It is not a UUID, so no snapshot lookup ever picks it up.
-#[cfg(feature = "__test-double-snapshots")]
-const TWIN_SNAPSHOT_NAME: &str = "test_snapshot_vacuum_main";
+/// The suffix of the classic `VACUUM` twin files the `__test-double-snapshots` feature publishes
+/// next to each incremental snapshot (`{name}-classic`), so the integration test can compare the
+/// user data of both content for content. Not a UUID, so no snapshot lookup ever picks them up.
+const TWIN_SUFFIX: &str = "-classic";
 
 /// Errors of an incremental build, told apart by what they mean.
 #[derive(Debug)]
 enum BuildError {
-    /// The log window behind the snapshot is not fully in the log store. This never happens while
-    /// the purge stays snapshot-driven; it is a loud failure rather than a partial snapshot.
+    /// The log window behind the snapshot is not fully in the log store - a purge ran past it, as
+    /// after a corrupted WAL was healed and its hole cleared.  Replay can never carry state the log
+    /// no longer holds, so a build meeting this falls back to the classic vacuum of the live
+    /// database (`classic_fallback`) instead of failing or publishing a partial snapshot.
     LogWindow(String),
     /// A plain I/O failure of the build itself; the file is untouched or transaction-rolled-back.
     Io(String),
@@ -88,12 +99,51 @@ impl std::fmt::Display for BuildError {
     }
 }
 
+/// A snapshot file handed to openraft for streaming, together with the shared sidecar `flock` that
+/// keeps an in-place rebuild away until the handle is dropped. The lock lives on the `{name}.lock`
+/// sidecar and never on the database file itself: SQLite's own locking and `flock` contend on one
+/// file, and every lease holder reads and writes through SQLite.  This is the `SnapshotData` of
+/// the SQLite state machine, the network layer and the snapshot builder.
+pub struct LeasedSnapshot {
+    /// Box-pinned: `tokio::fs::File` is not `Unpin`, and streaming reads it through its
+    /// `AsyncRead` impl, which only works on a `Pin<&mut File>`.
+    file: Pin<Box<tokio::fs::File>>,
+    /// The streaming lease.  Only `publish_lease` hands a snapshot to a peer, and it always takes
+    /// one; install receivers never stream back out and carry none.
+    _lock: Option<StdFile>,
+}
+
+impl LeasedSnapshot {
+    /// Wraps a received install file for openraft's install path.  The receiving side writes the
+    /// file through its own handle and openraft never streams it back to a peer, so no lease is
+    /// taken.
+    pub(crate) fn from_received_file(file: tokio::fs::File) -> Self {
+        Self {
+            file: Box::pin(file),
+            _lock: None,
+        }
+    }
+}
+
+impl AsyncRead for LeasedSnapshot {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.get_mut().file.as_mut().poll_read(cx, buf)
+    }
+}
+
 /// How a snapshot rebuild replays the Raft log window that is missing behind the snapshot.
 ///
 /// `InPlace` (the default) mutates the existing snapshot file directly, so the node never holds
 /// more than one snapshot file.  While the rebuild mutates the file it holds an exclusive lock on
 /// it, so a snapshot that a peer is about to receive waits the seconds the rebuild takes, and then
-/// streams the fresh file.
+/// streams the fresh file.  When a shared lease already holds the file - an active send, or
+/// openraft's startup recovery holding its current snapshot while it asks for a rebuild - the
+/// exclusive lock cannot be taken without waiting behind a holder that releases only after this
+/// build ends, so that one build degrades to a fresh copy of the same base instead.
 ///
 /// `FreshCopy` rebuilds on a copy: the current snapshot file is copied to a new file first and the
 /// replay runs on that copy.  A file that may be streamed to a peer is never touched, so no send
@@ -102,7 +152,8 @@ impl std::fmt::Display for BuildError {
 ///
 /// In place is the default because the rebuild is crash-safe by construction and the wait a send
 /// takes is short.  Pick `FreshCopy` when snapshots must keep streaming while rebuilds run and the
-/// extra storage is affordable.
+/// extra storage is affordable.  A build that finds no base snapshot at all - as after a backup
+/// restore - goes through the writer's classic vacuum instead, in either mode; see `build_classic`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotBuildMode {
     /// Rebuild the latest snapshot in place, mutating the existing file directly.
@@ -142,7 +193,7 @@ pub struct SQLiteSnapshotBuilder {
 }
 
 impl RaftSnapshotBuilder<TypeConfigSqlite> for SQLiteSnapshotBuilder {
-    type SnapshotData = tokio::fs::File;
+    type SnapshotData = LeasedSnapshot;
 
     #[tracing::instrument(level = "trace", skip(self))]
     async fn build_snapshot(
@@ -160,28 +211,46 @@ impl RaftSnapshotBuilder<TypeConfigSqlite> for SQLiteSnapshotBuilder {
         // after it is not committed to the Raft log, so a build never reaches past it.
         let ack_meta = self.ack_boundary().await?;
 
-        // One folder mutation at a time. The guard is taken on a clone of the lock so it borrows a
-        // local, not `self`, and the build below can still take `&mut self`.
+        // One folder mutation at a time: this lock serializes builds against snapshot installs and
+        // every other folder mutation, and it is held for the whole build because an in-place rebuild
+        // mutates the published file step by step. The guard is taken on a clone of the lock so it
+        // borrows a local, not `self`, and the build below can still take `&mut self`. Read paths stay
+        // outside this lock by design - see `get_current_snapshot` in the state machine for why.
         let folder_lock = self.snapshot_lock.clone();
         let _folder = folder_lock.write().await;
 
         Self::sweep(&self.path_snapshots).await;
         let latest = Self::latest_snapshot(&self.path_snapshots).await;
 
-        let built = if self.snapshot_in_place == SnapshotBuildMode::InPlace {
-            match latest {
-                Some(name) => self.build_in_place(&name, &ack_meta).await,
-                None => self.build_fresh(None, &ack_meta).await,
+        let built = match latest {
+            // A build without a base file would replay the log onto an empty one - but after a
+            // backup restore the log starts over after the restored state, so replay alone can
+            // never carry that state.  The writer's classic `VACUUM main INTO` of the live
+            // database captures everything in one shot, and the database is tiny at that point.
+            // Later builds replay onto the file this produces.
+            None => self.build_classic().await,
+            Some(name) if self.snapshot_in_place == SnapshotBuildMode::InPlace => {
+                match self.build_in_place(&name, &ack_meta).await {
+                    Err(BuildError::LogWindow(reason)) => {
+                        self.classic_fallback(&name, reason).await
+                    }
+                    built => built,
+                }
             }
-        } else {
-            self.build_fresh(latest.as_ref(), &ack_meta).await
+            Some(name) => match self.build_fresh(&name, &ack_meta).await {
+                Err(BuildError::LogWindow(reason)) => self.classic_fallback(&name, reason).await,
+                built => built,
+            },
         };
-        let built = built.map_err(|err| io::Error::other(err.to_string()))?;
+        let (built, built_name) = built.map_err(|err| io::Error::other(err.to_string()))?;
 
-        // Test-only twin: a classic `VACUUM` snapshot next to the incremental one, under a stable
-        // name, so the integration test can compare the two byte for byte.
+        // Test-only twin: a classic `VACUUM INTO` snapshot of the live database next to the file
+        // this build published, under `{name}-classic`, so the integration test can compare the
+        // user data of both files content for content.
         #[cfg(feature = "__test-double-snapshots")]
-        self.publish_twin().await?;
+        {
+            self.publish_twin(&built_name).await?;
+        }
 
         Ok(built)
     }
@@ -257,11 +326,11 @@ impl SQLiteSnapshotBuilder {
             // A WAL sidecar is not debris: opening the snapshot in read-write mode recovers and
             // deletes it, which is exactly what a crashed build needs.
             let is_wal_sidecar = name.len() > 4 && name[name.len() - 4..] == *"-wal";
-            #[cfg(feature = "__test-double-snapshots")]
-            let is_twin = name == TWIN_SNAPSHOT_NAME;
-            #[cfg(not(feature = "__test-double-snapshots"))]
-            let is_twin = false;
-            if is_uuid || is_wal_sidecar || is_twin {
+            // A lease sidecar belongs to its snapshot and goes with it; deleting one under a live
+            // lease would split the lock from its holder.
+            let is_lock_sidecar = name.ends_with(".lock");
+            let is_twin = name.ends_with(TWIN_SUFFIX);
+            if is_uuid || is_wal_sidecar || is_lock_sidecar || is_twin {
                 continue;
             }
             info!("Sweeping '{name}' from the snapshots folder");
@@ -271,9 +340,12 @@ impl SQLiteSnapshotBuilder {
         }
     }
 
-    /// Deletes every snapshot file except the one to keep, skipping any that a streaming lease still
-    /// holds. A snapshot install and a fresh-copy build both supersede the previous latest and leave
-    /// it on disk, so this reaps it once the new file is published.
+    /// Full folder scan run once a new snapshot is published: every UUID snapshot except the one to
+    /// keep goes, together with its lease file and WAL sidecars, and so does every twin whose parent
+    /// is not the kept file - superseded or gone - plus any sidecar whose snapshot file is absent. A
+    /// file under an active streaming lease survives the removal and a later scan reaps it. A snapshot
+    /// install and a fresh-copy build both supersede the previous latest and leave it on disk, so
+    /// this runs once the new file is published and leased.
     pub(crate) async fn delete_old_snapshots(path_snapshots: &str, keep_name: &str) {
         let mut list = match tokio::fs::read_dir(path_snapshots).await {
             Ok(list) => list,
@@ -283,6 +355,9 @@ impl SQLiteSnapshotBuilder {
             }
         };
 
+        // The folder holds a handful of files, so one listing feeds every decision below: which
+        // snapshot files exist tells us whether a sidecar or twin belongs to a survivor.
+        let mut names = Vec::new();
         loop {
             let entry = match list.next_entry().await {
                 Ok(Some(entry)) => entry,
@@ -292,36 +367,95 @@ impl SQLiteSnapshotBuilder {
                     break;
                 }
             };
-            let name = entry.file_name();
-            let name = name.to_str().unwrap_or("UNKNOWN");
-            if name == keep_name || Uuid::parse_str(name).is_err() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+
+        for name in &names {
+            if name == keep_name {
                 continue;
             }
-            let path = entry.path();
-            match Self::remove_unleased_snapshot(&path).await {
-                Ok(true) => info!("Removing superseded snapshot {name}"),
-                Ok(false) => {
-                    info!("Keeping superseded snapshot {name}, a streaming lease still holds it");
+
+            if Uuid::parse_str(name).is_ok() {
+                // A superseded snapshot: the lease-guarded removal takes its lock sidecar and any WAL
+                // sidecar with it.
+                let path = Path::new(path_snapshots).join(name);
+                match Self::remove_unleased_snapshot(&path).await {
+                    Ok(true) => info!("Removing superseded snapshot {name}"),
+                    Ok(false) => {
+                        info!(
+                            "Keeping superseded snapshot {name}, a streaming lease still holds it"
+                        );
+                    }
+                    Err(err) => error!("Error removing superseded snapshot {name}: {err}"),
                 }
-                Err(err) => error!("Error removing superseded snapshot {name}: {err}"),
+                continue;
+            }
+
+            if let Some(parent) = name.strip_suffix(TWIN_SUFFIX) {
+                // The kept file's own twin stays for the test comparison, every other twin is debris
+                // of a superseded or gone parent and never leased, so it goes plainly.
+                if parent != keep_name && Uuid::parse_str(parent).is_ok() {
+                    info!("Removing superseded twin {name}");
+                    if let Err(err) =
+                        tokio::fs::remove_file(Path::new(path_snapshots).join(name)).await
+                    {
+                        error!("Error removing superseded twin {name}: {err}");
+                    }
+                }
+                continue;
+            }
+
+            // A WAL sidecar whose snapshot file is gone can never recover anything, so it is debris;
+            // one whose snapshot still exists belongs to a survivor or to crash recovery and stays.
+            let base = name
+                .strip_suffix("-wal")
+                .or_else(|| name.strip_suffix("-shm"))
+                .unwrap_or("");
+            if !base.is_empty()
+                && Uuid::parse_str(base).is_ok()
+                && !names.iter().any(|existing| existing == base)
+            {
+                info!("Removing orphaned sidecar {name}");
+                if let Err(err) = tokio::fs::remove_file(Path::new(path_snapshots).join(name)).await
+                {
+                    error!("Error removing orphaned sidecar {name}: {err}");
+                }
             }
         }
     }
 
-    /// Removes one snapshot file only when no streaming lease holds it. The exclusive try-lock only
-    /// succeeds when no shared lease is active, so a file a peer is reading is never unlinked, and
-    /// the lock is held across the removal so a lease cannot slip in underneath it. Returns whether
-    /// the file was removed, or `false` when a lease kept it in place.
+    /// Removes a superseded snapshot file unless a streaming lease still holds it. The lease check is
+    /// the exclusive `flock` on the `{name}.lock` sidecar: taking it proves no send reads the file, so
+    /// the snapshot, its lock file and any WAL sidecar go together, and a held lease leaves them all
+    /// alone. The lock is held across the removal so a lease cannot slip in underneath it. Returns
+    /// whether the file was removed, or `false` when a lease kept it in place.
     async fn remove_unleased_snapshot(path: &Path) -> Result<bool, io::Error> {
         let path = path.to_path_buf();
         task::spawn_blocking(move || -> Result<bool, io::Error> {
-            let file = std::fs::File::open(&path)?;
-            match file.try_lock() {
+            let lock = Self::lease_file(&path.to_string_lossy())?;
+            match lock.try_lock() {
                 Ok(()) => {
                     std::fs::remove_file(&path)?;
+                    std::fs::remove_file(Self::lease_path(&path.to_string_lossy()))?;
+                    // Sidecars of a removed snapshot can never recover anything. They only exist after
+                    // a crash mid-build or an open in flight, so a missing one is the normal case.
+                    for suffix in ["-wal", "-shm"] {
+                        let mut sidecar = path.as_os_str().to_owned();
+                        sidecar.push(suffix);
+                        match std::fs::remove_file(&sidecar) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                            Err(err) => {
+                                return Err(io::Error::other(format!(
+                                    "removing sidecar {}: {err}",
+                                    sidecar.to_string_lossy()
+                                )));
+                            }
+                        }
+                    }
                     Ok(true)
                 }
-                // The lock would block, so a shared streaming lease holds this file. Leave it.
+                // The lock would block, so a shared streaming lease holds this snapshot. Leave it.
                 Err(_) => Ok(false),
             }
         })
@@ -329,21 +463,46 @@ impl SQLiteSnapshotBuilder {
         .map_err(|err| io::Error::other(format!("lock task panicked: {err}")))?
     }
 
-    /// Opens a snapshot file for reading under a shared `flock`, as the streaming lease openraft
-    /// receives from `build_snapshot()` and `get_current_snapshot()`.
-    ///
-    /// While the lease is alive, an in-place build blocks on its exclusive lock, so a file that is
-    /// being streamed to a peer is never mutated underneath it.
-    pub(crate) async fn publish_lease(path_snapshot: &str) -> Result<tokio::fs::File, io::Error> {
-        let path = path_snapshot.to_string();
-        let file = task::spawn_blocking(move || {
-            let file = std::fs::File::open(&path)?;
-            file.lock_shared()?;
-            Ok::<std::fs::File, io::Error>(file)
-        })
-        .await??;
+    /// The path of the sidecar lock file a snapshot leases on. The lock never lives on the
+    /// database file itself: SQLite's own locking and `flock` contend on one file, and builds hold
+    /// the exclusive lease while writing through SQLite.
+    fn lease_path(path_snapshot: &str) -> String {
+        format!("{path_snapshot}.lock")
+    }
 
-        Ok(tokio::fs::File::from_std(file))
+    /// Opens the sidecar lock file of a snapshot, creating it when the snapshot was published
+    /// before any lease existed.
+    fn lease_file(path_snapshot: &str) -> Result<StdFile, io::Error> {
+        StdFile::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(Self::lease_path(path_snapshot))
+            .map_err(|err| io::Error::other(format!("open snapshot lock file: {err}")))
+    }
+
+    /// Opens a snapshot file for reading under a shared sidecar `flock`, as the streaming lease
+    /// openraft receives from `build_snapshot()` and `get_current_snapshot()`.
+    ///
+    /// While the lease is alive an in-place rebuild does not wait on it - it builds a fresh copy
+    /// instead - so a file that is being streamed to a peer is never mutated underneath it.  The
+    /// handle carries the lease until openraft drops it, and a superseded file under an active
+    /// lease is kept in place instead of being removed.
+    pub(crate) async fn publish_lease(path_snapshot: &str) -> Result<LeasedSnapshot, io::Error> {
+        let path = path_snapshot.to_string();
+        task::spawn_blocking(move || {
+            let lock = Self::lease_file(&path)?;
+            lock.lock_shared()?;
+            let file = StdFile::open(&path).map_err(|err| {
+                io::Error::other(format!("open snapshot for streaming {path}: {err}"))
+            })?;
+            Ok::<LeasedSnapshot, io::Error>(LeasedSnapshot {
+                file: Box::pin(tokio::fs::File::from_std(file)),
+                _lock: Some(lock),
+            })
+        })
+        .await?
     }
 
     // ---- build orchestration ----
@@ -365,18 +524,25 @@ impl SQLiteSnapshotBuilder {
     }
 
     /// Rebuilds the latest snapshot file in place up to `ack`. The exclusive per-file lease is held
-    /// for the whole mutation, so a streaming send on this file waits for the build instead of
-    /// reading a half-built one.
+    /// for the whole mutation, so a streaming send that starts while the rebuild runs waits for it
+    /// instead of reading a half-built one.  A build that finds the lease already taken - an active
+    /// send, or openraft holding its current snapshot across a rebuild request - rebuilds on a fresh
+    /// copy instead, because waiting there could never end: the holder releases only once this
+    /// build returns.
     async fn build_in_place(
         &mut self,
         name: &str,
         ack: &StateMachineData,
-    ) -> Result<SnapshotOf<TypeConfigSqlite, tokio::fs::File>, BuildError> {
+    ) -> Result<(SnapshotOf<TypeConfigSqlite, LeasedSnapshot>, String), BuildError> {
         let path = format!("{}/{}", self.path_snapshots, name);
 
-        // The exclusive lease, held across the whole rebuild. It blocks any streaming send on this
-        // file, and this build blocks here until an active send is done.
-        let lock = Self::lock_exclusive_file(&path).await?;
+        // The exclusive lease, held across the whole rebuild. It blocks any streaming send that
+        // starts now.  When a shared lease holds the file the wait could never end - the holder
+        // releases only after this build returns - so the build degrades to a fresh copy.
+        let Some(lock) = Self::try_lock_exclusive_file(&path).await? else {
+            warn!(snapshot = %name, "Snapshot lease held by an active send - rebuilding on a fresh copy");
+            return self.build_fresh(name, ack).await;
+        };
 
         let meta = self
             .replay_window(path.clone(), ack, name.to_string())
@@ -387,30 +553,32 @@ impl SQLiteSnapshotBuilder {
         drop(lock);
 
         let lease = Self::publish_lease(&path).await?;
-        Ok(Self::snapshot_of(lease, meta))
+        // The rebuild superseded nothing itself, but UUID files from earlier builds or from the
+        // writer era can linger in the folder: reap them now that the rebuilt file is published
+        // and leased, so only the latest one survives.
+        Self::delete_old_snapshots(&self.path_snapshots, name).await;
+        Ok((Self::snapshot_of(lease, meta), name.to_string()))
     }
 
-    /// Builds a fresh snapshot: the source snapshot (if any) is copied to a new file first and the
-    /// rebuild runs on that copy, so the source keeps serving sends unblocked. Without a source it
-    /// builds from zero, replaying the whole log onto a fresh file. The copy is published by an
-    /// atomic rename. The build does not delete the superseded source, because that would remove the
-    /// only good snapshot before the new one is published to openraft. Removing superseded files is
-    /// a cleanup concern.
+    /// Builds a fresh snapshot: the source snapshot is copied to a new file first and the rebuild
+    /// runs on that copy, so the source keeps serving sends unblocked.  A build without a source
+    /// never reaches here - `build_snapshot` sends it to `build_classic` - so the copy always has
+    /// content to replay onto.  The copy is published by an atomic rename. The build does not
+    /// delete the superseded source, because that would remove the only good snapshot before the
+    /// new one is published to openraft. Removing superseded files is a cleanup concern.
     async fn build_fresh(
         &mut self,
-        source: Option<&String>,
+        source: &str,
         ack: &StateMachineData,
-    ) -> Result<SnapshotOf<TypeConfigSqlite, tokio::fs::File>, BuildError> {
+    ) -> Result<(SnapshotOf<TypeConfigSqlite, LeasedSnapshot>, String), BuildError> {
         // The new snapshot gets a UUID name, but the rebuild runs on a temp name that is not a
         // UUID, so no snapshot lookup ever sees the half-built file before its rename publishes it.
         let new_name = Uuid::now_v7().to_string();
         let new_path = format!("{}/{}", self.path_snapshots, new_name);
         let temp_path = format!("{new_path}~");
 
-        if let Some(source_name) = source {
-            let source_path = format!("{}/{}", self.path_snapshots, source_name);
-            Self::copy_snapshot_file(&source_path, &temp_path).await?;
-        }
+        let source_path = format!("{}/{}", self.path_snapshots, source);
+        Self::copy_snapshot_file(&source_path, &temp_path).await?;
 
         let meta = self
             .replay_window(temp_path.clone(), ack, new_name.clone())
@@ -424,18 +592,83 @@ impl SQLiteSnapshotBuilder {
         // The new file is published, so the superseded sources can be reaped now, each one skipped
         // if a streaming lease still holds it.
         Self::delete_old_snapshots(&self.path_snapshots, &new_name).await;
-        Ok(Self::snapshot_of(lease, meta))
+        Ok((Self::snapshot_of(lease, meta), new_name))
+    }
+
+    /// The writer's classic `VACUUM main INTO` snapshot of the live database, used wherever
+    /// incremental replay alone can never carry state: the first snapshot of a node, after its
+    /// snapshots folder lost every file - a backup restore replaces the database but the log starts
+    /// over after the restored state - and after a purge ran past the replay window behind an
+    /// existing base (`classic_fallback`).  The live database always holds everything the node has
+    /// applied up to the ack boundary, and that boundary travels with the vacuum's answer, so no
+    /// read-back is needed.  Later builds have this file as their base and replay incrementally
+    /// onto it.
+    async fn build_classic(
+        &self,
+    ) -> Result<(SnapshotOf<TypeConfigSqlite, LeasedSnapshot>, String), BuildError> {
+        // One id serves the file name and its `_metadata` row, so this seed names itself instead of
+        // claiming another file as its own.
+        let id = Uuid::now_v7();
+        let new_name = id.to_string();
+        let new_path = format!("{}/{}", self.path_snapshots, new_name);
+
+        let (ack, rx) = oneshot::channel();
+        let req = WriterRequest::Snapshot(SnapshotRequest {
+            snapshot_id: new_name.clone(),
+            path: new_path.clone(),
+            ack,
+        });
+        self.write_tx
+            .send_async(req)
+            .await
+            .map_err(|err| BuildError::Io(format!("sql writer gone: {err}")))?;
+        // The writer persists its metadata, vacuums the live database into the file and answers
+        // with the boundary that file describes.
+        let resp = rx
+            .await
+            .map_err(|err| BuildError::Io(format!("classic snapshot ack dropped: {err}")))??;
+
+        // The file is complete the moment the writer answered; take the streaming lease over it
+        // exactly like any other published snapshot, so an in-place rebuild waits for a send on it.
+        let lease = Self::publish_lease(&new_path)
+            .await
+            .map_err(|err| BuildError::Io(format!("lease classic snapshot {new_path}: {err}")))?;
+        // Every publish path reaps the folder once its new file is leased, so debris of earlier
+        // builds or of the writer era cannot linger beside this seed.
+        Self::delete_old_snapshots(&self.path_snapshots, &new_name).await;
+        Ok((Self::snapshot_of(lease, resp.meta), new_name))
+    }
+
+    /// Builds a classic snapshot because a purge ran past the replay window behind an incremental
+    /// base.  The live database has applied everything up to the ack boundary, so the writer's
+    /// vacuum captures the state replay could no longer reach.  `build_classic` reaps the superseded
+    /// base once the new file is published; a file under an active lease survives and a later build or
+    /// install cleans it up.
+    async fn classic_fallback(
+        &self,
+        base: &str,
+        reason: String,
+    ) -> Result<(SnapshotOf<TypeConfigSqlite, LeasedSnapshot>, String), BuildError> {
+        warn!(
+            snapshot = %base,
+            reason = %reason,
+            "Purge ran past the snapshot window - classic vacuum of the live database"
+        );
+        self.build_classic().await
     }
 
     /// The test-only twin: asks the writer for a classic `VACUUM INTO` snapshot of the live
-    /// database under the stable twin name. The writer publishes it into its own fresh file, so no
-    /// lock is involved, and the integration test compares it against the incremental snapshot.
+    /// database under `{built_name}-classic`, next to the file the build published. The writer
+    /// publishes it into its own fresh file, so no lock is involved, and the integration test
+    /// compares the user data of both files against each other.
     #[cfg(feature = "__test-double-snapshots")]
-    async fn publish_twin(&self) -> Result<(), io::Error> {
+    async fn publish_twin(&self, built_name: &str) -> Result<(), io::Error> {
+        let twin_path = format!("{}/{}{TWIN_SUFFIX}", self.path_snapshots, built_name);
         let (ack, rx) = oneshot::channel();
         let req = WriterRequest::Snapshot(SnapshotRequest {
-            snapshot_id: Uuid::now_v7(),
-            path: format!("{}/{}", self.path_snapshots, TWIN_SNAPSHOT_NAME),
+            // The twin carries its own name as its id, the same way every published file does.
+            snapshot_id: format!("{built_name}{TWIN_SUFFIX}"),
+            path: twin_path.clone(),
             ack,
         });
         self.write_tx
@@ -469,6 +702,20 @@ impl SQLiteSnapshotBuilder {
         // The window between the file's own boundary and the acknowledged position.
         let last_applied = ack.last_applied_log_id;
         let boundary = last_applied.map_or(0, |log_id| log_id.index);
+        let base_meta = if let Some(meta) = base_meta {
+            meta
+        } else {
+            // An empty file rebuilds from log index 1, which is only possible while entry 1
+            // is still on disk. With nothing committed there is no window to replay at all.
+            if boundary > 0 && !Self::log_holds_index_1(&mut self.log_reader).await {
+                panic!(
+                    "snapshot {path} is empty and the Raft log no longer holds entry 1: a clean \
+                     rebuild is impossible and the data is inconsistent - the node must leave \
+                     the cluster and rejoin, resyncing from its peers"
+                );
+            }
+            StateMachineData::default()
+        };
         let from = base_meta
             .last_applied_log_id
             .map_or(1, |log_id| log_id.index + 1);
@@ -639,35 +886,123 @@ impl SQLiteSnapshotBuilder {
         StateMachineSqlite::apply_pragmas(&conn, false, 0).map_err(|err| {
             io::Error::other(format!("apply pragmas on snapshot build conn: {err}"))
         })?;
+        // The boundary table every replay commit writes into. The writer creates it at its own
+        // startup, and a build connection must too, or the first entry fails a build that starts
+        // from zero with "no such table: _metadata".
+        conn.execute(
+            r"CREATE TABLE IF NOT EXISTS _metadata
+            (
+                key  TEXT    NOT NULL
+                    CONSTRAINT _metadata_pk
+                        PRIMARY KEY,
+                data BLOB    NOT NULL
+            )",
+            (),
+        )
+        .map_err(|err| {
+            io::Error::other(format!("create _metadata on snapshot build conn: {err}"))
+        })?;
         StateMachineSqlite::overwrite_non_det_fns(&conn);
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(|err| io::Error::other(format!("set synchronous on build conn: {err}")))?;
         Ok(conn)
     }
 
-    /// Reads the boundary a snapshot file currently carries out of its `_metadata` table. A fresh
-    /// from-zero file has no `_metadata` yet, so the read fails, which is not an error: the build
-    /// then starts from log index 1. Reading the table directly saves probing `sqlite_master` for
-    /// the table first.
+    /// Reads the boundary a snapshot file currently carries out of its `_metadata` table. `None`
+    /// means the file holds no user data and no usable boundary: the caller then decides whether a
+    /// clean rebuild from log index 1 is still possible. No failure is swallowed - a file with
+    /// user data but no readable boundary is inconsistent beyond any local recovery.
+    ///
+    /// # Panics
+    /// When the file carries user tables but no usable `_metadata` boundary, or when the boundary
+    /// row cannot be decoded: both mean a corrupted snapshot whose only healing is rejoining the
+    /// cluster and resyncing from its peers.
     fn read_base_meta(
         conn: &rusqlite::Connection,
         path_snapshot: &str,
-    ) -> Result<StateMachineData, BuildError> {
-        let bytes = conn
-            .query_row("SELECT data FROM _metadata WHERE key = 'meta'", (), |row| {
-                let bytes: Vec<u8> = row.get(0)?;
-                Ok(bytes)
-            })
-            .ok();
-        let Some(bytes) = bytes else {
-            return Ok(StateMachineData::default());
+    ) -> Result<Option<StateMachineData>, BuildError> {
+        let result = conn.query_row("SELECT data FROM _metadata WHERE key = 'meta'", (), |row| {
+            let bytes: Vec<u8> = row.get(0)?;
+            Ok(bytes)
+        });
+
+        let bytes = match result {
+            Ok(bytes) => bytes,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return Self::no_usable_boundary(
+                    conn,
+                    path_snapshot,
+                    "the boundary row is missing",
+                );
+            }
+            Err(err) => {
+                return Self::no_usable_boundary(
+                    conn,
+                    path_snapshot,
+                    &format!("reading the boundary row failed: {err}"),
+                );
+            }
         };
 
-        deserialize_serde::<StateMachineData>(&bytes).map_err(|err| {
-            BuildError::Io(format!(
-                "deserializing _metadata from snapshot {path_snapshot}: {err}"
-            ))
-        })
+        match deserialize_serde::<StateMachineData>(&bytes) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(err) => Self::no_usable_boundary(
+                conn,
+                path_snapshot,
+                &format!("the boundary row does not decode: {err}"),
+            ),
+        }
+    }
+
+    /// The `_metadata` boundary is unusable. A file that still carries user data is corrupted and
+    /// can only be healed by rejoining; an empty file is a clean slate whose rebuild needs the log
+    /// to still reach back to index 1, which the caller verifies before replaying from 1.
+    ///
+    /// # Panics
+    /// When the file carries user tables: such a snapshot is inconsistent and unrecoverable
+    /// locally, and the node must rejoin and resync from its peers.
+    fn no_usable_boundary(
+        conn: &rusqlite::Connection,
+        path_snapshot: &str,
+        cause: &str,
+    ) -> Result<Option<StateMachineData>, BuildError> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' \
+                 AND name NOT LIKE 'sqlite_%' AND name != '_metadata'",
+            )
+            .map_err(|err| BuildError::Io(format!("listing tables of {path_snapshot}: {err}")))?;
+        let mut tables = Vec::new();
+        for name in stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|err| BuildError::Io(format!("listing tables of {path_snapshot}: {err}")))?
+        {
+            tables.push(name.map_err(|err| {
+                BuildError::Io(format!("listing tables of {path_snapshot}: {err}"))
+            })?);
+        }
+
+        if !tables.is_empty() {
+            panic!(
+                "snapshot {path_snapshot} carries user data ({}) but no usable _metadata boundary \
+                 ({cause}): the snapshot is inconsistent and cannot be recovered locally - the \
+                 node must leave the cluster and rejoin, resyncing from its peers",
+                tables.join(", ")
+            );
+        }
+
+        Ok(None)
+    }
+
+    /// Whether the log store still holds entry 1: a clean rebuild onto an empty snapshot can only
+    /// replay the whole history while it does.
+    async fn log_holds_index_1(
+        log_reader: &mut LogStoreReader<TypeConfigSqlite, DtoEntryCodec<TypeConfigSqlite>>,
+    ) -> bool {
+        matches!(
+            log_reader.try_get_log_entries(1..=1).await,
+            Ok(entries) if !entries.is_empty()
+        )
     }
 
     /// Replays one fetched chunk of the log window on the open snapshot connection, exactly one
@@ -909,15 +1244,19 @@ impl SQLiteSnapshotBuilder {
 
     // ---- file-level helpers ----
 
-    /// Takes the exclusive per-file `flock` and holds it for as long as the returned file lives.
-    /// This is the in-place build's guard: a streaming send on the same file blocks on its shared
-    /// lease until the build is done.
-    async fn lock_exclusive_file(path: &str) -> Result<StdFile, io::Error> {
+    /// Takes the exclusive sidecar `flock` of a snapshot without waiting, as the in-place build's
+    /// guard.  Returns `None` when a shared lease holds the file, so the caller can pick a route
+    /// that does not block behind a holder which releases only once the caller's own work is done.
+    /// The lock lives on `{name}.lock`, so the rebuild's own SQLite writes never contend with it.
+    async fn try_lock_exclusive_file(path: &str) -> Result<Option<StdFile>, io::Error> {
         let path = path.to_string();
         task::spawn_blocking(move || {
-            let file = std::fs::File::open(&path)?;
-            file.lock()?;
-            Ok(file)
+            let lock = Self::lease_file(&path)?;
+            match lock.try_lock() {
+                Ok(()) => Ok(Some(lock)),
+                // The lock would block, so a shared streaming lease holds this snapshot.
+                Err(_) => Ok(None),
+            }
         })
         .await
         .map_err(|err| io::Error::other(format!("lock task panicked: {err}")))?
@@ -948,9 +1287,9 @@ impl SQLiteSnapshotBuilder {
 
     /// Packs a streamed file handle and the boundary it carries into the snapshot openraft sends.
     pub(crate) fn snapshot_of(
-        snapshot: tokio::fs::File,
+        snapshot: LeasedSnapshot,
         meta: StateMachineData,
-    ) -> SnapshotOf<TypeConfigSqlite, tokio::fs::File> {
+    ) -> SnapshotOf<TypeConfigSqlite, LeasedSnapshot> {
         Snapshot {
             meta: SnapshotMetaOf::<TypeConfigSqlite> {
                 last_log_id: meta.last_applied_log_id,

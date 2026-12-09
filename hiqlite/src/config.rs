@@ -103,21 +103,24 @@ pub struct NodeConfig {
     pub filename_db: Cow<'static, str>,
     /// How a snapshot rebuild replays the Raft log window that is missing behind the snapshot.
     ///
-    /// `true` (default) replays it **in place**: the existing snapshot file is mutated directly,
-    /// so the node never holds more than one snapshot file.  While the rebuild mutates the file
-    /// it holds an exclusive lock on it, so a snapshot that a peer is about to receive waits the
-    /// seconds the rebuild takes, and then streams the fresh file.  A crash mid-rebuild leaves
-    /// the file at its last committed log entry with a matching metadata row, because every
-    /// entry commits its data and its metadata in one transaction.
+    /// `true` (default) rebuilds **in place**: the existing snapshot file is mutated directly, so
+    /// the node never holds more than one snapshot file.  The rebuild is crash-safe by
+    /// construction - every entry commits its data and its metadata in one transaction, so a crash
+    /// mid-rebuild leaves the file at its last committed entry with matching metadata.
     ///
-    /// `false` rebuilds on a **fresh copy**: the current snapshot file is copied to a new file
-    /// first and the replay runs on that copy.  A file that may be streamed to a peer is never
-    /// touched, so no send ever waits, but the node holds two snapshot files for the duration of
-    /// the rebuild - double the snapshot storage, plus the cost of copying the file.
+    /// In place is best effort for resource usage: when the snapshot is being sent to a peer while
+    /// the rebuild runs, that rebuild produces a fresh copy instead of mutating the file under the
+    /// send.  A send that starts during a rebuild waits the seconds the rebuild takes and then
+    /// streams the finished file.
     ///
-    /// In place is the default because the rebuild is crash-safe by construction and the wait a
-    /// send takes is short.  Pick `false` when snapshots must keep streaming while rebuilds run
-    /// and the extra storage is affordable.
+    /// `false` rebuilds on a **fresh copy** every time: the current snapshot file is copied to a
+    /// new file first and the replay runs on that copy.  A file that may be streamed to a peer is
+    /// never touched, so no send ever waits, but the node holds two snapshot files for the duration
+    /// of the rebuild - double the snapshot storage, plus the cost of copying the file.
+    ///
+    /// In place is the default because it saves the extra storage and copying in the common case.
+    /// Pick `false` when every send must run without ever waiting for a rebuild and the extra
+    /// storage is affordable.
     ///
     /// default: true
     pub snapshot_in_place: bool,

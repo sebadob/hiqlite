@@ -1,5 +1,44 @@
 # Changelog
 
+## UNRELEASED
+
+#### Batch Apply Is Atomic
+
+`Client::batch()` applies a batch as one transaction now.  Before, every statement of a batch was a
+write of its own: when a statement failed halfway, the statements before it stayed in the database
+and the response carried per-statement results, success lines included.  A batch is one transaction
+now, and a failing statement rolls the whole batch back, exactly like a `Transaction` write does.
+The response of a batch that contains a failing statement is a single `Err`, with no database
+changes behind it.
+
+This is the unit of atomicity snapshot rebuilds replay against: a snapshot is built by applying the
+Raft log window on top of a snapshot file, entry by entry, one transaction per entry.  A batch that
+commits half its statements on the live nodes would diverge from any snapshot built from the same
+log, so the live apply and the snapshot replay had to become the same unit.  Code that relied on
+"the statements before the failing one stay applied" must wrap those statements in a `Transaction`
+of its own, or handle the `Err` and re-apply what it needs.
+
+#### Snapshots Rebuild from the Raft Log Incrementally
+
+A node's snapshot is no longer only a full `VACUUM` of the live database.  After the first one, every
+rebuild takes the latest snapshot file, fetches the log window between the boundary recorded inside
+it and the position the writer has acknowledged, replays that window onto the file one entry per
+transaction, and vacuums it.  The live database is the source of the log, never of the snapshot: a
+build never touches it, so a rebuild cannot block or corrupt serving writes, and a crash mid-build
+resumes from the last committed entry on restart.  The guarantee these builds carry is that the user
+data of a rebuilt snapshot is identical to the user data of the live database at the same log
+boundary, compared row for row in tests against a classic `VACUUM INTO` twin.  File bytes are not
+part of the guarantee - headers and analyzer stats are pipeline details.
+
+#### `snapshot_in_place` Config Var
+
+`snapshot_in_place` chooses how a snapshot rebuild works, `true` by default.  In place mutates the
+existing snapshot file directly, so the node never holds more than one snapshot file.  It is best
+effort for resource usage: when the file is busy at rebuild time, most often because it is being sent
+to a peer, that rebuild produces a fresh copy instead.  `false` always rebuilds on a fresh copy, so a
+send never waits for a rebuild, at the cost of two snapshot files and the copying time during each
+rebuild.  See the configuration guide.
+
 ## v0.17.0
 
 `openraft` was updated from 0.9 to 0.10 which made quite a few optimizations possible.
@@ -149,22 +188,6 @@ cannot understand.
 
 `hiqlite::NodeMarker` is new and public, and `GET /cluster/election` answers it as `marker` - see
 the endpoint section below.
-
-#### Batch Apply Is Atomic
-
-`Client::batch()` applies a batch as one transaction now.  Before, every statement of a batch was a
-write of its own: when a statement failed halfway, the statements before it stayed in the database
-and the response carried per-statement results, success lines included.  A batch is one transaction
-now, and a failing statement rolls the whole batch back, exactly like a `Transaction` write does.
-The response of a batch that contains a failing statement is a single `Err`, with no database
-changes behind it.
-
-This is the unit of atomicity snapshot rebuilds replay against: a snapshot is built by applying the
-Raft log window on top of a snapshot file, entry by entry, one transaction per entry.  A batch that
-commits half its statements on the live nodes would diverge from any snapshot built from the same
-log, so the live apply and the snapshot replay had to become the same unit.  Code that relied on
-"the statements before the failing one stay applied" must wrap those statements in a `Transaction`
-of its own, or handle the `Err` and re-apply what it needs.
 
 #### WAL Header v2 and the Startup Replay Gate
 
