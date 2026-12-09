@@ -538,7 +538,8 @@ impl SQLiteSnapshotBuilder {
         let path = path_snapshot.to_string();
         task::spawn_blocking(move || {
             let lock = Self::lease_file(&path)?;
-            lock.lock_shared()?;
+            lock.lock_shared()
+                .map_err(|err| io::Error::other(format!("lock snapshot lease {path}: {err}")))?;
             let file = StdFile::open(&path).map_err(|err| {
                 io::Error::other(format!("open snapshot for streaming {path}: {err}"))
             })?;
@@ -631,7 +632,11 @@ impl SQLiteSnapshotBuilder {
             .await?;
 
         // The rename publishes the copy as the node's latest snapshot in one atomic step.
-        tokio::fs::rename(&temp_path, &new_path).await?;
+        tokio::fs::rename(&temp_path, &new_path)
+            .await
+            .map_err(|err| {
+                io::Error::other(format!("publishing fresh snapshot {new_name}: {err}"))
+            })?;
         Self::fsync_dir(&self.path_snapshots).await?;
 
         let lease = Self::publish_lease(&new_path).await?;
@@ -833,7 +838,11 @@ impl SQLiteSnapshotBuilder {
             // gets a sync where a directory can be opened and flushed at all - Windows refuses to
             // open one through std, so there the entry durability rides on the file sync above,
             // exactly like `atomic_file_switch` and the writer's own publish path.
-            StdFile::open(&path_for_sync)?.sync_data()?;
+            let synced = StdFile::open(&path_for_sync)
+                .map_err(|err| io::Error::other(format!("open snapshot for sync: {err}")))?;
+            synced
+                .sync_data()
+                .map_err(|err| io::Error::other(format!("sync snapshot {path_for_sync}: {err}")))?;
             #[cfg(unix)]
             if let Some(parent) = Path::new(&path_for_sync).parent() {
                 StdFile::open(parent)?.sync_data()?;
@@ -1325,10 +1334,16 @@ impl SQLiteSnapshotBuilder {
         let source = source.to_string();
         let dest = dest.to_string();
         task::spawn_blocking(move || -> Result<(), io::Error> {
-            std::fs::copy(&source, &dest)?;
+            std::fs::copy(&source, &dest).map_err(|err| {
+                io::Error::other(format!("copy snapshot {source} to {dest}: {err}"))
+            })?;
             // Make the copied bytes durable before the caller renames the file into place, so even
             // an empty replay window, which skips the rebuild fsync, publishes a complete file.
-            StdFile::open(&dest)?.sync_data()?;
+            let copied = StdFile::open(&dest)
+                .map_err(|err| io::Error::other(format!("open copied snapshot for sync: {err}")))?;
+            copied
+                .sync_data()
+                .map_err(|err| io::Error::other(format!("sync copied snapshot {dest}: {err}")))?;
             Ok(())
         })
         .await
