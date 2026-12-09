@@ -758,7 +758,7 @@ impl SQLiteSnapshotBuilder {
         } else {
             // An empty file rebuilds from log index 1, which is only possible while entry 1
             // is still on disk. With nothing committed there is no window to replay at all.
-            if boundary > 0 && !Self::log_holds_index_1(&mut self.log_reader).await {
+            if boundary > 0 && !Self::log_holds_index_1(&mut self.log_reader).await? {
                 panic!(
                     "snapshot {path} is empty and the Raft log no longer holds entry 1: a clean \
                      rebuild is impossible and the data is inconsistent - the node must leave \
@@ -1088,14 +1088,17 @@ impl SQLiteSnapshotBuilder {
     }
 
     /// Whether the log store still holds entry 1: a clean rebuild onto an empty snapshot can only
-    /// replay the whole history while it does.
+    /// replay the whole history while it does. A failing read is not absence - it propagates so
+    /// the build fails and can retry, instead of panicking about a log that may be perfectly fine.
     async fn log_holds_index_1(
         log_reader: &mut LogStoreReader<TypeConfigSqlite, DtoEntryCodec<TypeConfigSqlite>>,
-    ) -> bool {
-        matches!(
-            log_reader.try_get_log_entries(1..=1).await,
-            Ok(entries) if !entries.is_empty()
-        )
+    ) -> Result<bool, BuildError> {
+        match log_reader.try_get_log_entries(1..=1).await {
+            Ok(entries) => Ok(!entries.is_empty()),
+            Err(err) => Err(BuildError::Io(format!(
+                "checking whether the log store holds entry 1: {err}"
+            ))),
+        }
     }
 
     /// Replays one fetched chunk of the log window on the open snapshot connection, exactly one
@@ -1164,6 +1167,14 @@ impl SQLiteSnapshotBuilder {
                         // never exit on a DB operation and only ever stop on a filesystem issue,
                         // and the replay mirrors it exactly: the entry transaction rolls back
                         // whole, leaves no trace, writes no boundary row, and the replay moves on.
+                        //
+                        // The bundling is deliberate and must not be split away from the entry: on
+                        // this side the entry's data and its `_metadata` boundary commit in the same
+                        // transaction. The live writer may persist `_metadata` lazily because a
+                        // crashed database without a clean shutdown is wiped and rebuilt on the next
+                        // restart, but a snapshot file mid-build has no such fallback - it resumes
+                        // only from its last committed boundary, so data and boundary must never
+                        // disagree.
                         let txn = conn.transaction().map_err(|err| {
                             io::Error::other(format!(
                                 "opening replay transaction for entry {}: {err}",
@@ -1172,9 +1183,13 @@ impl SQLiteSnapshotBuilder {
                         })?;
 
                         let apply_res = match query {
-                            QueryWrite::Execute(q) | QueryWrite::ExecuteReturning(q) => {
+                            QueryWrite::Execute(q) => {
                                 let state_machine::Query { sql, params } = q;
                                 Self::apply_execute(&txn, &sql, params)
+                            }
+                            QueryWrite::ExecuteReturning(q) => {
+                                let state_machine::Query { sql, params } = q;
+                                Self::apply_execute_returning(&txn, &sql, params)
                             }
                             QueryWrite::Transaction(queries) => {
                                 Self::apply_transaction(&txn, queries)
@@ -1258,7 +1273,12 @@ impl SQLiteSnapshotBuilder {
         )
     }
 
-    /// Applies one `Execute` / `ExecuteReturning` statement inside the replay transaction.
+    /// Applies one `Execute` statement inside the replay transaction.
+    ///
+    /// `raw_execute` is correct for this kind on both paths: a logged `Execute` whose statement
+    /// returns rows fails the same way on the writer and here, so neither side leaves a trace of
+    /// it. The row-returning kind has its own method below, because `raw_execute` steps exactly
+    /// once and would roll a multi-row `INSERT ... RETURNING` back whole.
     fn apply_execute(txn: &Transaction<'_>, sql: &str, params: Params) -> Result<(), BuildError> {
         let mut stmt = txn
             .prepare_cached(sql)
@@ -1278,6 +1298,50 @@ impl SQLiteSnapshotBuilder {
 
         stmt.raw_execute()
             .map_err(|err| BuildError::Io(format!("replay execute {sql}: {err}")))?;
+        Ok(())
+    }
+
+    /// Applies one `ExecuteReturning` statement inside the replay transaction.
+    ///
+    /// The writer answers this kind by stepping the statement through all of its rows, so the
+    /// replay must do the same: stepping only once would land a fraction of a multi-row
+    /// `INSERT ... RETURNING`, and `raw_execute` refuses row-returning statements outright, which
+    /// would roll every such entry back whole and silently drop its rows from the snapshot. The
+    /// values are discarded - the replay has no client to answer - but every row is stepped so the
+    /// statement runs to completion exactly like on the live path.
+    fn apply_execute_returning(
+        txn: &Transaction<'_>,
+        sql: &str,
+        params: Params,
+    ) -> Result<(), BuildError> {
+        let mut stmt = txn
+            .prepare_cached(sql)
+            .map_err(|err| BuildError::Io(format!("replay preparing {sql}: {err}")))?;
+
+        for (idx, param) in params.into_iter().enumerate() {
+            let ctx = TransactionParamContext {
+                txn,
+                env: &mut TransactionEnv::default(),
+            };
+            let value = param
+                .into_sql_txn_ctx(ctx)
+                .map_err(|err| BuildError::Io(format!("replay binding param on {sql}: {err}")))?;
+            stmt.raw_bind_parameter(idx + 1, value)
+                .map_err(|err| BuildError::Io(format!("replay binding param on {sql}: {err}")))?;
+        }
+
+        let mut rows = stmt.raw_query();
+        loop {
+            match rows.next() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(err) => {
+                    return Err(BuildError::Io(format!(
+                        "replay stepping returning statement {sql}: {err}"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 

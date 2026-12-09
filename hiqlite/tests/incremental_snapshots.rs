@@ -388,6 +388,94 @@ async fn drive_rebuild_chain(case: &str, in_place: bool, port: u16) {
         "the statement output binds on the live path"
     );
 
+    // The ExecuteReturning entry kind: a RETURNING write whose rows the client reads back.  The
+    // writer steps it through all of its rows, and the replay must land every one - the single-row
+    // form, the multi-row form, and a failing sibling that must leave no trace anywhere.
+    client
+        .execute(
+            "CREATE TABLE ret (id INTEGER PRIMARY KEY, tag TEXT)",
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let mut returned = client
+        .execute_returning(
+            "INSERT INTO ret VALUES ($1, $2) RETURNING id, tag",
+            params!(1, "ret_one"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        returned.len(),
+        1,
+        "the single-row returning write answers exactly one row"
+    );
+    let mut ret_row = returned.swap_remove(0).expect("the returned row is ok");
+    let ret_id: i64 = ret_row.get("id");
+    assert_eq!(ret_id, 1, "the returned row carries the inserted id");
+
+    client
+        .execute("INSERT INTO ret VALUES ($1, $2)", params!(2, "ret_seed_a"))
+        .await
+        .unwrap();
+    client
+        .execute("INSERT INTO ret VALUES ($1, $2)", params!(3, "ret_seed_b"))
+        .await
+        .unwrap();
+    // The multi-row form: every source row is inserted and every inserted row comes back, so a
+    // replay that steps only once would land a fraction of them.
+    let multi = client
+        .execute_returning(
+            "INSERT INTO ret SELECT id + 10, tag FROM ret WHERE id < 4 RETURNING id, tag",
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        multi.len(),
+        3,
+        "the multi-row returning write answers every inserted row"
+    );
+
+    // A statement-output param fed by a RETURNING statement inside a transaction, landing on the
+    // ret table: the replay's StmtIndex binding must produce the same value on both files.
+    let res = client
+        .txn([
+            (
+                "INSERT INTO ret VALUES ($1, $2) RETURNING id, tag",
+                params!(4, "ret_stmt_src"),
+            ),
+            (
+                "INSERT INTO ret VALUES ($1, $2)",
+                params!(5, hiqlite::Param::StmtOutputIndexed(0, 1)),
+            ),
+        ])
+        .await
+        .unwrap();
+    assert!(
+        res[1].is_ok(),
+        "the statement output binds inside a transaction on the live path"
+    );
+
+    // A failing returning write: `execute_returning` reports every row as its own result, so the
+    // FK violation sits in the row slot of an Ok answer - and no trace lands in any table.
+    let mut failing = client
+        .execute_returning(
+            "INSERT INTO child VALUES ($1, 99, $2) RETURNING id",
+            params!(3, "fk violation returning"),
+        )
+        .await
+        .expect("the failing returning write answers, with its error in the row slot");
+    assert_eq!(
+        failing.len(),
+        1,
+        "the failing write answers exactly one row slot"
+    );
+    assert!(
+        failing.swap_remove(0).is_err(),
+        "the FK violation is that slot's error"
+    );
+
     // A failing transaction: whole-transaction rollback, zero trace.
     let res = client
         .txn([
@@ -672,6 +760,19 @@ async fn drive_rebuild_chain(case: &str, in_place: bool, port: u16) {
     assert_eq!(
         chi_live, 3,
         "no FK-violating row ever landed on the child table"
+    );
+
+    let (ret_snap, ret_snap_sum, ret_live, ret_live_sum) =
+        table_state(&client, &dir, &name, "ret").await.unwrap();
+    assert_eq!(
+        (ret_snap, ret_snap_sum),
+        (ret_live, ret_live_sum),
+        "the returning entries replay to the identical ret table"
+    );
+    assert_eq!(
+        (ret_live, ret_live_sum),
+        (8, 51),
+        "every returned row landed exactly once, statement output included"
     );
 
     // The snapshot also carries the migration bookkeeping table a replay must have created.

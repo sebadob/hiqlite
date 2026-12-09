@@ -56,11 +56,7 @@ const READ_CONNS_CONNECT_BUDGET: Duration = Duration::from_secs(60);
 /// Non-deterministic SQLite functions that are forbidden on raft write connections,
 /// where every node must apply the identical statement. The dashboard pre-scans
 /// manual queries against this list to return a proper error instead of the panic.
-/// The guard intercepts every form SQLite dispatches through the function table:
-/// calls with an argument list, the bare `current_*` keywords and `DEFAULT CURRENT_*`
-/// column defaults. Schema-level `DEFAULT LOCALTIME` / `DEFAULT LOCALDATETIME` are
-/// evaluated by SQLite's insert path without consulting the function table, so no
-/// registered guard can reach them.
+/// The guard intercepts every form SQLite dispatches through the function table.
 pub(crate) const FORBIDDEN_NON_DET_FNS: &[&str] = &[
     "current_date",
     "current_time",
