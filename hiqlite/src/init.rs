@@ -30,7 +30,10 @@ use std::sync::atomic::Ordering;
 use tracing::info;
 
 /// Checks if a Raft Logs / Metadata reset should be performed and deletes all logs if true.
-pub async fn check_execute_reset(base_path: &str) -> Result<bool, Error> {
+///
+/// The reset only runs on a single-node cluster. On more nodes it would rebuild the cluster from
+/// unverified local state and can leave it inconsistent, so the node refuses to start instead.
+pub async fn check_execute_reset(base_path: &str, node_count: usize) -> Result<bool, Error> {
     let do_reset = env::var("HQL_DANGER_RAFT_STATE_RESET")
         .as_deref()
         .unwrap_or("false")
@@ -38,6 +41,20 @@ pub async fn check_execute_reset(base_path: &str) -> Result<bool, Error> {
         .expect("Cannot parse HQL_DANGER_RAFT_STATE_RESET as u64");
     if !do_reset {
         return Ok(false);
+    }
+
+    if node_count > 1 {
+        return Err(Error::Config(
+            format!(
+                "HQL_DANGER_RAFT_STATE_RESET=true was set, but this node is configured as part of \
+                a {node_count}-node cluster. The reset only runs on a single-node cluster, \
+                because on more nodes it rebuilds the cluster from unverified local state and can \
+                leave it inconsistent. Restore from a verified backup instead (see \
+                docs/disaster-recovery.md), or reduce the node list to this single node first if \
+                that is what you intend."
+            )
+            .into(),
+        ));
     }
 
     warn!(
