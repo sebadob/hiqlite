@@ -341,8 +341,8 @@ impl SQLiteSnapshotBuilder {
     }
 
     /// Full folder scan run once a new snapshot is published: every UUID snapshot except the one to
-    /// keep goes, together with its lease file and WAL sidecars, and so does every twin whose parent
-    /// is not the kept file - superseded or gone - plus any sidecar whose snapshot file is absent. A
+    /// keep goes, together with its WAL sidecars, and so does every twin whose parent is not the kept
+    /// file - superseded or gone - plus any lease file or sidecar whose snapshot file is absent. A
     /// file under an active streaming lease survives the removal and a later scan reaps it. A snapshot
     /// install and a fresh-copy build both supersede the previous latest and leave it on disk, so
     /// this runs once the new file is published and leased.
@@ -405,6 +405,21 @@ impl SQLiteSnapshotBuilder {
                 continue;
             }
 
+            // A lease file whose snapshot is gone has no holder left to split the lock from: it is
+            // debris of a removal whose own lease-file delete raced a reopening, and goes plainly.
+            // One whose snapshot still exists belongs to a survivor or to a live send and stays.
+            if let Some(base) = name.strip_suffix(".lock") {
+                if Uuid::parse_str(base).is_ok() && !names.iter().any(|existing| existing == base) {
+                    info!("Removing orphaned lease file {name}");
+                    if let Err(err) =
+                        tokio::fs::remove_file(Path::new(path_snapshots).join(name)).await
+                    {
+                        error!("Error removing orphaned lease file {name}: {err}");
+                    }
+                }
+                continue;
+            }
+
             // A WAL sidecar whose snapshot file is gone can never recover anything, so it is debris;
             // one whose snapshot still exists belongs to a survivor or to crash recovery and stays.
             let base = name
@@ -426,9 +441,11 @@ impl SQLiteSnapshotBuilder {
 
     /// Removes a superseded snapshot file unless a streaming lease still holds it. The lease check is
     /// the exclusive `flock` on the `{name}.lock` sidecar: taking it proves no send reads the file, so
-    /// the snapshot, its lock file and any WAL sidecar go together, and a held lease leaves them all
-    /// alone. The lock is held across the removal so a lease cannot slip in underneath it. Returns
-    /// whether the file was removed, or `false` when a lease kept it in place.
+    /// the snapshot goes together with its WAL sidecars, and a held lease leaves them all alone. The
+    /// lease file itself is removed only after this handle to it is closed, so the deletion never races
+    /// the lock guarding it, and a removal that still fails is left to the next scan, which reaps
+    /// orphaned lease files. Returns whether the file was removed, or `false` when a lease kept it in
+    /// place.
     async fn remove_unleased_snapshot(path: &Path) -> Result<bool, io::Error> {
         let path = path.to_path_buf();
         task::spawn_blocking(move || -> Result<bool, io::Error> {
@@ -436,22 +453,31 @@ impl SQLiteSnapshotBuilder {
             match lock.try_lock() {
                 Ok(()) => {
                     std::fs::remove_file(&path)?;
-                    std::fs::remove_file(Self::lease_path(&path.to_string_lossy()))?;
                     // Sidecars of a removed snapshot can never recover anything. They only exist after
-                    // a crash mid-build or an open in flight, so a missing one is the normal case.
+                    // a crash mid-build or an open in flight, so a missing one is the normal case and
+                    // one still held is raced by a later scan, not fatal here.
                     for suffix in ["-wal", "-shm"] {
                         let mut sidecar = path.as_os_str().to_owned();
                         sidecar.push(suffix);
                         match std::fs::remove_file(&sidecar) {
                             Ok(()) => {}
                             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                            Err(err) => {
-                                return Err(io::Error::other(format!(
-                                    "removing sidecar {}: {err}",
-                                    sidecar.to_string_lossy()
-                                )));
-                            }
+                            Err(err) => warn!(
+                                "Sidecar {} of a removed snapshot stays until a later scan: {err}",
+                                sidecar.to_string_lossy()
+                            ),
                         }
+                    }
+                    // Close our handle and release the exclusive lease before the lease file goes,
+                    // so the deletion never races the lock that guards it.
+                    drop(lock);
+                    match std::fs::remove_file(Self::lease_path(&path.to_string_lossy())) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => warn!(
+                            "Lease file of removed snapshot {} stays until a later scan: {err}",
+                            path.to_string_lossy()
+                        ),
                     }
                     Ok(true)
                 }
@@ -783,8 +809,12 @@ impl SQLiteSnapshotBuilder {
 
             drop(conn);
 
-            // The file itself and its directory entry must be on disk before the build is done.
+            // The file itself must be on disk before the build is done. Its directory entry only
+            // gets a sync where a directory can be opened and flushed at all - Windows refuses to
+            // open one through std, so there the entry durability rides on the file sync above,
+            // exactly like `atomic_file_switch` and the writer's own publish path.
             StdFile::open(&path_for_sync)?.sync_data()?;
+            #[cfg(unix)]
             if let Some(parent) = Path::new(&path_for_sync).parent() {
                 StdFile::open(parent)?.sync_data()?;
             }
@@ -1279,9 +1309,15 @@ impl SQLiteSnapshotBuilder {
         .map_err(|err| io::Error::other(format!("copy task panicked: {err}")))?
     }
 
-    /// fsyncs a directory, so a rename or a removal inside it survives a crash.
+    /// fsyncs a directory, so a rename or a removal inside it survives a crash. Windows cannot open
+    /// a directory handle through std at all - the open would fail with access denied - so there this
+    /// is a no-op and the durability of folder entries rides on the file-level syncs, exactly like
+    /// `atomic_file_switch` in helpers.
     async fn fsync_dir(dir: &str) -> Result<(), io::Error> {
+        #[cfg(unix)]
         fs::File::open(dir).await?.sync_data().await?;
+        #[cfg(not(unix))]
+        let _ = dir;
         Ok(())
     }
 
