@@ -838,10 +838,7 @@ impl SQLiteSnapshotBuilder {
             // gets a sync where a directory can be opened and flushed at all - Windows refuses to
             // open one through std, so there the entry durability rides on the file sync above,
             // exactly like `atomic_file_switch` and the writer's own publish path.
-            let synced = StdFile::open(&path_for_sync)
-                .map_err(|err| io::Error::other(format!("open snapshot for sync: {err}")))?;
-            synced
-                .sync_data()
+            Self::sync_file_bytes(&path_for_sync)
                 .map_err(|err| io::Error::other(format!("sync snapshot {path_for_sync}: {err}")))?;
             #[cfg(unix)]
             if let Some(parent) = Path::new(&path_for_sync).parent() {
@@ -1339,15 +1336,23 @@ impl SQLiteSnapshotBuilder {
             })?;
             // Make the copied bytes durable before the caller renames the file into place, so even
             // an empty replay window, which skips the rebuild fsync, publishes a complete file.
-            let copied = StdFile::open(&dest)
-                .map_err(|err| io::Error::other(format!("open copied snapshot for sync: {err}")))?;
-            copied
-                .sync_data()
+            Self::sync_file_bytes(&dest)
                 .map_err(|err| io::Error::other(format!("sync copied snapshot {dest}: {err}")))?;
             Ok(())
         })
         .await
         .map_err(|err| io::Error::other(format!("copy task panicked: {err}")))?
+    }
+
+    /// Flushes a file's bytes to disk.  Windows requires a writable handle to flush a file, the same
+    /// rule `sync_file_data` in helpers and the writer's publish path follow, so the handle asks for
+    /// write access there alone and stays read-only everywhere else.
+    fn sync_file_bytes(path: &str) -> Result<(), io::Error> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(cfg!(windows))
+            .open(path)
+            .and_then(|file| file.sync_data())
     }
 
     /// fsyncs a directory, so a rename or a removal inside it survives a crash. Windows cannot open
