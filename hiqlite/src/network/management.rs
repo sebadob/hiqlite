@@ -998,7 +998,8 @@ fn leader_self_demotion_refused(node_id: NodeId) -> Error {
 }
 
 /// The local counterpart of `POST /cluster/transfer_leader`: hand the leadership of every group to
-/// one specific node.
+/// one specific node, waiting until the target leads all of them within a bounded budget and
+/// answering an `Err` when it does not.
 pub(crate) async fn local_transfer_leader(
     state: &Arc<AppState>,
     node_id: NodeId,
@@ -1021,20 +1022,53 @@ pub(crate) async fn local_transfer_leader(
         }
     }
 
-    // openraft gives up on a transfer after one election timeout, which is the election we would
-    // be facing without the transfer at all, so that is our budget too.
-    let deadline = helpers::shutdown_transfer_deadline(state);
+    // The wait budget of an API handover: openraft gives up on one transfer after one election
+    // timeout, and the groups are handed over one after the other, so two of them cover both worst
+    // cases. A 20 s floor keeps a loaded cluster from failing a handover that merely runs slowly,
+    // and the whole call stays inside the ~30 s HTTP client timeout of remote callers.
+    let mut budget_ms = 20_000_u64;
+
+    #[cfg(feature = "sqlite")]
+    {
+        budget_ms = budget_ms.max(
+            state
+                .raft_db
+                .raft
+                .config()
+                .election_timeout_max
+                .saturating_mul(2),
+        );
+    }
+    #[cfg(feature = "cache")]
+    {
+        budget_ms = budget_ms.max(
+            state
+                .raft_cache
+                .raft
+                .config()
+                .election_timeout_max
+                .saturating_mul(2),
+        );
+    }
+
+    let deadline = time::Instant::now() + Duration::from_millis(budget_ms);
 
     for raft_type in raft_types() {
         if node_id == state.id {
             continue;
         }
+        // The wait runs until this group's metrics name the target as their leader, so a handover
+        // that lands answers with the settled leadership and one that does not fails loudly
+        // instead of leaving the caller to poll for the outcome.
         let moved = helpers::transfer_leadership_to(state, &raft_type, node_id, deadline).await?;
         if !moved {
-            warn!(
-                "Leadership of the {raft_type:?} group did not move to node {node_id} - its log is \
-                 most likely behind, or it is unreachable"
-            );
+            return Err(Error::Error(
+                format!(
+                    "Leadership of the {raft_type:?} group did not move to node {node_id} within \
+                     the handover budget - its log is most likely behind, or it is unreachable"
+                )
+                .into(),
+            ));
         }
     }
 

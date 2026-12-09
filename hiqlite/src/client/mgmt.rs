@@ -347,18 +347,21 @@ impl Client {
 
     /// Hand the leadership of every Raft group to a specific node.
     ///
-    /// A transfer is a request, not a command: a target that is unreachable, or whose log is
-    /// behind, ignores it, and the answer then shows the leadership where it was. A learner can
-    /// never take over and is refused. It must run on the current leader, like `promote_node()`.
+    /// The call waits until the target leads every group - up to a handover budget of 20 seconds,
+    /// scaled with the cluster's election timeouts - and the answer then shows the settled
+    /// leadership. A target that is unreachable or whose log is behind never takes over, so the
+    /// call answers an `Err` once the budget passes instead of leaving the caller to poll for the
+    /// outcome. A learner can never take over and is refused outright. It must run on the current
+    /// leader, like `promote_node()`.
     ///
     /// # Errors
     ///
     /// The [`Error`] of the change: on an embedded client a [`Error::ClientWriteErrorDb`] style
     /// redirect when its own node is not the leader, on a remote client [`Error::Token`] when
     /// the client has no API secret, [`Error::Connect`] when the node does not answer,
-    /// [`Error::Bincode`] for an answer that cannot be deserialized, and the [`Error`] the node
-    /// reports back, and [`Error::Connect`] when the leader keeps changing during all three
-    /// attempts.
+    /// [`Error::Bincode`] for an answer that cannot be deserialized, the [`Error`] the node
+    /// reports back - which includes the handover budget passing without the target leading every
+    /// group - and [`Error::Connect`] when the leader keeps changing during all three attempts.
     pub async fn transfer_leadership(&self, node_id: NodeId) -> Result<MembersState, Error> {
         if let Some(state) = &self.inner.state {
             return management::local_transfer_leader(state, node_id).await;

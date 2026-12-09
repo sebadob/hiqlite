@@ -508,9 +508,11 @@ async fn drive_rebuild_chain(case: &str, in_place: bool, port: u16) {
         "a batch with an FK-violating statement answers a single Err"
     );
 
-    // The FK-violating batch never made it onto the log: the client probes a batch before it
-    // proposes it, the probe rejects it, and nothing of it - not even its first statement -
-    // reaches the leader.  What the log holds is exactly the successful statements.
+    // The FK-violating batch did reach the leader and took its place on the Raft log: the client
+    // proposes every batch as it comes, with no probe in front of it.  What keeps its rows out is
+    // the apply-time rollback - one transaction per batch on every node - so a failing statement
+    // drops the whole batch on the live database and in every snapshot rebuilt from the same log.
+    // The `log` table queried below therefore holds exactly the successful statements.
     let rows = client
         .query_raw("SELECT id FROM log ORDER BY id ASC", Vec::new())
         .await

@@ -28,7 +28,7 @@
 //! The guarantee a rebuild carries is identity of user data: the rows of the rebuilt file equal the
 //! rows of the live database at the same log boundary, compared row for row in tests against a
 //! classic `VACUUM INTO` twin. File bytes are not part of the guarantee - SQLite header fields,
-//! ANALYZE statistics and the boundary row itself are pipeline details.
+//! `sqlite_master` details, ANALYZE statistics and the boundary row itself are pipeline details.
 
 use crate::dto::DtoEntryCodec;
 use crate::helpers::deserialize_serde;
@@ -71,6 +71,11 @@ const FETCH_CHANNEL_CHUNKS: usize = 2;
 /// next to each incremental snapshot (`{name}-classic`), so the integration test can compare the
 /// user data of both content for content. Not a UUID, so no snapshot lookup ever picks them up.
 const TWIN_SUFFIX: &str = "-classic";
+
+/// The fixed file name a peer's snapshot streams into while it arrives, before the install renames
+/// it into place. Not a UUID, so no snapshot lookup ever picks it up, and a sweep keeps it because
+/// an install can be mid-stream while a build sweeps the folder - see `sweep` for why.
+pub(crate) const SNAPSHOT_RECEIVE_FILE: &str = "temp";
 
 /// Errors of an incremental build, told apart by what they mean.
 #[derive(Debug)]
@@ -318,9 +323,13 @@ impl SQLiteSnapshotBuilder {
         snapshot_id.map(|id| id.to_string())
     }
 
-    /// Removes debris a crashed operation left in the snapshot folder: the `temp` file of an
-    /// aborted install and the staged `.tmp` of an aborted build or publish. A running build holds
-    /// the folder lock, so there is never a live operation to race against.
+    /// Removes debris a crashed operation left in the snapshot folder: the staged `.tmp` of an
+    /// aborted build or publish, and the WAL sidecars of a staged `{uuid}~` copy that never
+    /// published. The receive file of a peer stream is kept: builds serialize folder mutations
+    /// through the folder lock, but an install validates and restores its received file before it
+    /// takes that lock, so a build sweeping here can meet a live stream writing into `temp`. An
+    /// aborted install leaves that file behind until the next stream truncates it on its first
+    /// chunk, which keeps the debris bounded.
     pub(crate) async fn sweep(path_snapshots: &str) {
         let mut list = match tokio::fs::read_dir(path_snapshots).await {
             Ok(list) => list,
@@ -342,14 +351,24 @@ impl SQLiteSnapshotBuilder {
             let name = entry.file_name();
             let name = name.to_str().unwrap_or("UNKNOWN");
             let is_uuid = Uuid::parse_str(name).is_ok();
-            // A WAL sidecar is not debris: opening the snapshot in read-write mode recovers and
-            // deletes it, which is exactly what a crashed build needs.
-            let is_wal_sidecar = name.len() > 4 && name[name.len() - 4..] == *"-wal";
+            // A WAL sidecar of a published snapshot is not debris: opening that snapshot in
+            // read-write mode recovers and deletes it, which is exactly what a crashed build
+            // needs. The sidecar of anything else - the staged `{uuid}~` copy of a crashed
+            // fresh-copy build, whose base is never published - is debris together with its base,
+            // so only a UUID base keeps a `-wal` file.
+            let is_wal_sidecar = name
+                .strip_suffix("-wal")
+                .is_some_and(|base| Uuid::parse_str(base).is_ok());
             // A lease sidecar belongs to its snapshot and goes with it; deleting one under a live
             // lease would split the lock from its holder.
             let is_lock_sidecar = name.ends_with(".lock");
             let is_twin = name.ends_with(TWIN_SUFFIX);
-            if is_uuid || is_wal_sidecar || is_lock_sidecar || is_twin {
+            // The receive file of a peer stream. Kept even when no stream is visibly running: the
+            // chunks open the file one at a time, so a sweep cannot tell an idle file from a
+            // mid-stream one, and deleting it would make the next chunk re-create it and lose the
+            // head of the received snapshot.
+            let is_receive_file = name == SNAPSHOT_RECEIVE_FILE;
+            if is_uuid || is_wal_sidecar || is_lock_sidecar || is_twin || is_receive_file {
                 continue;
             }
             info!("Sweeping '{name}' from the snapshots folder");
@@ -1003,8 +1022,10 @@ impl SQLiteSnapshotBuilder {
 
     /// Reads the boundary a snapshot file currently carries out of its `_metadata` table. `None`
     /// means the file holds no user data and no usable boundary: the caller then decides whether a
-    /// clean rebuild from log index 1 is still possible. No failure is swallowed - a file with
-    /// user data but no readable boundary is inconsistent beyond any local recovery.
+    /// clean rebuild from log index 1 is still possible. A transient read failure is not absence:
+    /// it propagates so the build fails and can retry, the way `log_holds_index_1` does for the
+    /// log store. A file with user data but no usable boundary is inconsistent beyond any local
+    /// recovery.
     ///
     /// # Panics
     /// When the file carries user tables but no usable `_metadata` boundary, or when the boundary
@@ -1027,6 +1048,11 @@ impl SQLiteSnapshotBuilder {
                     path_snapshot,
                     "the boundary row is missing",
                 );
+            }
+            Err(err) if Self::is_transient_read_error(&err) => {
+                return Err(BuildError::Io(format!(
+                    "reading the boundary row of {path_snapshot} failed: {err}"
+                )));
             }
             Err(err) => {
                 return Self::no_usable_boundary(
@@ -1112,10 +1138,17 @@ impl SQLiteSnapshotBuilder {
     ///
     /// A user query error - a bad query, or a fine query meeting a DB condition it cannot satisfy -
     /// is routine day-to-day traffic and must never fail the build. The entry's transaction rolls
-    /// back whole, leaves no trace, and writes no boundary row; the replay moves on, exactly like
-    /// the live writer, which never exits on a DB operation and only ever stops on a filesystem
-    /// issue. Only genuine FS/DB machinery failures - opening a transaction, persisting a boundary,
+    /// back whole, leaves no trace, and writes no boundary row, and the replay moves on. The live
+    /// writer answers the same query with an Err and no data, so both sides end up without the
+    /// entry. Only genuine FS/DB machinery failures - opening a transaction, persisting a boundary,
     /// committing - fail the build.
+    ///
+    /// The equivalence covers every deterministic outcome: the same entry against the same state
+    /// fails the same way on both sides. A transient condition that hits only one side can still
+    /// diverge - an outside locker of the snapshot file during a build, or a disk-pressure window
+    /// over one file and not the other - and nothing in the log records which side an entry failed
+    /// on. The replay's skipped-entry logs, each naming its entry index, are the audit trail for
+    /// exactly that case.
     ///
     /// Entries that write nothing (`RTT`, `Backup`, `Blank`, `Membership`) touch no DB, exactly
     /// like on the writer: the boundary advances with the next write entry's metadata commit, the
@@ -1123,8 +1156,9 @@ impl SQLiteSnapshotBuilder {
     /// advanced by every membership entry in the chunk, so the next chunk continues from it.
     ///
     /// # Panics
-    /// On a `Param::StmtOutput` outside a transaction, mirroring the writer's behavior for a
-    /// statement shape that can never legally reach the log.
+    /// When `writer::migrate` validates the migration state of the base file and finds a gap or a
+    /// mismatch in `_migrations`: an inconsistency that can never happen on a healthy replay and
+    /// needs a code change or a rejoin, exactly like the panic it mirrors on the live writer.
     fn apply_chunk(
         conn: &mut rusqlite::Connection,
         entries: Vec<EntryOf<TypeConfigSqlite>>,
@@ -1165,8 +1199,10 @@ impl SQLiteSnapshotBuilder {
                         // traffic - a bad query, or a fine query meeting a DB condition it cannot
                         // satisfy - so it must never fail the build. The live writer's rule is to
                         // never exit on a DB operation and only ever stop on a filesystem issue,
-                        // and the replay mirrors it exactly: the entry transaction rolls back
-                        // whole, leaves no trace, writes no boundary row, and the replay moves on.
+                        // and the replay follows it: the entry transaction rolls back whole, leaves
+                        // no trace, writes no boundary row, and the replay moves on. That holds for
+                        // every deterministic outcome - see `apply_chunk` for the transient-failure
+                        // residual and its audit trail.
                         //
                         // The bundling is deliberate and must not be split away from the entry: on
                         // this side the entry's data and its `_metadata` boundary commit in the same
@@ -1259,6 +1295,24 @@ impl SQLiteSnapshotBuilder {
             }
         }
         Ok(())
+    }
+
+    /// Whether a read failure describes a temporary condition rather than a broken snapshot: a lock
+    /// held by something outside the leases, disk pressure, or a momentary I/O error. Those fail the
+    /// build so it retries instead of panicking about a file that is only momentarily unreadable.
+    /// Every other failure stays on the corruption path - a malformed image heals no retry either.
+    fn is_transient_read_error(err: &rusqlite::Error) -> bool {
+        matches!(
+            err,
+            rusqlite::Error::SqliteFailure(failure, _)
+                if matches!(
+                    failure.code,
+                    rusqlite::ffi::ErrorCode::DatabaseBusy
+                        | rusqlite::ffi::ErrorCode::DatabaseLocked
+                        | rusqlite::ffi::ErrorCode::SystemIoFailure
+                        | rusqlite::ffi::ErrorCode::DiskFull
+                )
+        )
     }
 
     /// Whether an error is a data condition SQLite reports through its constraint family - the
@@ -1429,9 +1483,12 @@ impl SQLiteSnapshotBuilder {
     // ---- file-level helpers ----
 
     /// Takes the exclusive sidecar `flock` of a snapshot without waiting, as the in-place build's
-    /// guard.  Returns `None` when a shared lease holds the file, so the caller can pick a route
-    /// that does not block behind a holder which releases only once the caller's own work is done.
-    /// The lock lives on `{name}.lock`, so the rebuild's own SQLite writes never contend with it.
+    /// guard.  Returns `None` only when a shared lease holds the file (`WouldBlock`), so the caller
+    /// can pick a route that does not block behind a holder which releases only once the caller's
+    /// own work is done. Every other failure propagates: an unopenable lease file or a filesystem
+    /// without `flock` must fail the build loudly instead of silently downgrading it to a fresh
+    /// copy, which would pay double storage on every rebuild while hiding the cause. The lock
+    /// lives on `{name}.lock`, so the rebuild's own SQLite writes never contend with it.
     async fn try_lock_exclusive_file(path: &str) -> Result<Option<StdFile>, io::Error> {
         let path = path.to_string();
         task::spawn_blocking(move || {
@@ -1439,7 +1496,10 @@ impl SQLiteSnapshotBuilder {
             match lock.try_lock() {
                 Ok(()) => Ok(Some(lock)),
                 // The lock would block, so a shared streaming lease holds this snapshot.
-                Err(_) => Ok(None),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+                Err(std::fs::TryLockError::Error(err)) => Err(io::Error::other(format!(
+                    "locking snapshot lease {path}: {err}"
+                ))),
             }
         })
         .await
@@ -1507,11 +1567,12 @@ impl SQLiteSnapshotBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::state_machine::sqlite::param::Param;
     use openraft::EntryPayload;
     use openraft::impls::leader_id_adv::LeaderId;
     use openraft::type_config::alias::LogIdOf;
 
-    fn execute_entry(index: u64, sql: &str) -> EntryOf<TypeConfigSqlite> {
+    fn execute_entry(index: u64, sql: &str, params: Params) -> EntryOf<TypeConfigSqlite> {
         EntryOf::<TypeConfigSqlite> {
             log_id: LogIdOf::<TypeConfigSqlite> {
                 leader_id: LeaderId {
@@ -1522,7 +1583,7 @@ mod tests {
             },
             payload: EntryPayload::Normal(QueryWrite::Execute(state_machine::Query {
                 sql: std::borrow::Cow::Owned(sql.to_string()),
-                params: vec![],
+                params,
             })),
         }
     }
@@ -1551,8 +1612,8 @@ mod tests {
         .unwrap();
 
         let entries = vec![
-            execute_entry(1, "INSERT INTO child (pid) VALUES (99)"),
-            execute_entry(2, "INSERT INTO parent (id) VALUES (1)"),
+            execute_entry(1, "INSERT INTO child (pid) VALUES (99)", vec![]),
+            execute_entry(2, "INSERT INTO parent (id) VALUES (1)", vec![]),
         ];
         let mut membership = StoredMembershipOf::<TypeConfigSqlite>::default();
 
@@ -1575,5 +1636,183 @@ mod tests {
             1,
             "only the committed entry stamped its boundary"
         );
+    }
+
+    /// A `StmtOutput` param on a plain execute cannot resolve outside a transaction: binding fails
+    /// as an error, the entry transaction rolls back whole and the chunk moves on - never a panic.
+    /// Pins the behavior the old `# Panics` block of `apply_chunk` wrongly claimed for it.
+    #[test]
+    fn stmt_output_param_on_execute_rolls_back_and_continues() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS _metadata
+             (
+                 key  TEXT    NOT NULL
+                     CONSTRAINT _metadata_pk
+                         PRIMARY KEY,
+                 data BLOB    NOT NULL
+             )",
+        )
+        .unwrap();
+
+        let entries = vec![
+            execute_entry(
+                1,
+                "INSERT INTO t (id) VALUES ($1)",
+                vec![Param::StmtOutputNamed(0, "col".into())],
+            ),
+            execute_entry(2, "INSERT INTO t (id) VALUES (7)", vec![]),
+        ];
+        let mut membership = StoredMembershipOf::<TypeConfigSqlite>::default();
+
+        SQLiteSnapshotBuilder::apply_chunk(&mut conn, entries, &mut membership, "test-id")
+            .expect("a StmtOutput param on a plain execute must never panic the build");
+
+        let count = |sql: &str| -> i64 { conn.query_row(sql, (), |row| row.get(0)).unwrap() };
+        assert_eq!(
+            count("SELECT count(*) FROM t"),
+            1,
+            "only the healthy entry of the chunk landed"
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM _metadata"),
+            1,
+            "the failed entry wrote no boundary row"
+        );
+    }
+
+    /// The receive file of a peer stream survives a sweep while staged debris goes. An install
+    /// validates and restores its received file before it takes the folder lock, so a build
+    /// sweeping can meet a live stream writing into it, and deleting that file would make the next
+    /// chunk re-create it and lose the head of the received snapshot. The WAL sidecars of a staged
+    /// `{uuid}~` copy that never published go with their base, while the sidecar of a live snapshot
+    /// stays for crash recovery.
+    #[tokio::test]
+    async fn sweep_keeps_the_receive_file_and_reaps_debris() {
+        let dir = std::env::temp_dir().join(format!("hiqlite-sweep-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let published = Uuid::now_v7().to_string();
+        let live = Uuid::now_v7().to_string();
+        std::fs::write(dir.join(SNAPSHOT_RECEIVE_FILE), b"stream head").unwrap();
+        std::fs::write(dir.join(&published), b"published snapshot").unwrap();
+        std::fs::write(dir.join("aborted-publish.tmp"), b"debris").unwrap();
+        // The staged copy of a crashed fresh-copy build and its sidecars: none of it ever
+        // published, so all three are debris.
+        std::fs::write(dir.join(format!("{published}~")), b"staged copy").unwrap();
+        std::fs::write(dir.join(format!("{published}~-wal")), b"staged wal").unwrap();
+        std::fs::write(dir.join(format!("{published}~-shm")), b"staged shm").unwrap();
+        // A WAL sidecar of a live snapshot stays: opening the snapshot in read-write mode recovers
+        // and deletes it, which is exactly what a crashed build needs.
+        std::fs::write(dir.join(&live), b"live snapshot").unwrap();
+        std::fs::write(dir.join(format!("{live}-wal")), b"live wal").unwrap();
+
+        SQLiteSnapshotBuilder::sweep(dir.to_str().unwrap()).await;
+
+        assert!(
+            dir.join(SNAPSHOT_RECEIVE_FILE).exists(),
+            "the receive file of a peer stream must survive the sweep"
+        );
+        assert!(
+            dir.join(&published).exists(),
+            "a UUID snapshot is not debris"
+        );
+        assert!(
+            !dir.join("aborted-publish.tmp").exists(),
+            "staged debris of an aborted operation must go"
+        );
+        assert!(
+            !dir.join(format!("{published}~")).exists(),
+            "the staged copy of a crashed build must go"
+        );
+        assert!(
+            !dir.join(format!("{published}~-wal")).exists(),
+            "the WAL sidecar of a never-published staged copy must go"
+        );
+        assert!(
+            !dir.join(format!("{published}~-shm")).exists(),
+            "the shm sidecar of a never-published staged copy must go"
+        );
+        assert!(
+            dir.join(&live).exists(),
+            "a live snapshot survives the sweep"
+        );
+        assert!(
+            dir.join(format!("{live}-wal")).exists(),
+            "the WAL sidecar of a live snapshot stays for crash recovery"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The exclusive lease guard tells a held lease from a broken one: a shared streaming lease
+    /// yields `None` so the build degrades to a fresh copy, while an unopenable lease file fails
+    /// the build loudly instead of silently copying.
+    #[tokio::test]
+    async fn exclusive_lease_guard_tells_held_from_broken() {
+        let dir = std::env::temp_dir().join(format!("hiqlite-lease-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snapshot").to_string_lossy().into_owned();
+        std::fs::write(&path, b"").unwrap();
+
+        // A shared lease holds the snapshot: the guard reports it as held, never as a failure.
+        let lease = SQLiteSnapshotBuilder::publish_lease(&path).await.unwrap();
+        let held = SQLiteSnapshotBuilder::try_lock_exclusive_file(&path)
+            .await
+            .expect("a held lease must not fail the guard");
+        assert!(held.is_none(), "a shared streaming lease reads as held");
+        drop(lease);
+
+        // An unopenable lease file fails loudly instead of degrading to a fresh copy.
+        let broken_path = dir.join("broken").to_string_lossy().into_owned();
+        std::fs::write(&broken_path, b"").unwrap();
+        std::fs::create_dir(SQLiteSnapshotBuilder::lease_path(&broken_path)).unwrap();
+        let broken = SQLiteSnapshotBuilder::try_lock_exclusive_file(&broken_path).await;
+        assert!(
+            broken.is_err(),
+            "an unopenable lease file must fail the build: {broken:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A momentary read failure on the boundary row is not absence: it propagates so the build
+    /// fails and can retry, instead of panicking about a snapshot that is only momentarily locked.
+    #[test]
+    fn transient_read_error_on_the_boundary_row_fails_the_build() {
+        use std::time::Duration;
+
+        let path = std::env::temp_dir().join(format!("hiqlite-base-meta-{}.db", Uuid::now_v7()));
+        let path_str = path.to_str().unwrap();
+        let maker = rusqlite::Connection::open(path_str).unwrap();
+        maker
+            .execute_batch(
+                "CREATE TABLE user_table (id INTEGER PRIMARY KEY);
+                 CREATE TABLE _metadata
+                 (
+                     key  TEXT    NOT NULL
+                         CONSTRAINT _metadata_pk
+                             PRIMARY KEY,
+                     data BLOB    NOT NULL
+                 )",
+            )
+            .unwrap();
+        drop(maker);
+
+        // A second connection holds the file exclusively, so the build-side read meets SQLITE_BUSY.
+        let locker = rusqlite::Connection::open(path_str).unwrap();
+        locker.execute("BEGIN EXCLUSIVE", ()).unwrap();
+
+        let mut reader = rusqlite::Connection::open(path_str).unwrap();
+        reader.busy_timeout(Duration::from_millis(50)).unwrap();
+
+        let result = SQLiteSnapshotBuilder::read_base_meta(&reader, path_str);
+        assert!(
+            matches!(result, Err(BuildError::Io(_))),
+            "a locked boundary row must fail the build retryably: {result:?}"
+        );
+
+        drop(locker);
+        let _ = std::fs::remove_file(path_str);
     }
 }

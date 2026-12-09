@@ -40,10 +40,12 @@ The live database is the source of the log, never of the snapshot: a build never
 rebuild cannot block or corrupt serving writes, and a crash mid-build resumes from the last
 committed entry on restart. The guarantee these builds carry is that the user data of a rebuilt
 snapshot is identical to the user data of the live database at the same log boundary, compared row
-for row in tests against a classic `VACUUM INTO` twin. The SQLite header or `sqlite_master` are not
-part of this guarantee, but these also don't matter for the actual data you put into the DB. E.g.
-the header even has some bits different depending on if the snapshot was created via `VACUUM INTO`
-or via a normal connection with or without WAL mode.
+for row in tests against a classic `VACUUM INTO` twin. SQLite internals are not part of this
+guarantee: the header fields, `sqlite_master` details, SQLite's own internal tables such as the
+ANALYZE statistics in `sqlite_stat1`, and the `_metadata` boundary row that every snapshot stamps
+with its own name. None of them carry user data. E.g. the header even has some bits different
+depending on if the snapshot was created via `VACUUM INTO` or via a normal connection with or
+without WAL mode.
 
 #### `snapshot_in_place` Config Var
 
@@ -54,6 +56,17 @@ It is best effort for resource usage: when the file is busy at rebuild time, mos
 is being sent to a peer, that rebuild produces a fresh copy instead. `false` always rebuilds on a
 fresh copy, so a send never waits for a rebuild, at the cost of two snapshot files and the copying
 time during each rebuild. See the configuration guide.
+
+#### `transfer_leadership` Waits For Its Outcome
+
+`Client::transfer_leadership()` and `POST /cluster/transfer_leader` now wait until the target leads
+every Raft group, within a handover budget of at least 20 seconds scaled with the cluster's election
+timeouts, and answer with the settled leadership. Before, the call answered as soon as openraft gave
+up on the transfer and showed where the leadership happened to be, leaving every caller to poll for
+the outcome. A transfer that does not land - an unreachable target, or one whose log is behind - now
+answers an `Err` instead of a best-effort membership, so code that inspected the answered leader
+field after a transfer must handle the `Err`. The graceful-shutdown handover keeps its best-effort
+walk, because a shutdown must not stall on a handover that cannot land.
 
 ## v0.17.0
 

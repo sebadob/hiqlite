@@ -25,7 +25,9 @@ use crate::store::state_machine::memory::TypeConfigCache;
 #[cfg(feature = "sqlite")]
 use crate::store::state_machine::sqlite::TypeConfigSqlite;
 #[cfg(feature = "sqlite")]
-use crate::store::state_machine::sqlite::snapshot_builder::LeasedSnapshot;
+use crate::store::state_machine::sqlite::snapshot_builder::{
+    LeasedSnapshot, SNAPSHOT_RECEIVE_FILE,
+};
 
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use openraft::raft::{AppendEntriesRequest, SnapshotResponse};
@@ -782,9 +784,10 @@ async fn snapshot_chunk_db(
     state: &AppStateExt,
     req: SnapshotWireRequest,
 ) -> Result<SnapshotResponse<TypeConfigSqlite>, StreamingError<TypeConfigSqlite>> {
-    let (receiver, received_path) = receiver_file(&state.raft_db.path_snapshots, "temp", &req)
-        .await
-        .map_err(|err| StreamingError::Unreachable(Unreachable::new(&err)))?;
+    let (receiver, received_path) =
+        receiver_file(&state.raft_db.path_snapshots, SNAPSHOT_RECEIVE_FILE, &req)
+            .await
+            .map_err(|err| StreamingError::Unreachable(Unreachable::new(&err)))?;
 
     if !req.last {
         return Ok(SnapshotResponse::new(req.vote.into()));
