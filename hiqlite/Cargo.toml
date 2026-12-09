@@ -281,9 +281,6 @@ tikv-jemallocator = { workspace = true, optional = true }
 bincode.workspace = true
 # integration tests embed a tiny migrations dir through `client.migrate()`
 rust-embed = { workspace = true }
-# the double-snapshot test compares a snapshot's bytes by hash
-hex.workspace = true
-sha2.workspace = true
 # integration tests decode the `_metadata` row of snapshot files
 bincode-next = { workspace = true, features = ["serde"] }
 # `phf_map!` for the hand-written `CacheVariants` impls of the unit tests

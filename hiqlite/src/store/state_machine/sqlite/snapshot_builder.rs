@@ -771,8 +771,39 @@ impl SQLiteSnapshotBuilder {
             .last_applied_log_id
             .map_or(1, |log_id| log_id.index + 1);
         if from > boundary {
-            // The file is already at or ahead of the acknowledged position: nothing to replay.
-            return Ok(base_meta);
+            // The file is already at or ahead of the acknowledged position: nothing to replay and
+            // no vacuum to pay for. Its identity still gets stamped - every published file names
+            // itself, and a fresh-copy build would otherwise carry the source file's id into a file
+            // whose source is about to be reaped. The boundary stays the file's own one: it may sit
+            // ahead of the ack, and regressing it would move the snapshot backwards.
+            let mut stamped = base_meta;
+            stamped.last_snapshot_id = Some(file_name.clone());
+            let stamp_path = path;
+            let stamped = task::spawn_blocking(move || -> Result<StateMachineData, BuildError> {
+                let txn = conn.transaction().map_err(|err| {
+                    io::Error::other(format!("opening stamp transaction on {stamp_path}: {err}"))
+                })?;
+                writer::persist_metadata(&txn, &stamped).map_err(|err| {
+                    io::Error::other(format!("stamping identity on {stamp_path}: {err}"))
+                })?;
+                txn.commit().map_err(|err| {
+                    io::Error::other(format!(
+                        "committing stamp transaction on {stamp_path}: {err}"
+                    ))
+                })?;
+                // Closing the connection checkpoints the stamp into the file and removes the WAL
+                // sidecars, and the sync puts those bytes on disk before the build is done. The
+                // folder entry itself does not change - the file already existed - so there is no
+                // directory to sync here.
+                drop(conn);
+                Self::sync_file_bytes(&stamp_path).map_err(|err| {
+                    io::Error::other(format!("sync snapshot {stamp_path}: {err}"))
+                })?;
+                Ok(stamped)
+            })
+            .await
+            .map_err(|err| BuildError::Io(format!("build task panicked: {err}")))??;
+            return Ok(stamped);
         }
 
         let path_for_sync = path;
@@ -1169,12 +1200,27 @@ impl SQLiteSnapshotBuilder {
                                 };
                                 writer::persist_metadata(&txn, &meta)
                                     .map_err(|err| BuildError::Io(err.to_string()))?;
-                                txn.commit().map_err(|err| {
-                                    BuildError::Io(format!(
-                                        "committing replay transaction for entry {}: {err}",
-                                        entry.log_id.index
-                                    ))
-                                })?;
+                                if let Err(err) = txn.commit() {
+                                    // A COMMIT reports the conditions SQLite checks only at commit
+                                    // time - above all a deferred foreign key violation - and those
+                                    // are daily user errors exactly like the ones the live writer
+                                    // answers with an Err. SQLite has already rolled the entry back
+                                    // whole, so its boundary is skipped and the replay moves on.
+                                    // Only genuine machinery failures fail the build.
+                                    if Self::is_user_condition(&err) {
+                                        warn!(
+                                            "replay: entry {} rejected by a DB condition at commit \
+                                             and rolled back whole (user error, no trace, build \
+                                             continues): {err}",
+                                            entry.log_id.index
+                                        );
+                                    } else {
+                                        return Err(BuildError::Io(format!(
+                                            "committing replay transaction for entry {}: {err}",
+                                            entry.log_id.index
+                                        )));
+                                    }
+                                }
                             }
                             Err(err) => {
                                 // The entry transaction is dropped uncommitted: it rolls back whole
@@ -1198,6 +1244,18 @@ impl SQLiteSnapshotBuilder {
             }
         }
         Ok(())
+    }
+
+    /// Whether an error is a data condition SQLite reports through its constraint family - the
+    /// daily user errors a COMMIT can carry for deferred foreign keys - rather than machinery like
+    /// disk full or I/O trouble. Constraint errors roll their transaction back by themselves and
+    /// are exactly what the live writer answers with an Err, so replay treats them the same way.
+    fn is_user_condition(err: &rusqlite::Error) -> bool {
+        matches!(
+            err,
+            rusqlite::Error::SqliteFailure(failure, _)
+                if failure.code == rusqlite::ffi::ErrorCode::ConstraintViolation
+        )
     }
 
     /// Applies one `Execute` / `ExecuteReturning` statement inside the replay transaction.
@@ -1379,5 +1437,79 @@ impl SQLiteSnapshotBuilder {
             },
             snapshot,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openraft::EntryPayload;
+    use openraft::impls::leader_id_adv::LeaderId;
+    use openraft::type_config::alias::LogIdOf;
+
+    fn execute_entry(index: u64, sql: &str) -> EntryOf<TypeConfigSqlite> {
+        EntryOf::<TypeConfigSqlite> {
+            log_id: LogIdOf::<TypeConfigSqlite> {
+                leader_id: LeaderId {
+                    term: 1u64,
+                    node_id: 1u64,
+                },
+                index,
+            },
+            payload: EntryPayload::Normal(QueryWrite::Execute(state_machine::Query {
+                sql: std::borrow::Cow::Owned(sql.to_string()),
+                params: vec![],
+            })),
+        }
+    }
+
+    /// A deferred foreign key violation is reported by SQLite at COMMIT time, not at the statement.
+    /// It is a daily user error: the entry rolls back whole and the build moves on, exactly like
+    /// the live writer answering an Err for a query that cannot succeed. Only machinery fails the
+    /// build, so this test pins that a violating entry neither aborts the chunk nor leaves a trace.
+    #[test]
+    fn commit_time_constraint_violation_skips_the_entry_and_never_fails_the_build() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE child (
+                 pid INTEGER NOT NULL REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TABLE IF NOT EXISTS _metadata
+             (
+                 key  TEXT    NOT NULL
+                     CONSTRAINT _metadata_pk
+                         PRIMARY KEY,
+                 data BLOB    NOT NULL
+             )",
+        )
+        .unwrap();
+
+        let entries = vec![
+            execute_entry(1, "INSERT INTO child (pid) VALUES (99)"),
+            execute_entry(2, "INSERT INTO parent (id) VALUES (1)"),
+        ];
+        let mut membership = StoredMembershipOf::<TypeConfigSqlite>::default();
+
+        SQLiteSnapshotBuilder::apply_chunk(&mut conn, entries, &mut membership, "test-id")
+            .expect("a user query error must never fail the build");
+
+        let count = |sql: &str| -> i64 { conn.query_row(sql, (), |row| row.get(0)).unwrap() };
+        assert_eq!(
+            count("SELECT count(*) FROM child"),
+            0,
+            "the deferred FK violation rolled back whole"
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM parent"),
+            1,
+            "the healthy entry of the same chunk committed"
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM _metadata"),
+            1,
+            "only the committed entry stamped its boundary"
+        );
     }
 }

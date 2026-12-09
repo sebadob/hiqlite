@@ -56,10 +56,20 @@ const READ_CONNS_CONNECT_BUDGET: Duration = Duration::from_secs(60);
 /// Non-deterministic SQLite functions that are forbidden on raft write connections,
 /// where every node must apply the identical statement. The dashboard pre-scans
 /// manual queries against this list to return a proper error instead of the panic.
+/// The guard intercepts every form SQLite dispatches through the function table:
+/// calls with an argument list, the bare `current_*` keywords and `DEFAULT CURRENT_*`
+/// column defaults. Schema-level `DEFAULT LOCALTIME` / `DEFAULT LOCALDATETIME` are
+/// evaluated by SQLite's insert path without consulting the function table, so no
+/// registered guard can reach them.
 pub(crate) const FORBIDDEN_NON_DET_FNS: &[&str] = &[
+    "current_date",
+    "current_time",
+    "current_timestamp",
     "date",
     "datetime",
     "julianday",
+    "localtime",
+    "localdatetime",
     "now",
     "random",
     "randomblob",
@@ -1228,18 +1238,39 @@ mod tests {
         assert_eq!(one, 1);
 
         // every registered function panics, not just `now()` - "unwinding panic" proves
-        // the call reached our closure, not a missing function
+        // the call reached our closure, not a missing function. The `current_*` keywords take
+        // no parentheses - SQLite parses them bare only - every other name is a call.
         for name in FORBIDDEN_NON_DET_FNS {
+            let sql = if name.starts_with("current_") {
+                format!("SELECT {name}")
+            } else {
+                format!("SELECT {name}()")
+            };
             let err = conn
-                .query_row(&format!("SELECT {name}()"), (), |row| {
-                    row.get::<_, String>(0)
-                })
+                .query_row(&sql, (), |row| row.get::<_, String>(0))
                 .unwrap_err();
             assert!(
                 err.to_string().contains("unwinding panic"),
                 "{name} did not panic: {err}"
             );
         }
+
+        // The keyword forms without parentheses dispatch through the same table, and a
+        // `DEFAULT CURRENT_TIMESTAMP` column reaches the guard when SQLite evaluates the
+        // default at INSERT time.
+        let err = conn
+            .query_row("SELECT current_timestamp", (), |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("unwinding panic"));
+
+        conn.execute_batch("CREATE TABLE guarded_defaults (v TEXT DEFAULT CURRENT_TIMESTAMP)")
+            .unwrap();
+        let err = conn
+            .execute("INSERT INTO guarded_defaults DEFAULT VALUES", ())
+            .unwrap_err();
+        assert!(err.to_string().contains("unwinding panic"));
     }
 }
 

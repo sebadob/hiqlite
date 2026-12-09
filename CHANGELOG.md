@@ -2,42 +2,58 @@
 
 ## UNRELEASED
 
-#### Batch Apply Is Atomic
+### Breaking
 
-`Client::batch()` applies a batch as one transaction now.  Before, every statement of a batch was a
-write of its own: when a statement failed halfway, the statements before it stayed in the database
-and the response carried per-statement results, success lines included.  A batch is one transaction
-now, and a failing statement rolls the whole batch back, exactly like a `Transaction` write does.
-The response of a batch that contains a failing statement is a single `Err`, with no database
-changes behind it.
+#### Batches apply as one transaction, and the shapes around them change
+
+`Client::batch()` runs every statement inside a single transaction: a failing statement rolls the
+whole batch back and the call answers a single `Err`, exactly like a `Transaction` write does.
+Before, every statement was a write of its own, so a batch that failed halfway kept the statements
+before it applied and answered with per-statement results. This change was necessary to make the
+new WAL-based snapshotting possible and guarantee consistency during replay while providing crash
+safety.
+
+Shapes to adjust (batch API only):
+
+- A statement that returns rows (`SELECT`, `INSERT ... RETURNING`) fails the whole batch. Batches
+  carry statements that modify, not statements that answer. This was the behavior before as well.
+  The only difference is that such a statement would not apply valid queries in the batch coming
+  before such one.
+- Transaction control inside a batch is gone. A batch carrying its own `BEGIN` fails, and one
+  carrying `COMMIT` or `ROLLBACK` ends the wrapper transaction underneath the apply. Wrap such
+  statements in a `Transaction` write instead.
+- Code that relied on "the statements before the failing one stay applied" must wrap those
+  statements in a `Transaction` of its own, or handle the `Err` and re-apply what it needs.
 
 This is the unit of atomicity snapshot rebuilds replay against: a snapshot is built by applying the
-Raft log window on top of a snapshot file, entry by entry, one transaction per entry.  A batch that
-commits half its statements on the live nodes would diverge from any snapshot built from the same
-log, so the live apply and the snapshot replay had to become the same unit.  Code that relied on
-"the statements before the failing one stay applied" must wrap those statements in a `Transaction`
-of its own, or handle the `Err` and re-apply what it needs.
+Raft log window entry by entry, so a batch that commits half its statements on the live nodes would
+diverge from any snapshot built from the same log.
 
 #### Snapshots Rebuild from the Raft Log Incrementally
 
-A node's snapshot is no longer only a full `VACUUM` of the live database.  After the first one, every
-rebuild takes the latest snapshot file, fetches the log window between the boundary recorded inside
-it and the position the writer has acknowledged, replays that window onto the file one entry per
-transaction, and vacuums it.  The live database is the source of the log, never of the snapshot: a
-build never touches it, so a rebuild cannot block or corrupt serving writes, and a crash mid-build
-resumes from the last committed entry on restart.  The guarantee these builds carry is that the user
-data of a rebuilt snapshot is identical to the user data of the live database at the same log
-boundary, compared row for row in tests against a classic `VACUUM INTO` twin.  File bytes are not
-part of the guarantee - headers and analyzer stats are pipeline details.
+A node's snapshot is no longer only a full `VACUUM` of the live database (by default). After the
+first one, every rebuild takes the latest snapshot file, fetches the log window between the boundary
+recorded inside it and the position the writer has acknowledged, replays that window onto the file
+one entry per transaction, and vacuums it.
+
+The live database is the source of the log, never of the snapshot: a build never touches it, so a
+rebuild cannot block or corrupt serving writes, and a crash mid-build resumes from the last
+committed entry on restart. The guarantee these builds carry is that the user data of a rebuilt
+snapshot is identical to the user data of the live database at the same log boundary, compared row
+for row in tests against a classic `VACUUM INTO` twin. The SQLite header or `sqlite_master` are not
+part of this guarantee, but these also don't matter for the actual data you put into the DB. E.g.
+the header even has some bits different depending on if the snapshot was created via `VACUUM INTO`
+or via a normal connection with or without WAL mode.
 
 #### `snapshot_in_place` Config Var
 
-`snapshot_in_place` chooses how a snapshot rebuild works, `true` by default.  In place mutates the
-existing snapshot file directly, so the node never holds more than one snapshot file.  It is best
-effort for resource usage: when the file is busy at rebuild time, most often because it is being sent
-to a peer, that rebuild produces a fresh copy instead.  `false` always rebuilds on a fresh copy, so a
-send never waits for a rebuild, at the cost of two snapshot files and the copying time during each
-rebuild.  See the configuration guide.
+`snapshot_in_place` chooses how a snapshot rebuild works, `true` by default. In place mutates the
+existing snapshot file directly, so the node doe not hold more than one snapshot file.
+
+It is best effort for resource usage: when the file is busy at rebuild time, most often because it
+is being sent to a peer, that rebuild produces a fresh copy instead. `false` always rebuilds on a
+fresh copy, so a send never waits for a rebuild, at the cost of two snapshot files and the copying
+time during each rebuild. See the configuration guide.
 
 ## v0.17.0
 
@@ -367,22 +383,22 @@ nothing is taken and handed back on every query. The `deadpool` dependency is go
   (4.6 MB), every query a range scan of 100 of them. Queries per second, and the median latency of
   one read.
 
-    | the read                                     | pool today  | new, shipped |
-    | -------------------------------------------- | ----------- | ------------ |
-    | `query_map()`, the typed row from owned rows | 107k / 73µs | 162k / 48µs  |
-    | the same row mapped from the borrowed row    | 127k / 62µs | 215k / 36µs  |
-    | the wide row built through the owned form    | 90k / 87µs  | 124k / 61µs  |
-    | a typed row, one integer column              | 186k / 42µs | 350k / 22µs  |
-    | the same narrow row through the owned form   | 166k / 48µs | 299k / 25µs  |
-    | a cached `SELECT 1`                          | 274k / 24µs | 538k / 13µs  |
+  | the read                                     | pool today  | new, shipped |
+  | -------------------------------------------- | ----------- | ------------ |
+  | `query_map()`, the typed row from owned rows | 107k / 73µs | 162k / 48µs  |
+  | the same row mapped from the borrowed row    | 127k / 62µs | 215k / 36µs  |
+  | the wide row built through the owned form    | 90k / 87µs  | 124k / 61µs  |
+  | a typed row, one integer column              | 186k / 42µs | 350k / 22µs  |
+  | the same narrow row through the owned form   | 166k / 48µs | 299k / 25µs  |
+  | a cached `SELECT 1`                          | 274k / 24µs | 538k / 13µs  |
 
-    Against the pool as it ships today, the five real queries gain +37% to +88% in throughput and
-    30% to 49% in median latency, and the cached `SELECT 1` doubles. Against the fastest shared
-    connections can answer at all - the same queries through the same pool with its async handoff
-    taken out - the new path runs at +75% to +110% of that ceiling on the five real queries, and at
-    +60% of it on the cached `SELECT 1`. That ceiling is a burst ceiling: it parks its waits outside
-    the measured query and its own worst read is 0.4 ms to 2.9 ms, so it is a throughput ratio and
-    not a latency one.
+  Against the pool as it ships today, the five real queries gain +37% to +88% in throughput and
+  30% to 49% in median latency, and the cached `SELECT 1` doubles. Against the fastest shared
+  connections can answer at all - the same queries through the same pool with its async handoff
+  taken out - the new path runs at +75% to +110% of that ceiling on the five real queries, and at
+  +60% of it on the cached `SELECT 1`. That ceiling is a burst ceiling: it parks its waits outside
+  the measured query and its own worst read is 0.4 ms to 2.9 ms, so it is a throughput ratio and
+  not a latency one.
 
 - A streaming read runs on one of these threads for as long as you consume it, so a node serves at
   most `read_pool_size` streams at once. Streams you never read starve the other local reads.
@@ -1165,17 +1181,17 @@ State Machine are fully compatible.
 #### Other Breaking Changes
 
 - The following config vars have been renamed:
-    ```
-    health_check_delay_secs     -> health_check_delay
-    HQL_HEALTH_CHECK_DELAY_SECS -> HQL_HEALTH_CHECK_DELAY
-    backup_keep_days            -> backup_keep_for
-    HQL_BACKUP_KEEP_DAYS        -> HQL_BACKUP_KEEP_FOR
-    backup_keep_days_local      -> backup_keep_for_local
-    HQL_BACKUP_KEEP_DAYS_LOCAL  -> HQL_BACKUP_KEEP_FOR_LOCAL
-    ```
-    Apart from that, all these values are now of type `Duration`. This means you can either provide an Integer, and they
-    will be interpreted as seconds, or you provide them as a String like '120s', '2m', '3h', ..., and they will be parsed
-    with the given unit. The available units are: `s, m, h, d, w, y`.
+  ```
+  health_check_delay_secs     -> health_check_delay
+  HQL_HEALTH_CHECK_DELAY_SECS -> HQL_HEALTH_CHECK_DELAY
+  backup_keep_days            -> backup_keep_for
+  HQL_BACKUP_KEEP_DAYS        -> HQL_BACKUP_KEEP_FOR
+  backup_keep_days_local      -> backup_keep_for_local
+  HQL_BACKUP_KEEP_DAYS_LOCAL  -> HQL_BACKUP_KEEP_FOR_LOCAL
+  ```
+  Apart from that, all these values are now of type `Duration`. This means you can either provide an Integer, and they
+  will be interpreted as seconds, or you provide them as a String like '120s', '2m', '3h', ..., and they will be parsed
+  with the given unit. The available units are: `s, m, h, d, w, y`.
 - The `listen_notify_local` feature was dropped and folded into `listen_notify`. The `*_local` feature only existed
   to prevent the `eventsource-client` from being pulled in, which was needed for remote-only clients. The connection
   type was reworked from SEE (b64 encoded text data) into raw binary over WebSocket, which is much faster and more
@@ -1671,47 +1687,47 @@ do so, it is important however to not have too high `periodSeconds`, and the `he
 apiVersion: v1
 kind: Service
 metadata:
-    name: hiqlite-headless
-    namespace: hiqlite
+  name: hiqlite-headless
+  namespace: hiqlite
 spec:
-    clusterIP: None
-    # only do that on the headless service
-    publishNotReadyAddresses: true
-    selector:
-        app: hiqlite
-    ports:
-        - name: raft
-          protocol: TCP
-          port: 8100
-          targetPort: 8100
-        - name: api
-          protocol: TCP
-          port: 8200
-          targetPort: 8200
+  clusterIP: None
+  # only do that on the headless service
+  publishNotReadyAddresses: true
+  selector:
+    app: hiqlite
+  ports:
+    - name: raft
+      protocol: TCP
+      port: 8100
+      targetPort: 8100
+    - name: api
+      protocol: TCP
+      port: 8200
+      targetPort: 8200
 ```
 
 Then you can make use of the new readiness check in the `StatefulSet`:
 
 ```yaml
 readinessProbe:
-    httpGet:
-        scheme: HTTP
-        port: 8200
-        path: /ready
-    initialDelaySeconds: 5
-    # Do not increase, otherwise a shutdown might start before k8s catches it.
-    periodSeconds: 3
+  httpGet:
+    scheme: HTTP
+    port: 8200
+    path: /ready
+  initialDelaySeconds: 5
+  # Do not increase, otherwise a shutdown might start before k8s catches it.
+  periodSeconds: 3
+  # Require 2 failures because you may get one during a leader switch.
+  failureThreshold: 2
+livenessProbe:
+  httpGet:
+    scheme: HTTP
+    port: 8200
+    path: /health
+    initialDelaySeconds: 60
+    periodSeconds: 30
     # Require 2 failures because you may get one during a leader switch.
     failureThreshold: 2
-livenessProbe:
-    httpGet:
-        scheme: HTTP
-        port: 8200
-        path: /health
-        initialDelaySeconds: 60
-        periodSeconds: 30
-        # Require 2 failures because you may get one during a leader switch.
-        failureThreshold: 2
 ```
 
 ### Bugfix
@@ -2179,19 +2195,19 @@ places.
   3.1 https://www.sqlite.org/datatype3.html are applied. The "correct" SQLite type definitions will always be faster
   though and should always be preferred.
 - Additional type conversion for:
-    - `bool` - was missing, `true` is now an `INTEGER` of `1` and `0` for `false`
-    - `chrono::DateTime<Utc>`
-    - `chrono::DateTime<Local>`
-    - `chrono::DateTime<FixedOffset>`
-    - `chrono::NaiveDate`
-    - `chrono::NaiveTime`
-    - `chrono::NaiveDateTime`
-    - `serde_json::Value`
-      The additional `chrono` and `serde_json` types are stored as `TEXT` inside the DB for compatibility with the
-      underlying `rusqlite` crate. Using `INTEGER` for `chrono::Naive*` and `Utc` types would be faster more efficient,
-      which may be changed in the future. For now, all Date and Time-like types are converted to `TEXT`.  
-      _Note:_ These auto type conversions only work when you implement the `From<hiqlite::Row>` and do not work with the
-      auto-conversion from deriving `serde::Deserialize`.
+  - `bool` - was missing, `true` is now an `INTEGER` of `1` and `0` for `false`
+  - `chrono::DateTime<Utc>`
+  - `chrono::DateTime<Local>`
+  - `chrono::DateTime<FixedOffset>`
+  - `chrono::NaiveDate`
+  - `chrono::NaiveTime`
+  - `chrono::NaiveDateTime`
+  - `serde_json::Value`
+    The additional `chrono` and `serde_json` types are stored as `TEXT` inside the DB for compatibility with the
+    underlying `rusqlite` crate. Using `INTEGER` for `chrono::Naive*` and `Utc` types would be faster more efficient,
+    which may be changed in the future. For now, all Date and Time-like types are converted to `TEXT`.  
+    _Note:_ These auto type conversions only work when you implement the `From<hiqlite::Row>` and do not work with the
+    auto-conversion from deriving `serde::Deserialize`.
 - `openraft` has been bumped to `v0.9.16` which solves some issues with a not-so-pretty rolling restart of Kubernetes
   StatefulSets for instance due to a race condition.
 - `HIQLITE_BACKUP_RESTORE` env var to restore from a backup has been renamed to `HQL_BACKUP_RESTORE` to match the other
@@ -2208,9 +2224,9 @@ This first release comes with the following features:
   machine
 - "magic" auto setup, no need to do any manual init or management for the Raft
 - self-healing - each node can automatically recover from:
-    - lost cached WAL buffer for the state machine
-    - complete loss of the state machine DB (SQLite)
-    - complete loss of the whole volume itself
+  - lost cached WAL buffer for the state machine
+  - complete loss of the state machine DB (SQLite)
+  - complete loss of the whole volume itself
 - automatic database migrations
 - fully authenticated networking
 - optional TLS everywhere for a zero-trust philosophy
@@ -2218,12 +2234,12 @@ This first release comes with the following features:
   (with [s3-simple](https://github.com/sebadob/s3-simple) + [cryptr](https://github.com/sebadob/cryptr))
 - restore from remote backup (with log index roll-over)
 - strongly consistent, replicated `EXECUTE` queries
-    - on a leader node, the client will not even bother with using networking
-    - on a non-leader node, it will automatically switch over to a network connection so the request is forwarded and
-      initiated on the current Raft leader
+  - on a leader node, the client will not even bother with using networking
+  - on a non-leader node, it will automatically switch over to a network connection so the request is forwarded and
+    initiated on the current Raft leader
 - strongly consistent, replicated `EXECUTE` queries with returning statement through the Raft
-    - you can either get a raw handle to the custom `RowOwned` struct
-    - or you can map the `RETURNING` statement to an existing struct
+  - you can either get a raw handle to the custom `RowOwned` struct
+  - or you can map the `RETURNING` statement to an existing struct
 - transaction executes
 - simple `String` batch executes
 - consistent read / select queries on leader
