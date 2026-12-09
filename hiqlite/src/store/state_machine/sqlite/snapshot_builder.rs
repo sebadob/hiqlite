@@ -111,17 +111,36 @@ pub struct LeasedSnapshot {
     /// The streaming lease.  Only `publish_lease` hands a snapshot to a peer, and it always takes
     /// one; install receivers never stream back out and carry none.
     _lock: Option<StdFile>,
+    /// Where these bytes live on disk, and what installing one means - see `SnapshotSource`.
+    source: SnapshotSource,
+}
+
+/// The origin of a [`LeasedSnapshot`]'s bytes on disk, which decides what installing one does.
+pub(crate) enum SnapshotSource {
+    /// A peer streamed the file into the agreed receive path.  Installing publishes that copy by
+    /// renaming it under the snapshot's own id, superseding whatever the folder held before.
+    Received(String),
+    /// This node's own published snapshot file.  openraft's startup restore hands one back through
+    /// `install_snapshot` when the live database sits behind it; restoring from it leaves the file
+    /// published where it is, because renaming or reaping it would churn the folder for nothing.
+    Published(String),
 }
 
 impl LeasedSnapshot {
     /// Wraps a received install file for openraft's install path.  The receiving side writes the
-    /// file through its own handle and openraft never streams it back to a peer, so no lease is
-    /// taken.
-    pub(crate) fn from_received_file(file: tokio::fs::File) -> Self {
+    /// file through its own handle at `received_path`, and openraft never streams it back to a
+    /// peer, so no lease is taken.
+    pub(crate) fn from_received_file(file: tokio::fs::File, received_path: String) -> Self {
         Self {
             file: Box::pin(file),
             _lock: None,
+            source: SnapshotSource::Received(received_path),
         }
+    }
+
+    /// Where these bytes live on disk, and which install behavior that implies.
+    pub(crate) fn source(&self) -> &SnapshotSource {
+        &self.source
     }
 }
 
@@ -526,6 +545,7 @@ impl SQLiteSnapshotBuilder {
             Ok::<LeasedSnapshot, io::Error>(LeasedSnapshot {
                 file: Box::pin(tokio::fs::File::from_std(file)),
                 _lock: Some(lock),
+                source: SnapshotSource::Published(path.clone()),
             })
         })
         .await?
@@ -905,10 +925,16 @@ impl SQLiteSnapshotBuilder {
     /// The write-connection setup a build runs on the snapshot file: the writer's pragmas, the
     /// panicking guards for non-deterministic functions, and `synchronous=FULL`, because snapshot
     /// durability matters more than the microseconds the writer gains from `OFF`.
+    ///
+    /// No `CREATE`: every build target exists by the time this opens - an in-place rebuild mutates
+    /// the published file, a fresh copy is copied into place before the replay starts, and a node
+    /// without a base file never reaches here at all but seeds through the writer's classic
+    /// `VACUUM INTO` instead.  A missing file has to fail the open honestly: creating it empty
+    /// would bury that fact under a misleading "no such table" error from the first replay write.
     fn open_build_conn(path_snapshot: &str) -> Result<rusqlite::Connection, io::Error> {
         let conn = rusqlite::Connection::open_with_flags(
             path_snapshot,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )
         .map_err(|err| io::Error::other(format!("open snapshot for build: {err}")))?;
         // A build connection runs a single window and never needs the writer's statement cache

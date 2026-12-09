@@ -10,7 +10,7 @@ use crate::reader::{self, ReadPool};
 use crate::store::state_machine::sqlite::TypeConfigSqlite;
 use crate::store::state_machine::sqlite::param::Param;
 use crate::store::state_machine::sqlite::snapshot_builder::{
-    LeasedSnapshot, SQLiteSnapshotBuilder, SnapshotBuildMode,
+    LeasedSnapshot, SQLiteSnapshotBuilder, SnapshotBuildMode, SnapshotSource,
 };
 use crate::store::state_machine::sqlite::writer::WriterRequest::MetadataRead;
 use crate::store::state_machine::sqlite::writer::{
@@ -433,16 +433,17 @@ impl StateMachineSqlite {
         file
     }
 
-    /// The read-write opener: the writer's own connection, and the snapshot metadata read.
+    /// The read-write opener for a file this codebase creates - the writer's live database.
     ///
-    /// It keeps `CREATE`, because the writer is the one that creates the file.  The read actors'
-    /// handles come from [`Self::connect_read_conn`], which opens them read-only.
+    /// It keeps `CREATE`, because the writer is the one that creates the file.  Opens over the
+    /// snapshots folder go through `Self::connect_snapshot_file`, which drops `CREATE` so a missing
+    /// file fails honestly instead of becoming an empty database.  The read actors' handles come
+    /// from [`Self::connect_read_conn`], which opens them read-only.
     ///
     /// `NO_MUTEX` drops the mutex SQLite puts around every call on a connection.  It is a promise
     /// about how the handle is used, not a setting: the caller must keep one thread touching a
     /// connection at a time.  The writer's handle is moved into the writer thread and never leaves
-    /// it, and the snapshot metadata read is a handle of its own, used by the one task that opens
-    /// it.
+    /// it, and a snapshot metadata read is a handle of its own, used by the one task that opens it.
     ///
     /// `URI` is what `Connection::open` passes, and it stays: a `file:`-style path keeps parsing as
     /// a URI, where dropping the flag would silently turn it into a plain filename.
@@ -451,12 +452,44 @@ impl StateMachineSqlite {
         filename_db: String,
         prepared_statement_cache_capacity: usize,
     ) -> Result<rusqlite::Connection, Error> {
+        Self::connect_opened(
+            format!("{path}/{filename_db}"),
+            OpenFlags::SQLITE_OPEN_CREATE,
+            prepared_statement_cache_capacity,
+        )
+        .await
+    }
+
+    /// The read-write opener for a file in the snapshots folder that must already exist.
+    ///
+    /// No `CREATE`: every path reaching here has a file the protocol guarantees - the listed
+    /// snapshot of a folder listing, or the named file a build or an install is about to read.  A
+    /// missing one has to fail the open honestly: `CREATE` would silently make an empty database
+    /// out of it and turn the gap into a misleading "no such table: _metadata" error from the first
+    /// metadata query, leaving the empty file behind as debris.
+    async fn connect_snapshot_file(
+        path_dir: String,
+        filename_db: String,
+        prepared_statement_cache_capacity: usize,
+    ) -> Result<rusqlite::Connection, Error> {
+        Self::connect_opened(
+            format!("{path_dir}/{filename_db}"),
+            OpenFlags::empty(),
+            prepared_statement_cache_capacity,
+        )
+        .await
+    }
+
+    async fn connect_opened(
+        path_full: String,
+        extra_flags: OpenFlags,
+        prepared_statement_cache_capacity: usize,
+    ) -> Result<rusqlite::Connection, Error> {
         task::spawn_blocking(move || {
-            let path_full = format!("{path}/{filename_db}");
             let conn = rusqlite::Connection::open_with_flags(
-                path_full,
+                &path_full,
                 OpenFlags::SQLITE_OPEN_READ_WRITE
-                    | OpenFlags::SQLITE_OPEN_CREATE
+                    | extra_flags
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX
                     | OpenFlags::SQLITE_OPEN_URI,
             )?;
@@ -659,6 +692,39 @@ impl StateMachineSqlite {
         Ok(())
     }
 
+    /// Publishes a snapshot a peer streamed into the agreed receive file: validate it, restore the
+    /// live database from it, then rename the copy under its own id and reap what it supersedes.
+    async fn install_received(&mut self, src: String) -> Result<(), io::Error> {
+        // openraft 0.10 gives us no snapshot id to name the file with, so we pick our own.
+        let dest_filename = Uuid::now_v7().to_string();
+        let dest = format!("{}/{}", self.path_snapshots, dest_filename);
+
+        validate_db_backup_snapshot(src.clone()).await?;
+
+        // Restore from the received file before publishing it. If the restore fails, no new
+        // snapshot exists under a valid ID, so a restart cannot select a snapshot this node's
+        // database was never restored from. Publishing first would leave exactly that behind.
+        self.update_state_machine_(src.clone()).await?;
+
+        // Publishing, superseding and sweeping must not overlap a snapshot build or another install:
+        // the in-memory folder lock serializes all of them, and this install holds it across the
+        // rename and the cleanup so no build can publish beside a file being moved into place. The
+        // restore above runs before the lock on purpose - it is the long part, and a node installs
+        // snapshots while it is inactive, so waiting for the lock here is safe. A build that already
+        // holds the lock simply delays this publish until its rebuild ends; neither side waits on the
+        // other for anything the lock does not cover, so the wait always ends.
+        let _folder = self.snapshot_lock.write().await;
+
+        atomic_file_switch(src, &dest).await?;
+
+        // Installing a snapshot supersedes this node's previous one, and the node runs on exactly
+        // one snapshot file.
+        SQLiteSnapshotBuilder::delete_old_snapshots(&self.path_snapshots, &dest_filename).await;
+        SQLiteSnapshotBuilder::sweep(&self.path_snapshots).await;
+
+        Ok(())
+    }
+
     // The error type is huge, but defined by the openraft trait.
     #[allow(clippy::result_large_err)]
     async fn read_current_snapshot(&mut self) -> StorageResult<Option<StoredSnapshot>> {
@@ -705,8 +771,8 @@ impl StateMachineSqlite {
         let db_path = self.path_snapshots.clone();
         let filename_db = id.to_string();
 
-        // open a DB connection to read out the metadata
-        let conn = Self::connect(db_path, filename_db, 2).await?;
+        // open a DB connection to read out the metadata - no `CREATE`, the listed file exists
+        let conn = Self::connect_snapshot_file(db_path, filename_db, 2).await?;
 
         // let path_snapshot_clone = path_snapshot.clone();
         let path_dbg = path_snapshot.clone();
@@ -757,7 +823,7 @@ impl StateMachineSqlite {
     async fn read_snapshot_metadata(&self, name: &str) -> Result<StateMachineData, io::Error> {
         // The name is owned, so the blocking read task can outlive this borrow.
         let name = name.to_string();
-        let conn = Self::connect(self.path_snapshots.clone(), name.clone(), 2)
+        let conn = Self::connect_snapshot_file(self.path_snapshots.clone(), name.clone(), 2)
             .await
             .map_err(|err| {
                 io::Error::other(format!("open snapshot {name} for metadata read: {err}"))
@@ -997,43 +1063,26 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
         }
     }
 
-    // openraft 0.10 has no `begin_receiving_snapshot()` on the state machine anymore: the receiver
-    // of a snapshot is created by the network, and the data arrives through `install_snapshot()`.
-    #[tracing::instrument(level = "trace", skip(self, _snapshot))]
+    #[tracing::instrument(level = "trace", skip(self, _meta, snapshot))]
     async fn install_snapshot(
         &mut self,
         _meta: &SnapshotMetaOf<TypeConfigSqlite>,
-        _snapshot: Self::SnapshotData,
+        snapshot: Self::SnapshotData,
     ) -> Result<(), io::Error> {
-        let src = format!("{}/temp", self.path_snapshots);
-        // openraft 0.10 gives us no snapshot id to name the file with, so we pick our own.
-        let dest_filename = Uuid::now_v7().to_string();
-        let dest = format!("{}/{}", self.path_snapshots, dest_filename);
-
-        validate_db_backup_snapshot(src.clone()).await?;
-
-        // Restore from the received file before publishing it. If the restore fails, no new
-        // snapshot exists under a valid ID, so a restart cannot select a snapshot this node's
-        // database was never restored from. Publishing first would leave exactly that behind.
-        self.update_state_machine_(src.clone()).await?;
-
-        // Publishing, superseding and sweeping must not overlap a snapshot build or another install:
-        // the in-memory folder lock serializes all of them, and this install holds it across the
-        // rename and the cleanup so no build can publish beside a file being moved into place. The
-        // restore above runs before the lock on purpose - it is the long part, and a node installs
-        // snapshots while it is inactive, so waiting for the lock here is safe. A build that already
-        // holds the lock simply delays this publish until its rebuild ends; neither side waits on the
-        // other for anything the lock does not cover, so the wait always ends.
-        let _folder = self.snapshot_lock.write().await;
-
-        atomic_file_switch(src, &dest).await?;
-
-        // Installing a snapshot supersedes this node's previous one, and the node runs on exactly
-        // one snapshot file.
-        SQLiteSnapshotBuilder::delete_old_snapshots(&self.path_snapshots, &dest_filename).await;
-        SQLiteSnapshotBuilder::sweep(&self.path_snapshots).await;
-
-        Ok(())
+        match snapshot.source() {
+            SnapshotSource::Received(path) => self.install_received(path.clone()).await,
+            SnapshotSource::Published(path) => {
+                // openraft's startup restore hands back this node's own published file because the
+                // live database sits behind it.  Restoring from it is all that is missing: the file
+                // is already published under its own id, so nothing is renamed or reaped, and the
+                // shared lease held over it keeps an in-place rebuild and the folder cleanup off the
+                // file while the restore reads it - a removal must take the exclusive lease, which a
+                // shared holder blocks.  No folder lock is taken because nothing in the folder moves.
+                validate_db_backup_snapshot(path.clone()).await?;
+                self.update_state_machine_(path.clone()).await?;
+                Ok(())
+            }
+        }
     }
 
     #[tracing::instrument(level = "trace", skip(self))]
@@ -1048,9 +1097,9 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
         // its boundary and streaming it - the meta and the file that go to a peer can never disagree.
         // The cost of staying outside the folder lock is that a concurrent build or install can
         // mutate the folder between this listing and the open: a listed file gone or replaced in
-        // between fails the read (openraft retries it), and a file re-created empty by the
-        // read-write `SQLITE_OPEN_CREATE` keeps an older UUID that the next cleanup reaps. Both are
-        // bounded failures with a retry behind them, never silent corruption.
+        // between fails the read honestly at the open - the snapshots-folder opener carries no
+        // `CREATE`, so a vanished file surfaces as an open error rather than an empty database -
+        // and openraft retries it. A bounded failure with a retry behind it, never silent corruption.
         // This node runs on exactly one snapshot, so the highest id is the only candidate.
         let Some(name) = SQLiteSnapshotBuilder::latest_snapshot(&self.path_snapshots).await else {
             return Ok(None);
@@ -1066,6 +1115,32 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opening a snapshot-file path with no file behind it must fail the open and leave nothing
+    /// behind.  `CREATE` would quietly make an empty database out of a missing snapshot and turn
+    /// the gap into a misleading "no such table: _metadata" error from the first metadata query,
+    /// so the snapshots-folder opener drops that flag on purpose.
+    #[tokio::test]
+    async fn a_missing_snapshot_file_fails_the_open_and_is_not_created() {
+        let dir = std::env::temp_dir().join(format!("hiqlite_no_create_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let err = StateMachineSqlite::connect_snapshot_file(
+            dir.to_str().unwrap().to_string(),
+            "missing.db".to_string(),
+            2,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            !dir.join("missing.db").exists(),
+            "the open must not create the missing file: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The read actors' handles are opened read-only, so SQLite itself is what keeps them from
     /// writing - not only the `query_only` pragma.  `PRAGMA optimize` is the one pragma of the

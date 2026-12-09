@@ -782,7 +782,7 @@ async fn snapshot_chunk_db(
     state: &AppStateExt,
     req: SnapshotWireRequest,
 ) -> Result<SnapshotResponse<TypeConfigSqlite>, StreamingError<TypeConfigSqlite>> {
-    let receiver = receiver_file(&state.raft_db.path_snapshots, "temp", &req)
+    let (receiver, received_path) = receiver_file(&state.raft_db.path_snapshots, "temp", &req)
         .await
         .map_err(|err| StreamingError::Unreachable(Unreachable::new(&err)))?;
 
@@ -805,7 +805,7 @@ async fn snapshot_chunk_db(
 
     let snapshot = SnapshotOf::<TypeConfigSqlite, LeasedSnapshot> {
         meta,
-        snapshot: LeasedSnapshot::from_received_file(receiver),
+        snapshot: LeasedSnapshot::from_received_file(receiver, received_path),
     };
 
     state
@@ -821,7 +821,7 @@ async fn snapshot_chunk_cache(
     state: &AppStateExt,
     req: SnapshotWireRequest,
 ) -> Result<SnapshotResponse<TypeConfigCache>, StreamingError<TypeConfigCache>> {
-    let receiver = receiver_file(&state.raft_cache.path_snapshots, "temp~", &req)
+    let (receiver, _) = receiver_file(&state.raft_cache.path_snapshots, "temp~", &req)
         .await
         .map_err(|err| StreamingError::Unreachable(Unreachable::new(&err)))?;
 
@@ -869,13 +869,14 @@ async fn snapshot_chunk_cache(
         .map_err(streaming_from_fatal)
 }
 
-/// Write one chunk to the snapshot's receive file. `first` truncates on purpose, so a leftover
-/// file from a crashed run is never appended to.
+/// Writes one chunk of a peer's snapshot into the receive file and returns the file with its
+/// path, because the install side has to know where the bytes live to validate and restore them.
+/// `first` truncates on purpose, so a leftover file from a crashed run is never appended to.
 async fn receiver_file(
     dir: &str,
     name: &str,
     req: &SnapshotWireRequest,
-) -> Result<tokio::fs::File, std::io::Error> {
+) -> Result<(tokio::fs::File, String), std::io::Error> {
     use tokio::io::AsyncWriteExt;
 
     let path = format!("{dir}/{name}");
@@ -895,7 +896,7 @@ async fn receiver_file(
     // the state machine reads this file by path, so everything must be on disk already
     file.flush().await?;
 
-    Ok(file)
+    Ok((file, path))
 }
 
 fn streaming_from_fatal<C>(fatal: Fatal<C>) -> StreamingError<C>
