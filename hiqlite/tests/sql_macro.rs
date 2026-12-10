@@ -72,3 +72,29 @@ fn a_checked_query_is_cheap_to_use_as_a_query() {
     assert_eq!(takes_a_query(QUERY).as_ref(), QUERY);
     assert_eq!(takes_a_query(QUERY).as_ref(), QUERY);
 }
+
+/// A query shared through a const, the way one const serves every path of an app - the hiqlite
+/// queries, a second database path and the bootstrap migrations alike. The macro cannot read a
+/// const, so it compiles as an unchecked pass-through instead of forcing a duplicated literal.
+const SHARED: &str = "SELECT id, ts FROM test WHERE ts > ?1";
+
+#[test]
+fn a_const_query_passes_through_unchecked() {
+    // The pass-through does not depend on a schema: a const is never checked, in a build that has
+    // one or not.
+    const VIA_SQL: &str = sql!(SHARED);
+    const VIA_MAP: &str = sql_map!(Point, SHARED);
+    assert_eq!(VIA_SQL, SHARED, "a const query must pass through unchanged");
+    assert_eq!(
+        VIA_MAP, SHARED,
+        "`sql_map!` passes a const query through unchanged"
+    );
+}
+
+#[test]
+fn a_non_literal_query_keeps_its_own_type() {
+    let owned: String = sql!(String::from("SELECT id FROM test"));
+    let built: String = sql!(format!("SELECT {} FROM test", 1));
+    assert_eq!(owned, "SELECT id FROM test");
+    assert_eq!(built, "SELECT 1 FROM test");
+}
