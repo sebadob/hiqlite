@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+#### `sql!()`, `sql_map!()` and `sql_batch!()` take any expression
+
+The macros no longer require a string literal. A query shared through a const - one used by the
+Hiqlite path, another database path and the bootstrap migrations alike - can now go through the
+macros everywhere while staying a single const, instead of duplicating the literal at each call
+site or dropping compile-time validation where the macro is used.
+
+A string literal is checked exactly as before. Any other expression - a const, or a string built at
+runtime - passes through untouched and unchecked. The column check of `sql_map!()` works on string
+literals only. The macro converts nothing, so the call keeps the type of its input: a string
+literal stays a `&'static str`, and every query sink takes `impl Into<Cow<'static, str>>`.
+
+#### Migrations resolve from the workspace root
+
+The compile-time check looks for `migrations` at the project root - the workspace root when the
+crate belongs to a workspace, the crate itself otherwise - and falls back to the `migrations` next
+to the crate's `Cargo.toml` when the project root has none. A workspace with one shared
+`migrations` directory needs no `HQL_MIGRATIONS` in its member crates any more.
+
+#### Schema problems stop the build by default
+
+The compile-time check panics on a missing or empty `migrations` directory, on migration files it
+cannot use, and on any failure while preparing a query - a warning line alone is too easy to miss in
+CI. A crate that uses the macros needs a usable `migrations` directory now, or the opt-in
+`prepare-no-panic` feature of `hiqlite`, which keeps the old behavior: one warning per compile and
+queries unchecked. A release build without `sql-check-release` is untouched as before, and an
+unwritable query cache stays a warning.
+
 ## v0.17.0
 
 `openraft` was updated from 0.9 to 0.10 which made quite a few optimizations possible.
@@ -328,22 +358,22 @@ nothing is taken and handed back on every query. The `deadpool` dependency is go
   (4.6 MB), every query a range scan of 100 of them. Queries per second, and the median latency of
   one read.
 
-    | the read                                     | pool today  | new, shipped |
-    | -------------------------------------------- | ----------- | ------------ |
-    | `query_map()`, the typed row from owned rows | 107k / 73µs | 162k / 48µs  |
-    | the same row mapped from the borrowed row    | 127k / 62µs | 215k / 36µs  |
-    | the wide row built through the owned form    | 90k / 87µs  | 124k / 61µs  |
-    | a typed row, one integer column              | 186k / 42µs | 350k / 22µs  |
-    | the same narrow row through the owned form   | 166k / 48µs | 299k / 25µs  |
-    | a cached `SELECT 1`                          | 274k / 24µs | 538k / 13µs  |
+  | the read                                     | pool today  | new, shipped |
+  | -------------------------------------------- | ----------- | ------------ |
+  | `query_map()`, the typed row from owned rows | 107k / 73µs | 162k / 48µs  |
+  | the same row mapped from the borrowed row    | 127k / 62µs | 215k / 36µs  |
+  | the wide row built through the owned form    | 90k / 87µs  | 124k / 61µs  |
+  | a typed row, one integer column              | 186k / 42µs | 350k / 22µs  |
+  | the same narrow row through the owned form   | 166k / 48µs | 299k / 25µs  |
+  | a cached `SELECT 1`                          | 274k / 24µs | 538k / 13µs  |
 
-    Against the pool as it ships today, the five real queries gain +37% to +88% in throughput and
-    30% to 49% in median latency, and the cached `SELECT 1` doubles. Against the fastest shared
-    connections can answer at all - the same queries through the same pool with its async handoff
-    taken out - the new path runs at +75% to +110% of that ceiling on the five real queries, and at
-    +60% of it on the cached `SELECT 1`. That ceiling is a burst ceiling: it parks its waits outside
-    the measured query and its own worst read is 0.4 ms to 2.9 ms, so it is a throughput ratio and
-    not a latency one.
+  Against the pool as it ships today, the five real queries gain +37% to +88% in throughput and
+  30% to 49% in median latency, and the cached `SELECT 1` doubles. Against the fastest shared
+  connections can answer at all - the same queries through the same pool with its async handoff
+  taken out - the new path runs at +75% to +110% of that ceiling on the five real queries, and at
+  +60% of it on the cached `SELECT 1`. That ceiling is a burst ceiling: it parks its waits outside
+  the measured query and its own worst read is 0.4 ms to 2.9 ms, so it is a throughput ratio and
+  not a latency one.
 
 - A streaming read runs on one of these threads for as long as you consume it, so a node serves at
   most `read_pool_size` streams at once. Streams you never read starve the other local reads.
@@ -1126,17 +1156,17 @@ State Machine are fully compatible.
 #### Other Breaking Changes
 
 - The following config vars have been renamed:
-    ```
-    health_check_delay_secs     -> health_check_delay
-    HQL_HEALTH_CHECK_DELAY_SECS -> HQL_HEALTH_CHECK_DELAY
-    backup_keep_days            -> backup_keep_for
-    HQL_BACKUP_KEEP_DAYS        -> HQL_BACKUP_KEEP_FOR
-    backup_keep_days_local      -> backup_keep_for_local
-    HQL_BACKUP_KEEP_DAYS_LOCAL  -> HQL_BACKUP_KEEP_FOR_LOCAL
-    ```
-    Apart from that, all these values are now of type `Duration`. This means you can either provide an Integer, and they
-    will be interpreted as seconds, or you provide them as a String like '120s', '2m', '3h', ..., and they will be parsed
-    with the given unit. The available units are: `s, m, h, d, w, y`.
+  ```
+  health_check_delay_secs     -> health_check_delay
+  HQL_HEALTH_CHECK_DELAY_SECS -> HQL_HEALTH_CHECK_DELAY
+  backup_keep_days            -> backup_keep_for
+  HQL_BACKUP_KEEP_DAYS        -> HQL_BACKUP_KEEP_FOR
+  backup_keep_days_local      -> backup_keep_for_local
+  HQL_BACKUP_KEEP_DAYS_LOCAL  -> HQL_BACKUP_KEEP_FOR_LOCAL
+  ```
+  Apart from that, all these values are now of type `Duration`. This means you can either provide an Integer, and they
+  will be interpreted as seconds, or you provide them as a String like '120s', '2m', '3h', ..., and they will be parsed
+  with the given unit. The available units are: `s, m, h, d, w, y`.
 - The `listen_notify_local` feature was dropped and folded into `listen_notify`. The `*_local` feature only existed
   to prevent the `eventsource-client` from being pulled in, which was needed for remote-only clients. The connection
   type was reworked from SEE (b64 encoded text data) into raw binary over WebSocket, which is much faster and more
@@ -1632,47 +1662,47 @@ do so, it is important however to not have too high `periodSeconds`, and the `he
 apiVersion: v1
 kind: Service
 metadata:
-    name: hiqlite-headless
-    namespace: hiqlite
+  name: hiqlite-headless
+  namespace: hiqlite
 spec:
-    clusterIP: None
-    # only do that on the headless service
-    publishNotReadyAddresses: true
-    selector:
-        app: hiqlite
-    ports:
-        - name: raft
-          protocol: TCP
-          port: 8100
-          targetPort: 8100
-        - name: api
-          protocol: TCP
-          port: 8200
-          targetPort: 8200
+  clusterIP: None
+  # only do that on the headless service
+  publishNotReadyAddresses: true
+  selector:
+    app: hiqlite
+  ports:
+    - name: raft
+      protocol: TCP
+      port: 8100
+      targetPort: 8100
+    - name: api
+      protocol: TCP
+      port: 8200
+      targetPort: 8200
 ```
 
 Then you can make use of the new readiness check in the `StatefulSet`:
 
 ```yaml
 readinessProbe:
-    httpGet:
-        scheme: HTTP
-        port: 8200
-        path: /ready
-    initialDelaySeconds: 5
-    # Do not increase, otherwise a shutdown might start before k8s catches it.
-    periodSeconds: 3
+  httpGet:
+    scheme: HTTP
+    port: 8200
+    path: /ready
+  initialDelaySeconds: 5
+  # Do not increase, otherwise a shutdown might start before k8s catches it.
+  periodSeconds: 3
+  # Require 2 failures because you may get one during a leader switch.
+  failureThreshold: 2
+livenessProbe:
+  httpGet:
+    scheme: HTTP
+    port: 8200
+    path: /health
+    initialDelaySeconds: 60
+    periodSeconds: 30
     # Require 2 failures because you may get one during a leader switch.
     failureThreshold: 2
-livenessProbe:
-    httpGet:
-        scheme: HTTP
-        port: 8200
-        path: /health
-        initialDelaySeconds: 60
-        periodSeconds: 30
-        # Require 2 failures because you may get one during a leader switch.
-        failureThreshold: 2
 ```
 
 ### Bugfix
@@ -2140,19 +2170,19 @@ places.
   3.1 https://www.sqlite.org/datatype3.html are applied. The "correct" SQLite type definitions will always be faster
   though and should always be preferred.
 - Additional type conversion for:
-    - `bool` - was missing, `true` is now an `INTEGER` of `1` and `0` for `false`
-    - `chrono::DateTime<Utc>`
-    - `chrono::DateTime<Local>`
-    - `chrono::DateTime<FixedOffset>`
-    - `chrono::NaiveDate`
-    - `chrono::NaiveTime`
-    - `chrono::NaiveDateTime`
-    - `serde_json::Value`
-      The additional `chrono` and `serde_json` types are stored as `TEXT` inside the DB for compatibility with the
-      underlying `rusqlite` crate. Using `INTEGER` for `chrono::Naive*` and `Utc` types would be faster more efficient,
-      which may be changed in the future. For now, all Date and Time-like types are converted to `TEXT`.  
-      _Note:_ These auto type conversions only work when you implement the `From<hiqlite::Row>` and do not work with the
-      auto-conversion from deriving `serde::Deserialize`.
+  - `bool` - was missing, `true` is now an `INTEGER` of `1` and `0` for `false`
+  - `chrono::DateTime<Utc>`
+  - `chrono::DateTime<Local>`
+  - `chrono::DateTime<FixedOffset>`
+  - `chrono::NaiveDate`
+  - `chrono::NaiveTime`
+  - `chrono::NaiveDateTime`
+  - `serde_json::Value`
+    The additional `chrono` and `serde_json` types are stored as `TEXT` inside the DB for compatibility with the
+    underlying `rusqlite` crate. Using `INTEGER` for `chrono::Naive*` and `Utc` types would be faster more efficient,
+    which may be changed in the future. For now, all Date and Time-like types are converted to `TEXT`.  
+    _Note:_ These auto type conversions only work when you implement the `From<hiqlite::Row>` and do not work with the
+    auto-conversion from deriving `serde::Deserialize`.
 - `openraft` has been bumped to `v0.9.16` which solves some issues with a not-so-pretty rolling restart of Kubernetes
   StatefulSets for instance due to a race condition.
 - `HIQLITE_BACKUP_RESTORE` env var to restore from a backup has been renamed to `HQL_BACKUP_RESTORE` to match the other
@@ -2169,9 +2199,9 @@ This first release comes with the following features:
   machine
 - "magic" auto setup, no need to do any manual init or management for the Raft
 - self-healing - each node can automatically recover from:
-    - lost cached WAL buffer for the state machine
-    - complete loss of the state machine DB (SQLite)
-    - complete loss of the whole volume itself
+  - lost cached WAL buffer for the state machine
+  - complete loss of the state machine DB (SQLite)
+  - complete loss of the whole volume itself
 - automatic database migrations
 - fully authenticated networking
 - optional TLS everywhere for a zero-trust philosophy
@@ -2179,12 +2209,12 @@ This first release comes with the following features:
   (with [s3-simple](https://github.com/sebadob/s3-simple) + [cryptr](https://github.com/sebadob/cryptr))
 - restore from remote backup (with log index roll-over)
 - strongly consistent, replicated `EXECUTE` queries
-    - on a leader node, the client will not even bother with using networking
-    - on a non-leader node, it will automatically switch over to a network connection so the request is forwarded and
-      initiated on the current Raft leader
+  - on a leader node, the client will not even bother with using networking
+  - on a non-leader node, it will automatically switch over to a network connection so the request is forwarded and
+    initiated on the current Raft leader
 - strongly consistent, replicated `EXECUTE` queries with returning statement through the Raft
-    - you can either get a raw handle to the custom `RowOwned` struct
-    - or you can map the `RETURNING` statement to an existing struct
+  - you can either get a raw handle to the custom `RowOwned` struct
+  - or you can map the `RETURNING` statement to an existing struct
 - transaction executes
 - simple `String` batch executes
 - consistent read / select queries on leader

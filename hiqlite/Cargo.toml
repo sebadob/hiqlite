@@ -27,7 +27,7 @@ features = ["full", "external-state-machine"]
 # `sql!()` needs the sqlite engine and the derive crate to exist at all.
 [[test]]
 name = "sql_macro"
-required-features = ["sqlite", "macros"]
+required-features = ["sqlite", "macros", "prepare-no-panic"]
 
 [[bench]]
 name = "bincode"
@@ -149,6 +149,9 @@ shutdown-handle = ["dep:ctrlc"]
 # Opt-in: run the compile-time checks of `sql!()`, `sql_map!()` and `sql_batch!()` in release
 # builds as well. Debug builds always check; without this a release build is untouched by them.
 sql-check-release = ["macros", "sqlite", "hiqlite-derive/sql-check-release"]
+# Opt-in: keep the compile-time SQL check warn-only for crates without usable migrations. The
+# default stops the build on a schema problem, because a warning line is easy to miss in CI.
+prepare-no-panic = ["macros", "sqlite", "hiqlite-derive/prepare-no-panic"]
 sqlite = [
   "__cluster",
   "dep:hex",

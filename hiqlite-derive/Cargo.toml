@@ -25,6 +25,10 @@ workspace = true
 # uses the derives never builds it.
 sql-check = ["dep:hex", "dep:rusqlite", "dep:sha2"]
 sql-check-release = ["sql-check"]
+# Opt-in: report schema problems - a missing or empty migrations directory, migration files the
+# checker cannot use - once as warnings instead of stopping the build. The default stops it, because
+# a warning alone is easy to miss in CI.
+prepare-no-panic = []
 
 [dependencies]
 proc-macro2 = { version = "1.0.90", features = [] }

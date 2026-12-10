@@ -8,6 +8,8 @@ use proc_macro::TokenStream;
 use proc_macro2::Span;
 use quote::ToTokens;
 use quote::quote;
+use syn::Expr;
+use syn::Lit;
 use syn::LitStr;
 use syn::Token;
 use syn::Type;
@@ -32,8 +34,8 @@ pub(crate) enum Expansion {
 struct Mapped {
     /// The type whose fields the result columns are checked against.
     ty: Type,
-    /// The query string.
-    sql: LitStr,
+    /// The query - a string literal, or any expression that evaluates to one.
+    sql: Expr,
 }
 
 impl Parse for Mapped {
@@ -46,53 +48,63 @@ impl Parse for Mapped {
 }
 
 impl Expansion {
-    /// Validate the query and hand it back untouched.
+    /// Validate a query and hand it back untouched.
     ///
-    /// Success re-emits the string literal, byte for byte, together with one `include_str!` per
-    /// migration file: that registers the migrations as dependencies of the crate, which is what
-    /// makes cargo recompile it when a migration changes. `sql_map!` adds the `const` comparison of
-    /// the query's result columns against the field names of the type it maps.
+    /// A string literal is prepared against the schema and re-emitted byte for byte, together with
+    /// one `include_str!` per migration file: that registers the migrations as dependencies of the
+    /// crate, which is what makes cargo recompile it when a migration changes. `sql_map!` adds the
+    /// `const` comparison of the query's result columns against the field names of the type it
+    /// maps. An expression that is not a literal - a const, a `String`, anything built at runtime -
+    /// cannot be checked, so it is emitted untouched and unchecked.
     pub(crate) fn expand(self, input: TokenStream) -> TokenStream {
         if let Self::Mapped = self {
             return Self::expand_mapped(input);
         }
 
         // A trailing comma is allowed, the way rustc's own macros take one.
-        let parts =
-            parse_macro_input!(input with Punctuated::<LitStr, Token![,]>::parse_terminated);
-        let Some(lit) = parts.iter().next().filter(|_| parts.len() == 1) else {
+        let parts = parse_macro_input!(input with Punctuated::<Expr, Token![,]>::parse_terminated);
+        let Some(expr) = parts.iter().next().filter(|_| parts.len() == 1) else {
             return Self::malformed(self, Span::call_site());
         };
-        let check = Check {
-            sql: &lit.value(),
-            single: matches!(self, Self::Single),
-            columns: false,
-        };
-        match QueryCheck::validate(&check) {
-            Ok(done) if done.checked => Self::emit(lit, &quote!()),
-            // Nothing was checked, so the migration files are not worth watching either.
-            Ok(_) => lit.to_token_stream().into(),
-            Err(msg) => syn::Error::new(lit.span(), msg).to_compile_error().into(),
+
+        match Self::string_literal(expr) {
+            Some(lit) => {
+                let check = Check {
+                    sql: &lit.value(),
+                    single: matches!(self, Self::Single),
+                    columns: false,
+                };
+                match QueryCheck::validate(&check) {
+                    Ok(done) if done.checked => Self::emit(&expr.to_token_stream(), &quote!()),
+                    // Nothing was checked, so the migration files are not worth watching either.
+                    Ok(_) => expr.to_token_stream().into(),
+                    Err(msg) => syn::Error::new(lit.span(), msg).to_compile_error().into(),
+                }
+            }
+            None => Self::unchecked(expr.to_token_stream()),
         }
     }
 
     /// Validate a `sql_map!` call: the query, and the columns it returns against the type.
     fn expand_mapped(input: TokenStream) -> TokenStream {
         let mapped = parse_macro_input!(input as Mapped);
-        let sql = mapped.sql.value();
-        let check = Check {
-            sql: &sql,
-            single: true,
-            columns: true,
-        };
-        match QueryCheck::validate(&check) {
-            Ok(done) if done.checked => {
-                Self::emit(&mapped.sql, &Self::shape(&mapped, &done.columns))
+        match Self::string_literal(&mapped.sql) {
+            Some(lit) => {
+                let check = Check {
+                    sql: &lit.value(),
+                    single: true,
+                    columns: true,
+                };
+                match QueryCheck::validate(&check) {
+                    Ok(done) if done.checked => Self::emit(
+                        &mapped.sql.to_token_stream(),
+                        &Self::shape(&mapped, &done.columns),
+                    ),
+                    Ok(_) => mapped.sql.to_token_stream().into(),
+                    Err(msg) => syn::Error::new(lit.span(), msg).to_compile_error().into(),
+                }
             }
-            Ok(_) => mapped.sql.to_token_stream().into(),
-            Err(msg) => syn::Error::new(mapped.sql.span(), msg)
-                .to_compile_error()
-                .into(),
+            None => Self::unchecked(mapped.sql.to_token_stream()),
         }
     }
 
@@ -126,9 +138,33 @@ impl Expansion {
         }
     }
 
-    /// The output of a validated literal: the string untouched, the migration watch tokens, and
+    /// The string of a plain string literal, parentheses aside. `None` for any other expression,
+    /// whose query content the macro cannot see at compile time.
+    fn string_literal(expr: &Expr) -> Option<&LitStr> {
+        match expr {
+            Expr::Paren(paren) => Self::string_literal(&paren.expr),
+            Expr::Lit(lit) => match &lit.lit {
+                Lit::Str(sql) => Some(sql),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// An expression that is not a string literal - a const, a `String`, anything built at
+    /// runtime. Its query cannot be checked, so it is emitted untouched; the migration files are
+    /// watched only when checks run at all, like every other call site of this crate, and a
+    /// release build emits nothing extra.
+    fn unchecked(sql: proc_macro2::TokenStream) -> TokenStream {
+        if !QueryCheck::is_active() {
+            return sql.into();
+        }
+        Self::emit(&sql, &quote!())
+    }
+
+    /// The output of a validated literal: the expression untouched, the migration watch tokens, and
     /// whatever extra the macro shape adds.
-    fn emit(sql: &LitStr, extra: &proc_macro2::TokenStream) -> TokenStream {
+    fn emit(sql: &proc_macro2::TokenStream, extra: &proc_macro2::TokenStream) -> TokenStream {
         let watch = Watch::tokens(Schema::current());
         quote! {
             {
@@ -142,7 +178,7 @@ impl Expansion {
 
     /// The message of an invocation this macro cannot take.
     fn malformed(self, span: Span) -> TokenStream {
-        let msg = format!("`{}` takes exactly one string literal", Self::name(self));
+        let msg = format!("`{}` takes exactly one query", Self::name(self));
         syn::Error::new(span, msg).to_compile_error().into()
     }
 
@@ -153,5 +189,29 @@ impl Expansion {
             Self::Batch => "sql_batch!",
             Self::Mapped => "sql_map!",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_str;
+
+    #[test]
+    fn a_parenthesized_string_literal_is_seen_through() {
+        let bare = parse_str::<Expr>("\"SELECT 1\"").unwrap();
+        assert!(Expansion::string_literal(&bare).is_some());
+
+        let paren = parse_str::<Expr>("(\"SELECT 1\")").unwrap();
+        assert!(
+            Expansion::string_literal(&paren).is_some(),
+            "parens around a query must not hide it from the check"
+        );
+
+        let doubled = parse_str::<Expr>("((\"SELECT 1\"))").unwrap();
+        assert!(Expansion::string_literal(&doubled).is_some());
+
+        let built = parse_str::<Expr>("build_query()").unwrap();
+        assert!(Expansion::string_literal(&built).is_none());
     }
 }

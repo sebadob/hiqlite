@@ -99,8 +99,9 @@ one. A pile of allows is a pile of lint-blind spots.
     - `hiqlite/src/start.rs` the router nest with all `/cluster` routes
 - `hiqlite-derive/` derive macros
     - `hiqlite-derive/src/check.rs` + `hiqlite-derive/src/sql_macro.rs` the `sql!()`, `sql_map!()`
-      and `sql_batch!()` compile-time query check: it builds the crate's `migrations` directory,
-      or the `HQL_MIGRATIONS` one, into an in-memory SQLite, and it checks the result columns of a
+      and `sql_batch!()` compile-time query check: it builds the project root's `migrations`
+      directory - the crate's own when the root has none, or the `HQL_MIGRATIONS` one - into an
+      in-memory SQLite, and it checks the result columns of a
       `sql_map!()` against the `SqlShape::SHAPE` the derive publishes, and it keeps its verdicts in
       `.hiqlite-sql/` at the workspace root (gitignored). Debug builds only, plus the opt-in
       `sql-check-release` feature.
