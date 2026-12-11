@@ -340,10 +340,11 @@ node and fails with the redirect payload when its node is not the leader.
 
 Three things are worth knowing before you use them:
 
-- **A transfer is a request.** The target takes it only if it can - a node whose log is behind
-  ignores it, and a learner can never accept it, so `transfer_leader` refuses a learner outright.
-  The answer always tells you where the leadership ended up; if it did not move, the answer shows
-  the old leader and the node that asked logs a `warn`.
+- **A transfer waits for its outcome.** The call hands each group over in turn and waits until the
+  target leads all of them, within a budget of at least 20 seconds scaled with the election
+  timeouts. A learner can never accept a transfer, so `transfer_leader` refuses one outright, and a
+  target whose log is behind or that is unreachable never takes over - the call then answers an
+  `Err` instead of returning a leadership that never moved.
 - **Demoting the leader is the switchover, and a leader cannot demote itself to a learner.**
   `DELETE` with `stay_as_learner: false` on the current leader takes it out of the cluster, and
   openraft's step-down hands the leadership to the most up-to-date remaining voter: no election

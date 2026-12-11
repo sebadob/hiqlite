@@ -24,7 +24,6 @@ pub async fn test_batch(
             (23, {now}, null);
 
        -- comments should be ignored and not throw errors
-       INSERT INTO test VALUES (21, {now}, "This should error - unique key constraint");
         "#
         ))
         .await?;
@@ -32,17 +31,34 @@ pub async fn test_batch(
     let rows_affected = results.remove(0)?;
     assert_eq!(rows_affected, 3);
 
-    let should_be_err = results.remove(0);
-    assert!(should_be_err.is_err());
+    log("Make sure a failing statement rolls the whole batch back");
+    // A batch is one atomic transaction: the first statement would succeed, the second violates
+    // the unique key, and that failure must take the first statement's write out again.
+    let res = client_1
+        .batch(format!(
+            r#"
+        INSERT INTO test VALUES (24, {now}, "Batch Data 3");
+        INSERT INTO test VALUES (21, {now}, "This must fail - unique key constraint");
+        "#
+        ))
+        .await;
+    assert!(
+        res.is_err(),
+        "a batch with a failing statement answers a single Err"
+    );
 
-    log("Make sure the other clients see the batch insertions");
     // race condition when we read too fast
     time::sleep(Duration::from_millis(100)).await;
 
+    log("Make sure the other clients see the batch insertions and none of the rolled back ones");
     let data: Vec<TestData> = client_2
         .query_map("SELECT * FROM test WHERE id > $1", params!(20))
         .await?;
-    assert_eq!(data.len(), 3);
+    assert_eq!(
+        data.len(),
+        3,
+        "the rolled back batch must be invisible on every node"
+    );
 
     assert_eq!(data[0].id, 21);
     assert_eq!(data[0].ts, now);

@@ -2,7 +2,8 @@
 
 > This file is an **index, not documentation**: it tells you _where things are_ so you can read the code directly.
 > Maintenance rule: if you do any major changes to the code layout, check if mentions in this file need an update before
-> git commit. Markdown files should always wrap lines at 100 characters.
+> git commit. After a significant behavior change, check `docs/` for consistency too - the operator guides describe the
+> behavior users get and must state what the code does now. Markdown files should always wrap lines at 100 characters.
 
 ## BEFORE submitting a PR
 
@@ -121,8 +122,13 @@ Basically everything in this project is done via `just`. Check `just -l` for mor
 
 - `just test` needs working S3 access variables (the backup/restore tests talk to real S3). In environments without
   them (e.g. agent sandboxes), use `just test-no-s3` instead — it sets `TEST_SKIP_S3_RESTORE=true`.
-- A normal full test run finishes just below 4 minutes; wrap runs in a ~5 minute timeout so a deadlock or loop
-  cannot hang the session.
+- Measured on a debug build with a warm target dir and reachable S3 (2026-12-08): the full workspace
+  suite takes about 7 minutes end to end. The lib unit tests run in 15 s, `test_cluster` in ~3.5 min
+  (S3 backup upload, two restores, self-heal crash/restart), `cluster_startup_replay` in 74 s,
+  `snapshot_db` in 52 s, `state_reset` in 42 s and `incremental_snapshots` in 38 s (three cases run
+  beside each other). Snapshot and restart driven tests dominate the runtime and need drastic
+  improvement before they are fit for regular use. Wrap long runs in a timeout - ~15 minutes for the
+  whole suite - so a deadlock or loop cannot hang the session.
 - In agent sandboxes, `just` needs two env workarounds. First, the default recipe temp
   dir under `/run/user/1000/` is read-only: create a scratch dir in the workspace and point
   `XDG_RUNTIME_DIR` at it. Second, `TERM=dumb` makes each recipe's leading `clear` exit 1,

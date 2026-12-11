@@ -101,6 +101,29 @@ pub struct NodeConfig {
     /// you can afford this. No data will be lost with an in-memory DB because Raft logs and
     /// snapshots are always persisted and the in-memory DB can be rebuilt quickly after a restart.
     pub filename_db: Cow<'static, str>,
+    /// How a snapshot rebuild replays the Raft log window that is missing behind the snapshot.
+    ///
+    /// `true` (default) rebuilds **in place**: the existing snapshot file is mutated directly, so
+    /// the node never holds more than one snapshot file.  The rebuild is crash-safe by
+    /// construction - every entry commits its data and its metadata in one transaction, so a crash
+    /// mid-rebuild leaves the file at its last committed entry with matching metadata.
+    ///
+    /// In place is best effort for resource usage: when the snapshot is being sent to a peer while
+    /// the rebuild runs, that rebuild produces a fresh copy instead of mutating the file under the
+    /// send.  A send that starts during a rebuild waits the seconds the rebuild takes and then
+    /// streams the finished file.
+    ///
+    /// `false` rebuilds on a **fresh copy** every time: the current snapshot file is copied to a
+    /// new file first and the replay runs on that copy.  A file that may be streamed to a peer is
+    /// never touched, so no send ever waits, but the node holds two snapshot files for the duration
+    /// of the rebuild - double the snapshot storage, plus the cost of copying the file.
+    ///
+    /// In place is the default because it saves the extra storage and copying in the common case.
+    /// Pick `false` when every send must run without ever waiting for a rebuild and the extra
+    /// storage is affordable.
+    ///
+    /// default: true
+    pub snapshot_in_place: bool,
     /// Enables statement logging or the SQL writer
     pub log_statements: bool,
     /// The internal cache size for prepared statements. The default is `1024` which could be
@@ -336,6 +359,7 @@ impl Default for NodeConfig {
             listen_addr_raft: "0.0.0.0".into(),
             data_dir: "data".into(),
             filename_db: "hiqlite.db".into(),
+            snapshot_in_place: true,
             log_statements: false,
             prepared_statement_cache_capacity: 1024,
             read_pool_size: default_read_pool_size(),
@@ -516,6 +540,11 @@ impl NodeConfig {
             filename_db: env::var("HQL_FILENAME_DB")
                 .unwrap_or_else(|_| "hiqlite.db".to_string())
                 .into(),
+            snapshot_in_place: env::var("HQL_SNAPSHOT_IN_PLACE")
+                .as_deref()
+                .unwrap_or("true")
+                .parse()
+                .expect("Cannot parse HQL_SNAPSHOT_IN_PLACE as bool"),
             log_statements: env::var("HQL_LOG_STATEMENTS")
                 .as_deref()
                 .unwrap_or("false")
