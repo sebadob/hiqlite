@@ -728,7 +728,14 @@ pub async fn validate_db_backup_snapshot(path: String) -> Result<(), Error> {
     use crate::store::state_machine::sqlite::state_machine::StateMachineData;
 
     tokio::task::spawn_blocking(move || {
-        let conn = rusqlite::Connection::open(path)?;
+        // No `CREATE`: every file reaching this exists by protocol - a peer's completed receive
+        // file or a downloaded backup.  One that is missing has to fail the open honestly; the
+        // default flags would create an empty database and turn the gap into a misleading "no such
+        // table: _metadata" error from the query below, leaving the empty file behind as debris.
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
 
         // Metadata check: the backup must carry our state-machine metadata row.
         let mut stmt = conn.prepare_cached("SELECT data FROM _metadata WHERE key = 'meta'")?;
@@ -768,6 +775,31 @@ mod tests {
     use openraft::impls::leader_id_adv::LeaderId;
     use openraft::type_config::alias::{LogIdOf, MembershipOf, StoredMembershipOf};
     use std::collections::BTreeMap;
+
+    /// Validation must fail honestly on a file that does not exist and leave nothing behind.  The
+    /// default open flags carry `CREATE`, which would turn a missing backup or receive file into an
+    /// empty database and surface it as a misleading "no such table: _metadata" error from the
+    /// metadata query instead of an open failure.
+    #[cfg(any(feature = "sqlite", feature = "backup"))]
+    #[tokio::test]
+    async fn validate_a_missing_backup_file_fails_and_creates_nothing() {
+        let dir =
+            std::env::temp_dir().join(format!("hiqlite_validate_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("absent.db");
+
+        let err = validate_db_backup_snapshot(missing.to_str().unwrap().to_string())
+            .await
+            .unwrap_err();
+
+        assert!(
+            !missing.exists(),
+            "validation must not create the missing file: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn metrics(
         our_id: u64,

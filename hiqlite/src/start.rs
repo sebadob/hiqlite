@@ -70,7 +70,8 @@ where
             .map_err(|err| Error::Config(format!("Invalid Raft config: {err}").into()))?,
     );
 
-    let _do_reset_metadata = init::check_execute_reset(&node_config.data_dir).await?;
+    let _do_reset_metadata =
+        init::check_execute_reset(&node_config.data_dir, node_config.nodes.len()).await?;
     #[cfg(feature = "sqlite")]
     let raft_db =
         store::start_raft_db(&node_config, raft_config.clone(), _do_reset_metadata).await?;

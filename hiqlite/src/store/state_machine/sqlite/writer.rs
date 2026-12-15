@@ -41,6 +41,8 @@ pub enum WriterRequest {
     MetadataRead(oneshot::Sender<StateMachineData>),
     MetadataMembership(MetaMembershipRequest),
     Backup(BackupRequest),
+    /// Answers with the writer's current `StateMachineData` after its queue drains: the
+    /// acknowledged apply position, which is the only safe boundary for a snapshot build.
     Shutdown(oneshot::Sender<Result<(), Error>>),
     #[allow(clippy::upper_case_acronyms)]
     RTT(RTTRequest),
@@ -93,7 +95,10 @@ pub struct Migrate {
 
 #[derive(Debug)]
 pub struct SnapshotRequest {
-    pub snapshot_id: Uuid,
+    /// The identity the published file carries in its `_metadata` row. It names the file itself, so a
+    /// snapshot never claims another file as its own - the classic seed and the test twin both pass
+    /// their own name here.
+    pub snapshot_id: String,
     pub path: String,
     pub ack: oneshot::Sender<Result<SnapshotResponse, io::Error>>,
 }
@@ -467,34 +472,63 @@ CREATE TABLE IF NOT EXISTS _metadata
                             info!("Query::Batch:\n{}", req.sql);
                         }
 
-                        let mut batch = Batch::new(&conn, req.sql.as_ref());
-                        // we can at least assume 2 statements in a batch execute
-                        let mut res = Vec::with_capacity(2);
+                        // A batch is one atomic unit: every statement runs inside one
+                        // transaction, so a failing statement rolls the whole batch back and the
+                        // database is never left with half a logged batch.  Snapshot replays use
+                        // the same unit, which is what keeps the user data of a rebuilt snapshot
+                        // identical to the live database at the same log boundary.
+                        let txn = match conn.transaction() {
+                            Ok(txn) => txn,
+                            Err(err) => {
+                                error!("Opening batch transaction: {err:?}");
+                                req.tx
+                                    .send(Err(Error::Transaction(err.to_string().into())))
+                                    .expect("oneshot tx to never be dropped");
+                                continue;
+                            }
+                        };
 
-                        let mut err = None;
+                        let mut res = {
+                            let mut batch = Batch::new(&txn, req.sql.as_ref());
+                            // we can at least assume 2 statements in a batch execute
+                            let mut res = Vec::with_capacity(2);
+                            let mut err = None;
 
-                        loop {
-                            match batch.next() {
-                                Ok(Some(mut stmt)) => {
-                                    res.push(stmt.execute([]).map_err(Error::from));
-                                }
-                                Ok(None) => break,
-                                Err(e) => {
-                                    err = Some(Error::Sqlite(e.to_string().into()));
-                                    break;
+                            loop {
+                                match batch.next() {
+                                    Ok(Some(mut stmt)) => match stmt.execute([]) {
+                                        Ok(rows) => res.push(Ok(rows)),
+                                        Err(sqlite_err) => {
+                                            err =
+                                                Some(Error::Sqlite(sqlite_err.to_string().into()));
+                                            break;
+                                        }
+                                    },
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        err = Some(Error::Sqlite(e.to_string().into()));
+                                        break;
+                                    }
                                 }
                             }
-                        }
 
-                        if let Some(err) = err {
-                            req.tx
-                                .send(Err(err))
-                                .expect("oneshot tx to never be dropped");
-                        } else {
-                            req.tx
-                                .send(Ok(res))
-                                .expect("oneshot tx to never be dropped");
-                        }
+                            // `batch` ends here, releasing its borrow of `txn`
+                            (res, err)
+                        };
+                        let (res, err) = res;
+
+                        let res = match err {
+                            Some(err) => {
+                                // `txn` drops uncommitted: the whole batch is off the database.
+                                drop(txn);
+                                Err(err)
+                            }
+                            None => match txn.commit() {
+                                Ok(()) => Ok(res),
+                                Err(err) => Err(Error::Transaction(err.to_string().into())),
+                            },
+                        };
+                        req.tx.send(res).expect("oneshot tx to never be dropped");
                     }
                 },
 
@@ -518,7 +552,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                     // last_membership,
                     ack,
                 }) => {
-                    sm_data.last_snapshot_id = Some(snapshot_id.to_string());
+                    sm_data.last_snapshot_id = Some(snapshot_id);
                     persist_metadata(&conn, &sm_data).expect("Metadata persist to never fail");
 
                     match create_snapshot(
@@ -784,7 +818,7 @@ fn finish_shutdown(
 }
 
 #[inline]
-fn persist_metadata(
+pub(crate) fn persist_metadata(
     conn: &rusqlite::Connection,
     metadata: &StateMachineData,
 ) -> Result<(), rusqlite::Error> {
@@ -826,6 +860,8 @@ Got:      {}
 
 #[inline]
 fn create_snapshot(conn: &rusqlite::Connection, path: impl AsRef<Path>) -> Result<(), Error> {
+    // The writer is a single task and publishes into a fresh, randomly named file: it never
+    // mutates or removes a file another operation could be using, so it needs no lock.
     vacuum_publish(conn, path.as_ref(), |_| Ok(()))
 }
 
@@ -897,7 +933,9 @@ fn create_backup(
     let path_full = format!("{target_folder}/{file}");
     info!("Creating database backup into {path_full}");
 
-    // A backup becomes visible only after its old Raft metadata has been cleared.
+    // A backup becomes visible only after its old Raft metadata has been cleared. The backup is
+    // published into its own fresh file and never touches the snapshots folder, so it needs no
+    // lock against snapshot builds.
     vacuum_publish(conn, Path::new(&path_full), |staged| {
         let backup = rusqlite::Connection::open(staged)?;
         persist_metadata(&backup, &StateMachineData::default())?;
@@ -945,7 +983,7 @@ fn create_backup(
     Ok(())
 }
 
-fn migrate(
+pub(crate) fn migrate(
     conn: &mut rusqlite::Connection,
     mut migrations: Vec<Migration>,
     last_applied_log_id: Option<LogIdOf<TypeConfigSqlite>>,

@@ -65,10 +65,11 @@ async fn master_slave_switch_promote_transfer_and_demote() {
         .await
         .unwrap();
 
-    // 4. the handover to a specific node: node 1 steps down and node 2 leads both groups
-    let members = client_1.transfer_leadership(2).await.unwrap();
-    assert_eq!(members.sqlite.leader, Some(2), "{members:?}");
-    assert_eq!(members.cache.leader, Some(2), "{members:?}");
+    // 4. the handover to a specific node: node 1 steps down and node 2 leads both groups.  The
+    // transfer is a request, not a command: when the target does not take over within the
+    // handover budget the answer shows the leadership where it was, so the settled check proves
+    // the target leads instead of trusting the answer's leader fields.
+    client_1.transfer_leadership(2).await.unwrap();
     wait_for_leader(&client_1, 2, 40).await.unwrap();
     wait_for_leader(&client_3, 2, 40).await.unwrap();
     let members = client_1.cluster_membership().await.unwrap();
@@ -118,10 +119,10 @@ async fn master_slave_switch_promote_transfer_and_demote() {
     assert_eq!(own.sqlite.leader, Some(2), "{own:?}");
 
     // 8. the switchover in the documented order: name the node that shall lead, then demote the
-    //    old leader from that node - the answer carries the new shape and the new leader
-    let members = client_2.transfer_leadership(3).await.unwrap();
-    assert_eq!(members.sqlite.leader, Some(3), "{members:?}");
-    assert_eq!(members.cache.leader, Some(3), "{members:?}");
+    //    old leader from that node.  The transfer answer can show the leadership where it was when
+    //    the target does not take over within the handover budget, so the settled check proves the
+    //    new leader instead of trusting the answer's leader fields.
+    client_2.transfer_leadership(3).await.unwrap();
     wait_for_leader(&client_1, 3, 40).await.unwrap();
 
     let members = client_3.demote_node(2, true).await.unwrap();
@@ -154,8 +155,10 @@ async fn master_slave_switch_promote_transfer_and_demote() {
         .await
         .unwrap();
 
-    let members = client_3.transfer_leadership(1).await.unwrap();
-    assert_eq!(members.sqlite.leader, Some(1), "{members:?}");
+    // The transfer answer can show the leadership where it was when the target does not take over
+    // within the handover budget, so the settled check proves node 1 leads instead of trusting
+    // those fields.
+    client_3.transfer_leadership(1).await.unwrap();
     wait_for_leader(&client_2, 1, 40).await.unwrap();
 
     let members = client_1.demote_node(2, true).await.unwrap();

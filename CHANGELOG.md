@@ -30,6 +30,72 @@ CI. A crate that uses the macros needs a usable `migrations` directory now, or t
 queries unchecked. A release build without `sql-check-release` is untouched as before, and an
 unwritable query cache stays a warning.
 
+### Breaking
+
+#### Batches apply as one transaction, and the shapes around them change
+
+`Client::batch()` runs every statement inside a single transaction: a failing statement rolls the
+whole batch back and the call answers a single `Err`, exactly like a `Transaction` write does.
+Before, every statement was a write of its own, so a batch that failed halfway kept the statements
+before it applied and answered with per-statement results. This change was necessary to make the
+new WAL-based snapshotting possible and guarantee consistency during replay while providing crash
+safety.
+
+Shapes to adjust (batch API only):
+
+- A statement that returns rows (`SELECT`, `INSERT ... RETURNING`) fails the whole batch. Batches
+  carry statements that modify, not statements that answer. This was the behavior before as well.
+  The only difference is that such a statement would not apply valid queries in the batch coming
+  before such one.
+- Transaction control inside a batch is gone. A batch carrying its own `BEGIN` fails, and one
+  carrying `COMMIT` or `ROLLBACK` ends the wrapper transaction underneath the apply. Wrap such
+  statements in a `Transaction` write instead.
+- Code that relied on "the statements before the failing one stay applied" must wrap those
+  statements in a `Transaction` of its own, or handle the `Err` and re-apply what it needs.
+
+This is the unit of atomicity snapshot rebuilds replay against: a snapshot is built by applying the
+Raft log window entry by entry, so a batch that commits half its statements on the live nodes would
+diverge from any snapshot built from the same log.
+
+#### Snapshots Rebuild from the Raft Log Incrementally
+
+A node's snapshot is no longer only a full `VACUUM` of the live database (by default). After the
+first one, every rebuild takes the latest snapshot file, fetches the log window between the boundary
+recorded inside it and the position the writer has acknowledged, replays that window onto the file
+one entry per transaction, and vacuums it.
+
+The live database is the source of the log, never of the snapshot: a build never touches it, so a
+rebuild cannot block or corrupt serving writes, and a crash mid-build resumes from the last
+committed entry on restart. The guarantee these builds carry is that the user data of a rebuilt
+snapshot is identical to the user data of the live database at the same log boundary, compared row
+for row in tests against a classic `VACUUM INTO` twin. SQLite internals are not part of this
+guarantee: the header fields, `sqlite_master` details, SQLite's own internal tables such as the
+ANALYZE statistics in `sqlite_stat1`, and the `_metadata` boundary row that every snapshot stamps
+with its own name. None of them carry user data. E.g. the header even has some bits different
+depending on if the snapshot was created via `VACUUM INTO` or via a normal connection with or
+without WAL mode.
+
+#### `snapshot_in_place` Config Var
+
+`snapshot_in_place` chooses how a snapshot rebuild works, `true` by default. In place mutates the
+existing snapshot file directly, so the node doe not hold more than one snapshot file.
+
+It is best effort for resource usage: when the file is busy at rebuild time, most often because it
+is being sent to a peer, that rebuild produces a fresh copy instead. `false` always rebuilds on a
+fresh copy, so a send never waits for a rebuild, at the cost of two snapshot files and the copying
+time during each rebuild. See the configuration guide.
+
+#### `transfer_leadership` Waits For Its Outcome
+
+`Client::transfer_leadership()` and `POST /cluster/transfer_leader` now wait until the target leads
+every Raft group, within a handover budget of at least 20 seconds scaled with the cluster's election
+timeouts, and answer with the settled leadership. Before, the call answered as soon as openraft gave
+up on the transfer and showed where the leadership happened to be, leaving every caller to poll for
+the outcome. A transfer that does not land - an unreachable target, or one whose log is behind - now
+answers an `Err` instead of a best-effort membership, so code that inspected the answered leader
+field after a transfer must handle the `Err`. The graceful-shutdown handover keeps its best-effort
+walk, because a shutdown must not stall on a handover that cannot land.
+
 ## v0.17.0
 
 `openraft` was updated from 0.9 to 0.10 which made quite a few optimizations possible.

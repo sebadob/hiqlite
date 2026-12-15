@@ -29,7 +29,8 @@ use crate::{
 use crate::{
     app_state::StateRaftDB,
     store::state_machine::sqlite::{
-        TypeConfigSqlite, state_machine::StateMachineSqlite, writer::WriterRequest,
+        TypeConfigSqlite, snapshot_builder::SnapshotBuildMode, state_machine::StateMachineSqlite,
+        writer::WriterRequest,
     },
 };
 
@@ -94,6 +95,9 @@ pub(crate) async fn start_raft_db(
         .await?;
     let startup_replay_target =
         startup_replay_target(&mut log_store, node_config.nodes.len() == 1).await?;
+    // One dedicated log reader for all snapshot and backup builds: they fetch their missing log
+    // window through this handle and never touch the live database.
+    let log_reader = log_store.log_reader();
     let state_machine_store = StateMachineSqlite::new(
         &node_config.data_dir,
         &node_config.filename_db,
@@ -104,6 +108,8 @@ pub(crate) async fn start_raft_db(
         node_config.saturated_pool_threshold,
         node_config.slow_query_threshold,
         node_config.log_slow_queries,
+        log_reader,
+        SnapshotBuildMode::from(node_config.snapshot_in_place),
         #[cfg(feature = "s3")]
         node_config.s3_config.clone(),
         do_reset_metadata,

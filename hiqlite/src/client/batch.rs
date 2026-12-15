@@ -41,8 +41,9 @@ impl Client {
     /// the batch write itself: a Raft write error like [`Error::ClientWriteErrorDb`],
     /// [`Error::Error`] when the request cannot be handed to the leader's stream,
     /// [`Error::Connect`] when its answer times out, and exactly one re-send after
-    /// [`Error::LeaderChange`]. A single statement that fails is the `Err` of its slot in the
-    /// returned `Vec`, not an error of this call.
+    /// [`Error::LeaderChange`]. A batch applies as one transaction: a single statement that
+    /// fails rolls the whole batch back, and the call answers a single `Err` with no database
+    /// changes behind it.
     pub async fn batch<S>(&self, sql: S) -> Result<Vec<Result<usize, Error>>, Error>
     where
         S: Into<Cow<'static, str>>,
