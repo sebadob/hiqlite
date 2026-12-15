@@ -20,7 +20,10 @@ static KEY_PAIR: OnceLock<rcgen::KeyPair> = OnceLock::new();
 /// The rustls crypto provider selected by the `ring` / `aws_lc_rs` feature.
 #[must_use]
 pub fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
+    // rustls 0.23.48 deprecated the `ring` provider because it has no post-quantum key exchange.
+    // `ring` stays an explicit opt-in; `aws_lc_rs` is the post-quantum capable choice.
     #[cfg(feature = "ring")]
+    #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     #[cfg(feature = "aws_lc_rs")]
     let provider = rustls::crypto::aws_lc_rs::default_provider();
@@ -201,6 +204,17 @@ impl ServerTlsConfig {
     }
 }
 
+/// A client config builder on the crypto provider selected by the `ring` / `aws_lc_rs` feature.
+///
+/// rustls 0.23.48 deprecated `ClientConfig::builder()`, which relies on a process-wide default
+/// provider, so every client config names its provider explicitly.
+fn client_config_builder()
+-> tokio_rustls::rustls::ConfigBuilder<ClientConfig, tokio_rustls::rustls::WantsVerifier> {
+    ClientConfig::builder_with_provider(Arc::new(default_crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("the default protocol versions are supported by the default crypto provider")
+}
+
 ///
 /// # Panics
 ///
@@ -208,7 +222,7 @@ impl ServerTlsConfig {
 #[must_use]
 pub fn build_tls_config(tls_no_verify: bool) -> Arc<ClientConfig> {
     let config = if tls_no_verify {
-        tokio_rustls::rustls::ClientConfig::builder()
+        client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoTlsVerifier {}))
             .with_no_client_auth()
@@ -219,7 +233,7 @@ pub fn build_tls_config(tls_no_verify: bool) -> Arc<ClientConfig> {
             root_store.add_parsable_certificates(
                 webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned(),
             );
-            tokio_rustls::rustls::ClientConfig::builder()
+            client_config_builder()
                 .with_root_certificates(root_store)
                 .with_no_client_auth()
         };
@@ -228,10 +242,7 @@ pub fn build_tls_config(tls_no_verify: bool) -> Arc<ClientConfig> {
         let config = {
             use rustls_platform_verifier::BuilderVerifierExt;
 
-            let arc_crypto_provider = Arc::new(default_crypto_provider());
-            tokio_rustls::rustls::ClientConfig::builder_with_provider(arc_crypto_provider)
-                .with_safe_default_protocol_versions()
-                .unwrap()
+            client_config_builder()
                 .with_platform_verifier()
                 .expect("Cannot build Hiqlite TLS client with platform verifier. If not available, you can use the `webpki-roots` feature")
                 .with_no_client_auth()

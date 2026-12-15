@@ -11,6 +11,8 @@ use crate::network::{
     ChunkAssembler, WIRE_CHUNK_BYTES, WireChunk, WireEnvelope, WireSnapshotMeta, WireVote,
     WriteQueue, web_socket_connect,
 };
+#[cfg(feature = "sqlite")]
+use crate::store::state_machine::sqlite::snapshot_builder::LeasedSnapshot;
 use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, Payload, WebSocketWrite};
 #[cfg(not(feature = "sequential-raft-network"))]
 use futures_util::Stream;
@@ -1603,7 +1605,7 @@ where
 
 #[cfg(feature = "sqlite")]
 impl RaftNetworkV2<TypeConfigSqlite> for NetworkConnectionStreaming {
-    type SnapshotData = tokio::fs::File;
+    type SnapshotData = LeasedSnapshot;
 
     #[tracing::instrument(level = "debug", skip_all, err(Debug, level = "debug"))]
     async fn append_entries(

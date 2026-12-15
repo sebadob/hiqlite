@@ -27,7 +27,7 @@ features = ["full", "external-state-machine"]
 # `sql!()` needs the sqlite engine and the derive crate to exist at all.
 [[test]]
 name = "sql_macro"
-required-features = ["sqlite", "macros"]
+required-features = ["sqlite", "macros", "prepare-no-panic"]
 
 [[bench]]
 name = "bincode"
@@ -85,6 +85,7 @@ oversized-entry-error = ["hiqlite-wal/oversized-entry-error"]
 # file. S3 storage for backups is opt-in via the `s3` feature on top of this.
 backup = ["dep:cron", "sqlite"]
 cache = ["__cluster", "dep:rust_decimal"]
+"__test-double-snapshots" = []
 counters = ["cache"]
 dashboard = [
   "dep:argon2",
@@ -149,6 +150,9 @@ shutdown-handle = ["dep:ctrlc"]
 # Opt-in: run the compile-time checks of `sql!()`, `sql_map!()` and `sql_batch!()` in release
 # builds as well. Debug builds always check; without this a release build is untouched by them.
 sql-check-release = ["macros", "sqlite", "hiqlite-derive/sql-check-release"]
+# Opt-in: keep the compile-time SQL check warn-only for crates without usable migrations. The
+# default stops the build on a schema problem, because a warning line is easy to miss in CI.
+prepare-no-panic = ["macros", "sqlite", "hiqlite-derive/prepare-no-panic"]
 sqlite = [
   "__cluster",
   "dep:hex",
@@ -278,6 +282,10 @@ tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
 bincode.workspace = true
+# integration tests embed a tiny migrations dir through `client.migrate()`
+rust-embed = { workspace = true }
+# integration tests decode the `_metadata` row of snapshot files
+bincode-next = { workspace = true, features = ["serde"] }
 # `phf_map!` for the hand-written `CacheVariants` impls of the unit tests
 phf = { workspace = true, features = ["macros"] }
 # the `conn_pool` bench keeps today's `deadpool` read pool as its baseline

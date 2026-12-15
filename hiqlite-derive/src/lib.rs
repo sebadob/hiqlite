@@ -160,12 +160,12 @@ pub fn sql_shape(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     }
 }
 
-/// Checks a SQL string at compile time and returns it, unchanged, as a `Cow<'static, str>`.
+/// Checks a SQL query at compile time and emits it unchanged - the macro converts nothing, so the
+/// call has the type of its input expression: a string literal stays a `&'static str`, a const
+/// keeps its type, and every query sink takes `impl Into<Cow<'static, str>>`.
 ///
-/// The string is prepared against an in-memory SQLite built from the `migrations` directory that
-/// sits next to the `Cargo.toml` of the crate using the macro - the same directory `migrate()`
-/// applies. A statement SQLite cannot prepare fails the build with SQLite's own message, pointing
-/// at the string:
+/// The string is prepared against an in-memory SQLite. A statement SQLite cannot prepare fails the
+/// build with SQLite's own message, pointing at the string:
 ///
 /// ```text
 /// error: no such column: descrption
@@ -175,11 +175,15 @@ pub fn sql_shape(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 ///    |                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 /// ```
 ///
-/// The macro is a validator only: it emits the literal it was given, unchanged, so it plugs into
+/// The macro is a validator only: it emits the query it was given, unchanged, so it plugs into
 /// every call site that takes a query - `execute`, `query`, `query_map`, `query_try_map` and their
 /// variants - with nothing to adapt and no runtime cost.
 ///
-/// The check runs in debug builds. A release build compiles the literal untouched: no database is
+/// Only a string literal is checked. Any other expression - a const shared between paths, a
+/// `String`, or a query built at runtime - cannot be read by the macro, and `sql!(SQL_INSERT)`
+/// compiles as an unchecked pass-through that emits the expression untouched.
+///
+/// The check runs in debug builds. A release build compiles the query untouched: no database is
 /// built, no cache is read, and nothing is emitted. The `sql-check-release` feature of `hiqlite`
 /// turns the check on for release builds as well.
 ///
@@ -188,9 +192,12 @@ pub fn sql_shape(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// ```
 ///
 /// Not checked: the number of bound parameters, because `params!()` is a separate call the macro
-/// cannot see; the fields of the type a query maps to, which [`sql_map!`] checks; column types
-/// against the fields of a mapped struct; and anything built at runtime with `format!`, which keeps
-/// taking a plain string.
+/// cannot see; the fields of the type a query maps to, which [`sql_map!`] checks; and column types
+/// against the fields of a mapped struct.
+///
+/// The check looks for a `migrations` directory at the project root - the workspace root when the
+/// crate belongs to a workspace, the crate itself otherwise - and falls back to the `migrations`
+/// next to the crate's `Cargo.toml` when the project root holds none.
 ///
 /// A `migrations` directory somewhere else is set with the `HQL_MIGRATIONS` env var, which cargo
 /// hands to the compiler from `.cargo/config.toml`. The value is relative to the `Cargo.toml` of
@@ -207,11 +214,13 @@ pub fn sql_shape(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// ```
 ///
 /// The var is read at compile time only, it is never read at runtime, and nothing is loaded from a
-/// `.env` file. A directory that cannot be read, and one with no `.sql` files, is a warning naming
-/// `HQL_MIGRATIONS`, and the queries of that crate stay unchecked.
+/// `.env` file.
 ///
-/// A crate without a `migrations` directory, and any problem inside the checker itself, is
-/// reported once as a warning and leaves queries unchecked - the check can never break a build.
+/// A missing or empty `migrations` directory, migration files the checker cannot use, and any
+/// failure while preparing a query stop the build with the checker's message - a warning alone is
+/// too easy to miss in CI. The opt-in `prepare-no-panic` feature of `hiqlite` reports those once as
+/// warnings and leaves queries unchecked instead. An unwritable query cache stays a warning either
+/// way.
 #[cfg(feature = "sql-check")]
 #[proc_macro]
 pub fn sql(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
@@ -239,6 +248,10 @@ pub fn sql(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// client.query_map_one(sql_map!(Test, "SELECT id, ts FROM test WHERE id = $1"), params!(1))
 /// ```
 ///
+/// The column check needs a string literal: a query that is any other expression - a const, or a
+/// string built at runtime - cannot be read by the macro, so `sql_map!(Test, SQL_INSERT)` compiles
+/// as an unchecked pass-through with no column comparison.
+///
 /// Column *types* are not checked - that is what `query_try_map` reports as an error at runtime -
 /// and neither is the number of bound parameters. Like `sql!`, this runs in debug builds only,
 /// unless the crate opts into `sql-check-release`.
@@ -248,7 +261,8 @@ pub fn sql_map(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     sql_macro::Expansion::Mapped.expand(input)
 }
 
-/// The multi-statement counterpart of [`sql`], for `batch()` and `txn()`.
+/// The multi-statement counterpart of [`sql`], for `batch()` and `txn()`. Like `sql!`, only a
+/// string literal is checked; any other expression passes through untouched.
 ///
 /// Every statement of the string is prepared in order, the way the writer runs a batch. Results
 /// are cached per query string and schema, so hundreds of invocations cost a hash lookup.

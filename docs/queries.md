@@ -84,24 +84,28 @@ hand-written mapping, publishes it with `#[derive(SqlShape)]` next to that mappi
 attributes, and no mapping emitted. A type that is not a struct lists the names it reads
 (`impl SqlShape for T { const SHAPE: u64 = sql_shape(&["id", "num"]); }`).
 
-The string is prepared against an in-memory SQLite built from the `migrations` directory that sits
-next to your crate's `Cargo.toml`, the same directory `Client::migrate` applies (see Migrations
-below). A table that is not there, a column that is not there, a keyword SQLite cannot parse: the
+The string is prepared against an in-memory SQLite built from the `migrations` directory at your
+project root - the workspace root when your crate belongs to a workspace, your crate itself
+otherwise - or from the `migrations` next to your crate's `Cargo.toml` when the project root holds
+none. A table that is not there, a column that is not there, a keyword SQLite cannot parse: the
 build stops with SQLite's own message, pointing at the string.
 
 - `sql!()` takes exactly one statement. `sql_batch!()` is the multi-statement shape for
   `Client::batch` and `Client::txn`.
-- The macro emits your literal unchanged, so nothing about your calls adapts and nothing runs at
+- The macro emits your query unchanged, so nothing about your calls adapts and nothing runs at
   runtime.
+- Only a string literal is checked. A const shared between paths, or a string built at runtime,
+  passes through untouched in all three macros - unchecked, but valid wherever a query is expected.
 - Results are cached in `.hiqlite-sql/` in the workspace root, keyed by your migrations and the
   query text. The directory is gitignored, deleting it is always safe, and compiling refills it.
   Editing a migration file recompiles the crates that check against it and invalidates their
   verdicts. Adding one does not: a compiler notices a file it reads, not a file that appeared, so
   after you add a migration, rebuild the crates that use `sql!()` against it - a clean build of
   them, or any change to their code - to get their queries checked against the new schema.
-- A crate without a `migrations` directory is not checked: you get one `warning:` line per compile
-  and your queries behave exactly as before. The check never breaks a build for a reason inside
-  itself.
+- A missing or empty `migrations` directory, and migration files the checker cannot use, stop the
+  build with the checker's message - a warning alone is too easy to miss in CI. The opt-in
+  `prepare-no-panic` feature of `hiqlite` restores the old behavior: one `warning:` per compile and
+  queries unchecked. An unwritable query cache stays a warning either way.
 - Migrations somewhere else are set with `HQL_MIGRATIONS`, which cargo hands to the compiler from
   `.cargo/config.toml`. The value is relative to the `Cargo.toml` of the crate that uses the macro,
   like the `#[folder]` of `RustEmbed`, and an absolute path is used as it is:
