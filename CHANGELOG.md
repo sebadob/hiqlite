@@ -1,6 +1,34 @@
 # Changelog
 
-## UNRELEASED
+## Unreleased
+
+#### `sql!()`, `sql_map!()` and `sql_batch!()` take any expression
+
+The macros no longer require a string literal. A query shared through a const - one used by the
+Hiqlite path, another database path and the bootstrap migrations alike - can now go through the
+macros everywhere while staying a single const, instead of duplicating the literal at each call
+site or dropping compile-time validation where the macro is used.
+
+A string literal is checked exactly as before. Any other expression - a const, or a string built at
+runtime - passes through untouched and unchecked. The column check of `sql_map!()` works on string
+literals only. The macro converts nothing, so the call keeps the type of its input: a string
+literal stays a `&'static str`, and every query sink takes `impl Into<Cow<'static, str>>`.
+
+#### Migrations resolve from the workspace root
+
+The compile-time check looks for `migrations` at the project root - the workspace root when the
+crate belongs to a workspace, the crate itself otherwise - and falls back to the `migrations` next
+to the crate's `Cargo.toml` when the project root has none. A workspace with one shared
+`migrations` directory needs no `HQL_MIGRATIONS` in its member crates any more.
+
+#### Schema problems stop the build by default
+
+The compile-time check panics on a missing or empty `migrations` directory, on migration files it
+cannot use, and on any failure while preparing a query - a warning line alone is too easy to miss in
+CI. A crate that uses the macros needs a usable `migrations` directory now, or the opt-in
+`prepare-no-panic` feature of `hiqlite`, which keeps the old behavior: one warning per compile and
+queries unchecked. A release build without `sql-check-release` is untouched as before, and an
+unwritable query cache stays a warning.
 
 ### Breaking
 

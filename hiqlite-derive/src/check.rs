@@ -64,17 +64,41 @@ fn manifest_dir() -> PathBuf {
     std::env::var("CARGO_MANIFEST_DIR").map_or_else(|_| PathBuf::from("."), PathBuf::from)
 }
 
+/// The project root of `manifest`, the directory cargo treats as its workspace: the nearest
+/// `Cargo.toml` at or above it declaring a `[workspace]` table, or `manifest` when none does.
+fn project_root(manifest: &Path) -> PathBuf {
+    manifest
+        .ancestors()
+        .find(|dir| is_workspace_root(dir))
+        .unwrap_or(manifest)
+        .to_path_buf()
+}
+
+/// Whether a directory holds a `Cargo.toml` that declares a workspace table. A text scan settles
+/// it without a TOML parser: headers stand on their own line, comments do not count, and the
+/// `[workspace.*]` tables only exist in a workspace root.
+fn is_workspace_root(dir: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let header = line.split_once('#').map_or(line, |(head, _)| head).trim();
+        header == "[workspace]" || header.starts_with("[workspace.")
+    })
+}
+
 /// Where the directory of migration files came from.
 #[derive(Clone, Copy)]
 pub(crate) enum DirSource {
-    /// The `migrations` directory next to the crate's `Cargo.toml`, the convention.
+    /// The convention directory: `migrations` at the project root, or next to the crate's
+    /// `Cargo.toml` when the project root holds none.
     Default,
     /// The `HQL_MIGRATIONS` directory the crate configured in `.cargo/config.toml`.
     Configured,
 }
 
-/// The env var cargo passes to the compiler for a `migrations` directory that is not the
-/// convention next to the `Cargo.toml`; the value is relative to that `Cargo.toml` unless absolute.
+/// The env var cargo passes to the compiler for a `migrations` directory somewhere else. The value
+/// is relative to the `Cargo.toml` of the crate being compiled unless it is absolute.
 const MIGRATIONS_VAR: &str = "HQL_MIGRATIONS";
 
 /// The migration set of the crate being compiled, loaded exactly once per compiler process.
@@ -113,8 +137,9 @@ impl Schema {
     fn load_from(dir: &Path, source: DirSource) -> Self {
         let empty_msg = match source {
             DirSource::Default => {
-                "no `migrations` directory next to the Cargo.toml of this crate - queries are \
-                 not checked; set HQL_MIGRATIONS in `.cargo/config.toml` to point at one"
+                "no `migrations` directory at the project root or next to the Cargo.toml of this \
+                 crate - queries are not checked. Set HQL_MIGRATIONS in `.cargo/config.toml` to \
+                 point at one"
             }
             DirSource::Configured => {
                 "the HQL_MIGRATIONS directory has no `.sql` files to check against"
@@ -227,8 +252,18 @@ impl Schema {
             .and_then(|value| Self::resolve_dir(&value, &manifest));
         match configured {
             Some(dir) => (dir, DirSource::Configured),
-            None => (manifest.join("migrations"), DirSource::Default),
+            None => (Self::convention_dir(&manifest), DirSource::Default),
         }
+    }
+
+    /// The convention directory of the crate being compiled: `migrations` at its project root,
+    /// and this crate's own `migrations` when the project root holds no such directory.
+    fn convention_dir(manifest: &Path) -> PathBuf {
+        let shared = project_root(manifest).join("migrations");
+        if shared.is_dir() {
+            return shared;
+        }
+        manifest.join("migrations")
     }
 
     /// The value of [`MIGRATIONS_VAR`] as a directory: relative to `manifest`, absolute as it is,
@@ -421,28 +456,9 @@ pub(crate) struct Cache;
 impl Cache {
     /// `<workspace root>/.hiqlite-sql`, the manifest directory when there is no workspace.
     pub(crate) fn root() -> &'static Path {
-        static ROOT: LazyLock<PathBuf> = LazyLock::new(Cache::find_root);
+        static ROOT: LazyLock<PathBuf> =
+            LazyLock::new(|| project_root(&manifest_dir()).join(".hiqlite-sql"));
         &ROOT
-    }
-
-    fn find_root() -> PathBuf {
-        let manifest = manifest_dir();
-        let mut root = manifest.clone();
-        for ancestor in manifest.ancestors().skip(1) {
-            if Cache::is_workspace_root(ancestor) {
-                root = ancestor.to_path_buf();
-                break;
-            }
-        }
-        root.join(".hiqlite-sql")
-    }
-
-    fn is_workspace_root(dir: &Path) -> bool {
-        let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
-            return false;
-        };
-        text.lines()
-            .any(|line| line.trim() == "[workspace]" || line.trim().starts_with("[workspace."))
     }
 
     /// The cached verdict and columns of `check`, `None` when it was never checked against this
@@ -671,10 +687,11 @@ impl QueryCheck {
     /// Check `check` against the schema built from the crate's `migrations` directory.
     ///
     /// A query is checked when SQLite prepared it; `Err` carries SQLite's own message about that
-    /// query. `Ok` with `checked: false` means nothing could be checked: a release build, a missing
-    /// `migrations` directory, unreadable migration files, and unwritable cache paths are reported
-    /// once as warnings and leave the query unchecked. The check never breaks a build for a reason
-    /// inside itself.
+    /// query. A schema problem - a missing or empty `migrations` directory, migration files the
+    /// checker cannot use, a failure while preparing - stops the build with a panic, and the opt-in
+    /// `prepare-no-panic` feature reports those once as warnings and leaves the query unchecked. A
+    /// release build without `sql-check-release` checks nothing at all, and an unwritable cache path
+    /// stays a warning in every mode.
     pub(crate) fn validate(check: &Check) -> Result<Checked, String> {
         let unchecked = || Checked {
             checked: false,
@@ -687,11 +704,11 @@ impl QueryCheck {
         let schema = Schema::current();
         let fingerprint = match schema {
             Schema::Absent { msg } => {
-                Warn::once(msg);
+                Self::panic_or_warn(msg);
                 return Ok(unchecked());
             }
             Schema::Broken { msg } => {
-                Warn::once(msg);
+                Self::panic_or_warn(msg);
                 return Ok(unchecked());
             }
             Schema::Ready { fingerprint, .. } => fingerprint,
@@ -716,8 +733,9 @@ impl QueryCheck {
                 Verdict::Passed { columns } => (Ok(()), columns),
                 Verdict::Rejected(msg) => (Err(msg), Vec::new()),
                 Verdict::Checker(msg) => {
-                    // A broken check is never a broken build, and it is never cached as a verdict.
-                    Warn::once(&msg);
+                    // The checker could not prepare against the schema; loud by default, and never
+                    // cached as a verdict.
+                    Self::panic_or_warn(&msg);
                     return Ok(unchecked());
                 }
             };
@@ -734,6 +752,16 @@ impl QueryCheck {
             checked: true,
             columns,
         })
+    }
+
+    /// A schema problem stops the build by default: the panic carries the checker's own message.
+    /// The opt-in `prepare-no-panic` feature downgrades it to one warning line per message.
+    fn panic_or_warn(msg: &str) {
+        if cfg!(feature = "prepare-no-panic") {
+            Warn::once(msg);
+        } else {
+            panic!("{msg}");
+        }
     }
 }
 
@@ -755,6 +783,14 @@ mod tests {
 
     fn temp_root(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("hiqlite-sql-check-{}-{name}", std::process::id()))
+    }
+
+    /// A throwaway directory for the resolution tests, cleared of what a stale run left behind.
+    fn scratch_tree(name: &str) -> PathBuf {
+        let root = temp_root(name);
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).unwrap();
+        root
     }
 
     fn ready() -> Schema {
@@ -804,6 +840,83 @@ mod tests {
     fn the_derive_crate_itself_has_no_migrations_dir() {
         // `sql!` in this crate has no schema to check against; that must not be an error.
         assert!(matches!(Schema::current(), Schema::Absent { .. }));
+    }
+
+    #[test]
+    fn the_project_root_is_the_nearest_workspace_above_the_crate() {
+        let root = scratch_tree("nearest");
+        let member = root.join("crates").join("api");
+        fs::create_dir_all(&member).unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(member.join("Cargo.toml"), "[package]\n").unwrap();
+        assert_eq!(
+            project_root(&member),
+            root,
+            "the workspace root wins over the crate itself"
+        );
+    }
+
+    #[test]
+    fn the_project_root_is_the_crate_when_nothing_above_declares_one() {
+        let root = scratch_tree("standalone");
+        fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+        assert_eq!(project_root(&root), root);
+    }
+
+    #[test]
+    fn a_crate_with_its_own_workspace_is_its_own_project_root() {
+        let root = scratch_tree("own-workspace");
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let solo = root.join("solo");
+        fs::create_dir_all(&solo).unwrap();
+        fs::write(solo.join("Cargo.toml"), "[package]\n\n[workspace]\n").unwrap();
+        assert_eq!(
+            project_root(&solo),
+            solo,
+            "a crate that declares its own workspace is its own root"
+        );
+    }
+
+    #[test]
+    fn a_commented_out_workspace_table_does_not_count() {
+        let root = scratch_tree("commented-out");
+        fs::write(root.join("Cargo.toml"), "# [workspace]\n[package]\n").unwrap();
+        assert!(!is_workspace_root(&root));
+    }
+
+    #[test]
+    fn a_workspace_header_with_a_trailing_comment_counts() {
+        let root = scratch_tree("trailing-comment");
+        fs::write(root.join("Cargo.toml"), "[workspace] # the members below\n").unwrap();
+        assert!(is_workspace_root(&root));
+    }
+
+    #[test]
+    fn an_indented_workspace_header_counts() {
+        let root = scratch_tree("indented");
+        fs::write(root.join("Cargo.toml"), "  [workspace]\n").unwrap();
+        assert!(is_workspace_root(&root));
+    }
+
+    #[test]
+    fn the_convention_prefers_the_migrations_of_the_project_root() {
+        let root = scratch_tree("prefer-root");
+        let member = root.join("api");
+        fs::create_dir_all(&member).unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(member.join("Cargo.toml"), "[package]\n").unwrap();
+        fs::create_dir_all(root.join("migrations")).unwrap();
+        assert_eq!(Schema::convention_dir(&member), root.join("migrations"));
+    }
+
+    #[test]
+    fn the_convention_falls_back_to_the_migrations_of_the_crate() {
+        let root = scratch_tree("fallback");
+        let member = root.join("api");
+        fs::create_dir_all(member.join("migrations")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(member.join("Cargo.toml"), "[package]\n").unwrap();
+        assert_eq!(Schema::convention_dir(&member), member.join("migrations"));
     }
 
     #[test]
