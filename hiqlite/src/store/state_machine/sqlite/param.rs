@@ -5,8 +5,11 @@ use super::{
     transaction_variable::StmtColumn,
 };
 use bincode_next::{Decode, Encode};
-use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use rusqlite::types::{ToSqlOutput, Value};
+use jiff::{
+    Timestamp,
+    civil::{Date, DateTime, Time},
+};
+use rusqlite::types::{Assign, ToSql, Value};
 use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
@@ -32,26 +35,12 @@ pub enum Param {
 }
 
 impl Param {
-    pub(crate) fn into_sql<'a>(self) -> ToSqlOutput<'a> {
-        let value = match self {
-            Param::Null => Value::Null,
-            Param::Integer(i) => Value::Integer(i),
-            Param::Real(r) => Value::Real(r),
-            Param::Text(t) => Value::Text(t),
-            Param::Blob(b) => Value::Blob(b),
-            Param::StmtOutputNamed(..) | Param::StmtOutputIndexed(..) => {
-                // `StmtOutput` is resolved in `into_sql_txn_ctx`, inside transactions only.
-                // Reaching a plain execute is a caller bug - panic rather than hide it.
-                panic!("Param::StmtOutput is only valid inside transactions")
-            }
-        };
-        ToSqlOutput::Owned(value)
-    }
-
-    pub(crate) fn into_sql_txn_ctx<'a>(
+    /// The value of a parameter inside a transaction: `StmtOutput` resolves against the outputs
+    /// collected so far, every other variant is its own value.
+    pub(crate) fn into_value_txn_ctx(
         self,
         mut ctx: TransactionParamContext,
-    ) -> Result<ToSqlOutput<'a>, Cow<'static, str>> {
+    ) -> Result<Value, Cow<'static, str>> {
         let value = match self {
             Param::Null => Value::Null,
             Param::Integer(i) => Value::Integer(i),
@@ -65,7 +54,24 @@ impl Param {
                 ctx.lookup_statement_output_named(stmt_index, column_name)?
             }
         };
-        Ok(ToSqlOutput::Owned(value))
+        Ok(value)
+    }
+}
+
+impl ToSql for Param {
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        match self {
+            Param::Null => a.assign_null(),
+            Param::Integer(i) => a.assign_int(*i),
+            Param::Real(r) => a.assign_real(*r),
+            Param::Text(t) => a.assign_transient_text(t),
+            Param::Blob(b) => a.assign_transient_blob(b),
+            Param::StmtOutputNamed(..) | Param::StmtOutputIndexed(..) => {
+                // `StmtOutput` is resolved in `into_value_txn_ctx`, inside transactions only.
+                // Reaching a plain execute is a caller bug - panic rather than hide it.
+                panic!("Param::StmtOutput is only valid inside transactions")
+            }
+        }
     }
 }
 
@@ -164,55 +170,35 @@ impl From<Vec<u8>> for Param {
     }
 }
 
-impl From<DateTime<Utc>> for Param {
-    /// UTC time => UTC RFC3339 timestamp
-    /// ("YYYY-MM-DD HH:MM:SS.SSS+00:00")
+impl From<Timestamp> for Param {
+    /// Instant => UTC RFC 3339 timestamp ("YYYY-MM-DDTHH:MM:SS.SSSZ")
     #[inline]
-    fn from(value: DateTime<Utc>) -> Self {
-        Param::Text(value.format("%F %T%.f%:z").to_string())
+    fn from(value: Timestamp) -> Self {
+        Param::Text(value.to_string())
     }
 }
 
-impl From<DateTime<Local>> for Param {
-    /// Local time => UTC RFC3339 timestamp
-    /// ("YYYY-MM-DD HH:MM:SS.SSS+00:00")
+impl From<Date> for Param {
+    /// Calendar date without timezone => "YYYY-MM-DD"
     #[inline]
-    fn from(value: DateTime<Local>) -> Self {
-        Param::Text(value.with_timezone(&Utc).format("%F %T%.f%:z").to_string())
+    fn from(value: Date) -> Self {
+        Param::Text(value.to_string())
     }
 }
 
-impl From<DateTime<FixedOffset>> for Param {
-    /// Date and time with time zone => RFC3339 timestamp
-    /// ("YYYY-MM-DD HH:MM:SS.SSS[+-]HH:MM")
+impl From<Time> for Param {
+    /// Time without timezone => "HH:MM:SS.SSS"
     #[inline]
-    fn from(value: DateTime<FixedOffset>) -> Self {
-        Param::Text(value.format("%F %T%.f%:z").to_string())
+    fn from(value: Time) -> Self {
+        Param::Text(value.to_string())
     }
 }
 
-impl From<NaiveDate> for Param {
-    /// ISO 8601 calendar date without timezone => "YYYY-MM-DD"
+impl From<DateTime> for Param {
+    /// Combined date and time without timezone => "YYYY-MM-DDTHH:MM:SS.SSS"
     #[inline]
-    fn from(value: NaiveDate) -> Self {
-        Param::Text(value.format("%F").to_string())
-    }
-}
-
-impl From<NaiveTime> for Param {
-    /// ISO 8601 time without timezone => "HH:MM:SS.SSS"
-    #[inline]
-    fn from(value: NaiveTime) -> Self {
-        Param::Text(value.format("%T%.f").to_string())
-    }
-}
-
-impl From<NaiveDateTime> for Param {
-    /// ISO 8601 combined date and time without timezone =>
-    /// "YYYY-MM-DD HH:MM:SS.SSS"
-    #[inline]
-    fn from(value: NaiveDateTime) -> Self {
-        Param::Text(value.format("%F %T%.f").to_string())
+    fn from(value: DateTime) -> Self {
+        Param::Text(value.to_string())
     }
 }
 
@@ -299,10 +285,13 @@ mod tests {
 
     #[test]
     fn stmt_output_param_panics_outside_transactions() {
-        // StmtOutput outside a transaction is a caller bug - into_sql panics, not errors.
-        let named = std::panic::catch_unwind(|| {
-            let _ = Param::StmtOutputNamed(0, "col".into()).into_sql();
-        })
+        // StmtOutput outside a transaction is a caller bug - binding panics, not errors.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut stmt = conn.prepare("SELECT 1").unwrap();
+
+        let named = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stmt.raw_bind_parameter(1, Param::StmtOutputNamed(0, "col".into()))
+        }))
         .unwrap_err();
         let msg = named
             .downcast_ref::<String>()
@@ -311,9 +300,9 @@ mod tests {
             .unwrap_or_default();
         assert!(msg.contains("only valid inside transactions"));
 
-        let indexed = std::panic::catch_unwind(|| {
-            let _ = Param::StmtOutputIndexed(0, 0).into_sql();
-        })
+        let indexed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stmt.raw_bind_parameter(1, Param::StmtOutputIndexed(0, 0))
+        }))
         .unwrap_err();
         let msg = indexed
             .downcast_ref::<String>()

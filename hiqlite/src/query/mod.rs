@@ -443,7 +443,7 @@ fn query_owned_local_on_conn(
     let mut idx = 1;
     #[allow(clippy::explicit_counter_loop)]
     for param in params {
-        stmt.raw_bind_parameter(idx, param.into_sql())?;
+        stmt.raw_bind_parameter(idx, &param)?;
         idx += 1;
     }
 
@@ -481,7 +481,7 @@ where
     let mut idx = 1;
     #[allow(clippy::explicit_counter_loop)]
     for param in params {
-        stmt.raw_bind_parameter(idx, param.into_sql())?;
+        stmt.raw_bind_parameter(idx, &param)?;
         idx += 1;
     }
 
@@ -519,7 +519,7 @@ where
     let mut idx = 1;
     #[allow(clippy::explicit_counter_loop)]
     for param in params {
-        stmt.raw_bind_parameter(idx, param.into_sql())?;
+        stmt.raw_bind_parameter(idx, &param)?;
         idx += 1;
     }
 
@@ -557,7 +557,7 @@ where
     let mut idx = 1;
     #[allow(clippy::explicit_counter_loop)]
     for param in params {
-        stmt.raw_bind_parameter(idx, param.into_sql())?;
+        stmt.raw_bind_parameter(idx, &param)?;
         idx += 1;
     }
 
@@ -611,7 +611,7 @@ where
     writer::check_stmt_params_count(&stmt, params, sql);
 
     for (idx, param) in params.iter().enumerate() {
-        stmt.raw_bind_parameter(idx + 1, param.clone().into_sql())?;
+        stmt.raw_bind_parameter(idx + 1, param)?;
     }
 
     let setup = M::setup(&stmt)?;

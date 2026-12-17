@@ -10,8 +10,6 @@ CREATE TABLE type_conversion
     name_opt   TEXT,
     is_bool    INTEGER NOT NULL,
     utc        TEXT    NOT NULL,
-    local      TEXT    NOT NULL,
-    offset     TEXT    NOT NULL,
     naive_date TEXT    NOT NULL,
     naive_time TEXT    NOT NULL,
     naive_dt   TEXT    NOT NULL,

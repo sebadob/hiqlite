@@ -8,7 +8,7 @@ use crate::{CacheVariants, Client, Error, NodeConfig, init, store};
 use axum::Router;
 use axum::routing::{get, post};
 use axum::serve::ListenerExt;
-use chrono::Utc;
+use jiff::Timestamp;
 use std::fmt::Debug;
 use std::net::SocketAddr;
 use std::str::FromStr;
@@ -135,7 +135,7 @@ where
     let leader_watch_cache = AppState::watch_leader(&raft_cache.raft, &is_leader_cache);
 
     let state = Arc::new(AppState {
-        app_start: Utc::now(),
+        app_start: Timestamp::now(),
         is_shutting_down: AtomicBool::new(false),
         servers_closed,
         #[cfg(feature = "backup")]

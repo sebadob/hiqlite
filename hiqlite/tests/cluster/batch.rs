@@ -1,8 +1,8 @@
 use crate::execute_query::TestData;
 use crate::log;
-use chrono::Utc;
 use hiqlite::macros::params;
 use hiqlite::{Client, Error};
+use jiff::Timestamp;
 use std::time::Duration;
 use tokio::time;
 
@@ -14,7 +14,7 @@ pub async fn test_batch(
     // we re-use the test table from the simple insert / query tests here
     log("Inserting rows with batching");
 
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let mut results = client_1
         .batch(format!(
             r#"

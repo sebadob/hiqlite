@@ -2,7 +2,7 @@ use crate::Client;
 use crate::store::state_machine::memory::TypeConfigCache;
 use crate::store::state_machine::memory::state_machine::{CacheRequest, StateMachineMemory};
 use bincode_next::{Decode, Encode};
-use chrono::Utc;
+use jiff::Timestamp;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -113,7 +113,7 @@ impl LockQueue {
     /// Make `id` the holder (or keep it) with a fresh lease and a new lease generation.
     fn grant(&mut self, id: u64) {
         self.current_ticket = Some(id);
-        self.exp = Utc::now().timestamp() + LOCK_VALID_SECONDS;
+        self.exp = Timestamp::now().as_second() + LOCK_VALID_SECONDS;
         self.generation += 1;
     }
 }
@@ -214,7 +214,7 @@ fn handle_request(req: LockRequest, locks: &mut HashMap<String, LockQueue>, wait
         LockRequest::Alive(p) => handle_alive(locks, p),
         LockRequest::Await(p) => handle_await(locks, waiters, p),
         LockRequest::Expired(ack) => {
-            let now = Utc::now().timestamp();
+            let now = Timestamp::now().as_second();
             let expired = locks
                 .iter()
                 .filter_map(|(key, lock)| match lock.current_ticket {

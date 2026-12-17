@@ -1,6 +1,9 @@
 use crate::Error;
 use bincode_next::{Decode, Encode};
-use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use jiff::{
+    Timestamp,
+    civil::{Date, DateTime, Time},
+};
 use rusqlite::types::FromSql;
 use rusqlite::{Error as SqliteError, Row as SqliteRow, Statement};
 use rustc_hash::FxHashMap;
@@ -1532,41 +1535,31 @@ impl<const N: usize> TryFrom<ValueOwned> for Option<[u8; N]> {
     }
 }
 
-impl TryFrom<ValueOwned> for NaiveDate {
+impl TryFrom<ValueOwned> for Date {
     type Error = crate::Error;
 
     /// "YYYY-MM-DD" => ISO 8601 calendar date without timezone.
     #[inline]
     fn try_from(value: ValueOwned) -> Result<Self, Self::Error> {
         let s = value.try_as_str()?;
-        match Self::parse_from_str(s, "%F") {
-            Ok(slf) => Ok(slf),
-            Err(err) => Err(Error::Sqlite(err.to_string().into())),
-        }
+        s.parse::<Self>()
+            .map_err(|err| Error::Sqlite(err.to_string().into()))
     }
 }
 
-impl TryFrom<ValueOwned> for NaiveTime {
+impl TryFrom<ValueOwned> for Time {
     type Error = crate::Error;
 
     /// "HH:MM"/"HH:MM:SS"/"HH:MM:SS.SSS" => ISO 8601 time without timezone.
     #[inline]
     fn try_from(value: ValueOwned) -> Result<Self, Self::Error> {
         let s = value.try_as_str()?;
-        let fmt = match s.len() {
-            5 => "%H:%M",
-            8 => "%T",
-            _ => "%T%.f",
-        };
-
-        match Self::parse_from_str(s, fmt) {
-            Ok(slf) => Ok(slf),
-            Err(err) => Err(Error::Sqlite(err.to_string().into())),
-        }
+        s.parse::<Self>()
+            .map_err(|err| Error::Sqlite(err.to_string().into()))
     }
 }
 
-impl TryFrom<ValueOwned> for NaiveDateTime {
+impl TryFrom<ValueOwned> for DateTime {
     type Error = crate::Error;
 
     /// "YYYY-MM-DD HH:MM:SS"/"YYYY-MM-DD HH:MM:SS.SSS" => ISO 8601 combined date
@@ -1575,66 +1568,28 @@ impl TryFrom<ValueOwned> for NaiveDateTime {
     #[inline]
     fn try_from(value: ValueOwned) -> Result<Self, Self::Error> {
         let s = value.try_as_str()?;
-        let fmt = if s.len() >= 11 && s.as_bytes()[10] == b'T' {
-            "%FT%T%.f"
-        } else {
-            "%F %T%.f"
-        };
-
-        match Self::parse_from_str(s, fmt) {
-            Ok(slf) => Ok(slf),
-            Err(err) => Err(Error::Sqlite(err.to_string().into())),
-        }
-    }
-}
-
-impl TryFrom<ValueOwned> for DateTime<Utc> {
-    type Error = crate::Error;
-
-    /// RFC3339 ("YYYY-MM-DD HH:MM:SS.SSS[+-]HH:MM") into `DateTime<Utc>`.
-    #[inline]
-    fn try_from(value: ValueOwned) -> Result<Self, Self::Error> {
-        {
-            // Try to parse value as rfc3339 first.
-            let s = value.try_as_str()?;
-
-            let fmt = if s.len() >= 11 && s.as_bytes()[10] == b'T' {
-                "%FT%T%.f%#z"
-            } else {
-                "%F %T%.f%#z"
-            };
-
-            if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
-                return Ok(dt.with_timezone(&Utc));
-            }
-        }
-
-        // Couldn't parse as rfc3339 - fall back to NaiveDateTime.
-        NaiveDateTime::try_from(value).map(|dt| Utc.from_utc_datetime(&dt))
-    }
-}
-
-impl TryFrom<ValueOwned> for DateTime<Local> {
-    type Error = crate::Error;
-
-    /// RFC3339 ("YYYY-MM-DD HH:MM:SS.SSS[+-]HH:MM") into `DateTime<Local>`.
-    #[inline]
-    fn try_from(value: ValueOwned) -> Result<Self, Self::Error> {
-        let utc_dt = DateTime::<Utc>::try_from(value)?;
-        Ok(utc_dt.with_timezone(&Local))
-    }
-}
-
-impl TryFrom<ValueOwned> for DateTime<FixedOffset> {
-    type Error = crate::Error;
-
-    /// RFC3339 ("YYYY-MM-DD HH:MM:SS.SSS[+-]HH:MM") into `DateTime<Local>`.
-    #[inline]
-    fn try_from(value: ValueOwned) -> Result<Self, Self::Error> {
-        let s = value.try_as_str()?;
-        Self::parse_from_rfc3339(s)
-            .or_else(|_| Self::parse_from_str(s, "%F %T%.f%:z"))
+        s.parse::<Self>()
             .map_err(|err| Error::Sqlite(err.to_string().into()))
+    }
+}
+
+impl TryFrom<ValueOwned> for Timestamp {
+    type Error = crate::Error;
+
+    /// RFC 3339 ("YYYY-MM-DD HH:MM:SS.SSS[+-]HH:MM") or a unix timestamp in seconds
+    /// into `Timestamp`.
+    #[inline]
+    fn try_from(value: ValueOwned) -> Result<Self, Self::Error> {
+        let parsed = match value {
+            ValueOwned::Integer(i) => Timestamp::from_second(i),
+            ValueOwned::Text(s) => s.parse(),
+            _ => {
+                return Err(Error::Sqlite(
+                    "Can only convert Timestamp from TEXT or INTEGER column".into(),
+                ));
+            }
+        };
+        parsed.map_err(|err| Error::Sqlite(err.to_string().into()))
     }
 }
 
@@ -2337,5 +2292,81 @@ mod shape_tests {
         // The value a `sql_map!()` comparison is built from: changing the algorithm here changes
         // every shape, so it is pinned to a literal.
         assert_eq!(sql_shape(&["id", "ts"]), 0x8925_040f_6ac7_0230);
+    }
+}
+
+#[cfg(test)]
+mod jiff_conversion_tests {
+    use super::*;
+
+    #[test]
+    fn a_timestamp_reads_rfc3339_text() {
+        let ts =
+            Timestamp::try_from(ValueOwned::Text("2024-02-23T23:56:04.123456789Z".into())).unwrap();
+        assert_eq!(ts, "2024-02-23T23:56:04.123456789Z".parse().unwrap());
+    }
+
+    #[test]
+    fn a_timestamp_reads_the_space_separated_offset_form() {
+        // The format the old chrono writer produced - still readable after the migration.
+        let ts = Timestamp::try_from(ValueOwned::Text(
+            "2024-02-23 23:56:04.123456789+00:00".into(),
+        ))
+        .unwrap();
+        assert_eq!(ts, "2024-02-23T23:56:04.123456789Z".parse().unwrap());
+    }
+
+    #[test]
+    fn a_timestamp_reads_unix_seconds_from_an_integer_column() {
+        let ts = Timestamp::try_from(ValueOwned::Integer(1_708_732_564)).unwrap();
+        assert_eq!(ts, "2024-02-23T23:56:04Z".parse().unwrap());
+    }
+
+    #[test]
+    fn a_timestamp_refuses_other_storage_classes() {
+        let err = Timestamp::try_from(ValueOwned::Real(1.0)).unwrap_err();
+        assert!(matches!(err, Error::Sqlite(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("Can only convert Timestamp from TEXT or INTEGER column"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_date_reads_iso_text() {
+        let date = Date::try_from(ValueOwned::Text("2024-02-23".into())).unwrap();
+        assert_eq!(date, "2024-02-23".parse().unwrap());
+    }
+
+    #[test]
+    fn a_time_reads_iso_text_with_and_without_fraction() {
+        assert_eq!(
+            Time::try_from(ValueOwned::Text("23:56".into())).unwrap(),
+            "23:56:00".parse().unwrap()
+        );
+        assert_eq!(
+            Time::try_from(ValueOwned::Text("23:56:04.123456789".into())).unwrap(),
+            "23:56:04.123456789".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_datetime_reads_both_separators() {
+        // The `T` and the space form both parse, like before the migration.
+        assert_eq!(
+            DateTime::try_from(ValueOwned::Text("2024-02-23T23:56:04".into())).unwrap(),
+            "2024-02-23T23:56:04".parse().unwrap()
+        );
+        assert_eq!(
+            DateTime::try_from(ValueOwned::Text("2024-02-23 23:56:04".into())).unwrap(),
+            "2024-02-23T23:56:04".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_parse_failure_is_a_sqlite_error() {
+        let err = Date::try_from(ValueOwned::Text("not-a-date".into())).unwrap_err();
+        assert!(matches!(err, Error::Sqlite(_)), "{err:?}");
     }
 }

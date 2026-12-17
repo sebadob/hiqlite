@@ -3,16 +3,18 @@ use crate::client::stream::{ClientBackupPayload, ClientStreamReq};
 use crate::network::api::ApiStreamResponsePayload;
 use crate::store::state_machine::sqlite::state_machine::QueryWrite;
 use crate::{Client, Error, Response};
-use chrono::Utc;
+use jiff::Timestamp;
 use tokio::fs;
 use tokio::sync::oneshot;
 use tracing::debug;
 use tracing::error;
 
 #[cfg(feature = "s3")]
-use chrono::NaiveDateTime;
-#[cfg(feature = "s3")]
 use cryptr::stream::writer::channel_writer::ChannelReceiver;
+#[cfg(feature = "s3")]
+use jiff::civil::DateTime;
+#[cfg(feature = "s3")]
+use jiff::tz::Offset;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(feature = "s3")]
@@ -88,7 +90,7 @@ impl Client {
     #[cold]
     async fn backup_execute(&self) -> Result<(), Error> {
         let current_leader = self.inner.leader_db.read().await.0;
-        let ts = Utc::now().timestamp();
+        let ts = Timestamp::now().as_second();
 
         if let Some(state) = self.is_leader_db_with_state() {
             let res = Self::client_write_local(
@@ -184,6 +186,11 @@ impl Client {
     ///
     /// [`Error::Config`] for a remote client that has no local node, and [`Error::Error`] when
     /// the backups directory cannot be read.
+    ///
+    /// # Panics
+    ///
+    /// When a backup file's modification time predates the UNIX epoch, which unrecoverably
+    /// corrupts the listing.
     pub async fn backup_list_local(&self) -> Result<Vec<BackupListing>, Error> {
         if let Some(state) = self.inner.state.clone() {
             let mut res = Vec::with_capacity(4);
@@ -203,7 +210,8 @@ impl Client {
                     continue;
                 }
 
-                let last_modified: chrono::DateTime<Utc> = meta.modified()?.into();
+                let last_modified =
+                    Timestamp::try_from(meta.modified()?).expect("file mtime after UNIX epoch");
 
                 #[cfg(unix)]
                 let size = Some(meta.size());
@@ -212,7 +220,7 @@ impl Client {
 
                 res.push(BackupListing {
                     name,
-                    last_modified: last_modified.timestamp(),
+                    last_modified: last_modified.as_second(),
                     size,
                 });
             }
@@ -258,18 +266,24 @@ impl Client {
                             warn!("last modified timestamp from S3 too short");
                             0
                         } else {
-                            NaiveDateTime::parse_from_str(&s[..19], "%Y-%m-%dT%H:%M:%S")
+                            let dt: DateTime = s[..19].parse().map_err(|err| {
+                                error!("Error parsing timestamp from S3: {}", obj.last_modified);
+                                Error::S3(format!(
+                                    "Cannot parse last_modified timestamp from S3: {err}"
+                                ))
+                            })?;
+                            Offset::UTC
+                                .to_timestamp(dt)
                                 .map_err(|err| {
                                     error!(
-                                        "Error parsing timestamp from S3: {}",
+                                        "Error converting timestamp from S3: {}",
                                         obj.last_modified
                                     );
                                     Error::S3(format!(
-                                        "Cannot parse last_modified timestamp from S3: {err}"
+                                        "Cannot convert last_modified timestamp from S3: {err}"
                                     ))
                                 })?
-                                .and_utc()
-                                .timestamp()
+                                .as_second()
                         };
 
                         res.push(BackupListing {

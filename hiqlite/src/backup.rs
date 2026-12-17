@@ -8,10 +8,9 @@ use crate::helpers::{
 use crate::store::logs;
 use crate::store::state_machine::sqlite::state_machine::StateMachineSqlite;
 use crate::{Client, Error, NodeConfig, NodeId};
-use chrono::Utc;
+use jiff::Timestamp;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use std::env;
-use std::ops::Sub;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -192,7 +191,12 @@ pub fn start_cron(
 
         loop {
             let dur = {
-                let now = chrono::Local::now();
+                // The cron crate speaks chrono; the node clock is a jiff `Timestamp`. Convert once at
+                // this boundary and keep the schedule arithmetic in chrono.
+                let now_ts = jiff::Timestamp::now();
+                let now = chrono::DateTime::from_timestamp_micros(now_ts.as_microsecond())
+                    .expect("system clock within chrono range")
+                    .with_timezone(&chrono::Local);
                 let Some(next) = backup_config.cron_schedule.upcoming(chrono::Local).next() else {
                     // e.g. a cron with an impossible date like Feb 30: no upcoming event.
                     // Keep the task alive instead of panicking and silently losing backups.
@@ -268,8 +272,12 @@ async fn backup_cron_job(
     #[cfg(feature = "s3")]
     {
         if let Some(s3_config) = s3_config {
-            // the backup task will be async in the background, but we can start cleaning up already
-            let threshold = Utc::now().sub(keep_for).timestamp();
+            // The backup task runs async in the background, but expired backups can be cleaned
+            // up already. The clamp only triggers on an absurd `keep_for`, where keeping every
+            // backup is the safe direction.
+            let threshold = Timestamp::now()
+                .saturating_sub(keep_for)
+                .map_or(i64::MIN, |ts| ts.as_second());
 
             let list = s3_config.bucket.list("", None).await?;
             for bucket in list {
@@ -303,7 +311,11 @@ pub(crate) async fn backup_local_cleanup(
     keep_for: Duration,
     backup_file_prefix: &str,
 ) -> Result<(), Error> {
-    let ts_threshold = Utc::now().sub(keep_for).timestamp();
+    // The clamp only triggers on an absurd `keep_for`, where keeping every backup is the
+    // safe direction.
+    let ts_threshold = Timestamp::now()
+        .saturating_sub(keep_for)
+        .map_or(i64::MIN, |ts| ts.as_second());
 
     let path = Path::new(&backup_path);
     let mut dir_entries = tokio::fs::read_dir(path).await?;
@@ -923,7 +935,7 @@ pub(crate) struct BackupEvent {
 impl BackupEvent {
     fn now(file: &str, error: Option<String>) -> Self {
         Self {
-            ts: Utc::now().timestamp(),
+            ts: Timestamp::now().as_second(),
             file: file.to_string(),
             error,
         }
@@ -1015,7 +1027,7 @@ impl BackupStatus {
         let latest = S3Backup {
             object: object.to_string(),
             ts,
-            confirmed_at: Utc::now().timestamp(),
+            confirmed_at: Timestamp::now().as_second(),
         };
         let is_newer = self.update(|s| {
             if s.s3_latest.as_ref().is_some_and(|l| l.ts >= ts) {
@@ -1099,7 +1111,7 @@ pub(crate) async fn await_s3_backup(
             Ok(false) => {}
             Err(err) => debug!("Cannot check S3 for backup {object}: {err}"),
         }
-        if Utc::now().timestamp() - ts >= timeout {
+        if Timestamp::now().as_second() - ts >= timeout {
             warn!(
                 "Backup {object} did not show up on S3 within {} minutes",
                 timeout / 60

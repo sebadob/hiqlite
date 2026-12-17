@@ -43,9 +43,9 @@ locally; a write on any other node is forwarded to the leader, and you do not im
 ## Params
 
 `params!()` for none, `params!(a, b, ...)` for values. Supported: null, bool, the integer types,
-`f32`, `f64`, `&str`, `String`, `&[u8]`, `Vec<u8>`, `serde_json::Value`, `chrono` dates, times and
-datetimes, `url::Url`, `uuid::Uuid`, `Option` of these, and column bindings via `StmtColumn` and
-`StmtIndex`.
+`f32`, `f64`, `&str`, `String`, `&[u8]`, `Vec<u8>`, `serde_json::Value`, `jiff` timestamps,
+dates, times and datetimes, `url::Url`, `uuid::Uuid`, `Option` of these, and column bindings via
+`StmtColumn` and `StmtIndex`.
 
 Never build SQL by concatenating values. Non-deterministic functions are refused on the write path,
 see `limits.md`.

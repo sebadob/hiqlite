@@ -69,7 +69,7 @@ impl Client {
             request_id: AtomicUsize::new(0),
             tx_shutdown: Some(tx_shutdown),
             #[cfg(feature = "listen_notify")]
-            app_start: chrono::Utc::now().timestamp_micros(),
+            app_start: jiff::Timestamp::now().as_microsecond(),
             #[cfg(feature = "listen_notify")]
             rx_notify: None,
             #[cfg(feature = "cache")]
@@ -206,7 +206,7 @@ impl Client {
             request_id: AtomicUsize::new(0),
             tx_shutdown: None,
             #[cfg(feature = "listen_notify")]
-            app_start: chrono::Utc::now().timestamp_micros(),
+            app_start: jiff::Timestamp::now().as_microsecond(),
             #[cfg(feature = "listen_notify")]
             rx_notify,
             #[cfg(feature = "cache")]

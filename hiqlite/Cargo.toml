@@ -83,7 +83,7 @@ __mimic_network_latency = []
 oversized-entry-error = ["hiqlite-wal/oversized-entry-error"]
 # Local backups: the cron job, the local backup dir + its cleanup, and restore from a local
 # file. S3 storage for backups is opt-in via the `s3` feature on top of this.
-backup = ["dep:cron", "sqlite"]
+backup = ["dep:cron", "dep:chrono", "sqlite"]
 cache = ["__cluster", "dep:rust_decimal"]
 "__test-double-snapshots" = []
 counters = ["cache"]
@@ -162,10 +162,10 @@ sqlite = [
   "hiqlite-derive?/sql-check",
   "rusqlite/backup",
   "rusqlite/cache",
-  "rusqlite/chrono",
   "rusqlite/column_decltype",
   "rusqlite/csvtab",
   "rusqlite/functions",
+  "rusqlite/jiff",
   "rusqlite/load_extension",
   "rusqlite/modern_sqlite",
   "rusqlite/serde_json",
@@ -184,7 +184,6 @@ __cluster = [
   "dep:axum-server",
   "dep:bincode-next",
   "dep:bytes",
-  "dep:chrono",
   "dep:constant_time_eq",
   "dep:crossbeam",
   "dep:dotenvy",
@@ -196,6 +195,7 @@ __cluster = [
   "dep:http-body-util",
   "dep:hyper",
   "dep:hyper-util",
+  "dep:jiff",
   "dep:openraft",
   "dep:rcgen",
   "dep:reqwest",
@@ -243,6 +243,7 @@ home = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
 mime_guess = { workspace = true, optional = true }
 openraft = { workspace = true, optional = true }
 phf = { workspace = true, optional = true }

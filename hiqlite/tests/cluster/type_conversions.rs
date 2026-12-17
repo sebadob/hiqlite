@@ -1,7 +1,10 @@
 use crate::debug;
-use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use hiqlite::macros::params;
 use hiqlite::{Client, Error, Row};
+use jiff::{
+    Timestamp,
+    civil::{Date, DateTime, Time},
+};
 
 #[derive(Debug, Clone, PartialEq)]
 struct Data {
@@ -12,12 +15,10 @@ struct Data {
     name_none: Option<String>,
     name_opt: Option<String>,
     is_bool: bool,
-    utc: DateTime<Utc>,
-    local: DateTime<Local>,
-    offset: DateTime<FixedOffset>,
-    naive_date: NaiveDate,
-    naive_time: NaiveTime,
-    naive_dt: NaiveDateTime,
+    utc: Timestamp,
+    naive_date: Date,
+    naive_time: Time,
+    naive_dt: DateTime,
     json: serde_json::Value,
 }
 
@@ -32,8 +33,6 @@ impl From<&mut Row<'_>> for Data {
             name_opt: row.get("name_opt"),
             is_bool: row.get("is_bool"),
             utc: row.get("utc"),
-            local: row.get("local"),
-            offset: row.get("offset"),
             naive_date: row.get("naive_date"),
             naive_time: row.get("naive_time"),
             naive_dt: row.get("naive_dt"),
@@ -42,14 +41,20 @@ impl From<&mut Row<'_>> for Data {
     }
 }
 
-pub async fn test_type_conversions(client: &Client) -> Result<(), Error> {
-    let utc = Utc::now();
-    let local = Local::now();
-    let offset = utc.fixed_offset();
+/// The datetime columns of [`Data`], for the `query_as` check below.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+struct DataAs {
+    utc: Timestamp,
+    naive_date: Date,
+    naive_time: Time,
+    naive_dt: DateTime,
+}
 
-    let naive_dt = utc.naive_local();
-    let naive_date = utc.date_naive();
-    let naive_time = naive_dt.time();
+pub async fn test_type_conversions(client: &Client) -> Result<(), Error> {
+    let utc: Timestamp = "2024-02-23T23:56:04.123456789Z".parse().unwrap();
+    let naive_date: Date = "2024-02-23".parse().unwrap();
+    let naive_time: Time = "23:56:04.123456789".parse().unwrap();
+    let naive_dt: DateTime = "2024-02-23T23:56:04.123456789".parse().unwrap();
 
     let mut json_map = serde_json::Map::new();
     json_map.insert("id".to_string(), serde_json::Value::from(23));
@@ -67,8 +72,6 @@ pub async fn test_type_conversions(client: &Client) -> Result<(), Error> {
         name_opt: Some("Some Name".to_string()),
         is_bool: true,
         utc,
-        local,
-        offset,
         naive_date,
         naive_time,
         naive_dt,
@@ -86,8 +89,6 @@ pub async fn test_type_conversions(client: &Client) -> Result<(), Error> {
         d.name_opt,
         d.is_bool,
         d.utc,
-        d.local,
-        d.offset,
         d.naive_date,
         d.naive_time,
         d.naive_dt,
@@ -98,9 +99,9 @@ pub async fn test_type_conversions(client: &Client) -> Result<(), Error> {
     let mut ret: Vec<Result<Data, Error>> = client
         .execute_returning_map(
             r"INSERT INTO type_conversion
-            (id, id_none, id_opt, name, name_none, name_opt, is_bool, utc, local, offset,
+            (id, id_none, id_opt, name, name_none, name_opt, is_bool, utc,
             naive_date, naive_time, naive_dt, json)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             RETURNING *",
             params,
         )
@@ -117,15 +118,18 @@ pub async fn test_type_conversions(client: &Client) -> Result<(), Error> {
         .await?;
     assert_eq!(slf, data);
 
-    // TODO we can't use the automatic conversion with `query_as`, because of the default serialization
-    // / deserialization for chrono types is not the one implemented in rusqlite. Can we make this work?
-    // let slf: Data = client
-    //     .query_as_one(
-    //         "SELECT * FROM type_conversion WHERE id = $1",
-    //         params!(data.id),
-    //     )
-    //     .await?;
-    // assert_eq!(slf, data);
+    // The datetime columns round-trip through `query_as` via jiff's serde impls. The `json`
+    // column cannot, because serde_rusqlite passes a TEXT column through as a string.
+    let slf: DataAs = client
+        .query_as_one(
+            "SELECT utc, naive_date, naive_time, naive_dt FROM type_conversion WHERE id = $1",
+            params!(data.id),
+        )
+        .await?;
+    assert_eq!(slf.utc, data.utc);
+    assert_eq!(slf.naive_date, data.naive_date);
+    assert_eq!(slf.naive_time, data.naive_time);
+    assert_eq!(slf.naive_dt, data.naive_dt);
 
     Ok(())
 }

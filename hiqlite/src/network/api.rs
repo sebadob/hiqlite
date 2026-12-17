@@ -7,13 +7,12 @@ use axum::extract::Path;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use bincode_next::{Decode, Encode};
-use chrono::Utc;
 use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, Payload, upgrade};
+use jiff::Timestamp;
 use openraft::ServerState;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
-use std::ops::Sub;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::{task, time};
@@ -64,7 +63,10 @@ pub async fn health(state: AppStateExt) -> Result<(), Error> {
 
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 fn check_health(state: &AppStateExt) -> Result<(), Error> {
-    if Utc::now().sub(state.health_check_delay) < state.app_start {
+    if Timestamp::now()
+        .saturating_sub(state.health_check_delay)
+        .is_ok_and(|ts| ts < state.app_start)
+    {
         info!("Early health check within the HQL_HEALTH_CHECK_DELAY timeframe - returning true");
         return Ok(());
     }
@@ -122,7 +124,7 @@ pub async fn ready(state: AppStateExt) -> Result<(), Error> {
         return Err(Error::Unavailable("Node is shutting down".into()));
     }
 
-    let secs_since_start = Utc::now().sub(state.app_start).num_seconds();
+    let secs_since_start = Timestamp::now().duration_since(state.app_start).as_secs();
 
     // Not ready while the node is still re-applying the log it found at startup.
     #[cfg(any(feature = "sqlite", feature = "cache"))]
@@ -334,7 +336,7 @@ pub async fn post_create_backup(state: AppStateExt, headers: HeaderMap) -> Resul
             return Err(Error::LeaderChange("Leader election ongoing".into()));
         }
 
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         if leader == state.id {
             state
                 .raft_db

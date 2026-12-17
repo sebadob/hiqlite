@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+#### jiff replaces chrono
+
+Datetime parameters and row extractors run on jiff now. `params!()` accepts `jiff::Timestamp`,
+`jiff::civil::Date`, `jiff::civil::Time` and `jiff::civil::DateTime`, and the row mappers extract
+the same four types from TEXT columns. Code that passed chrono types passes the corresponding jiff
+types.
+
+The stored text changes format - jiff writes ISO output where chrono wrote space-separated strings
+- but nothing breaks. Existing databases upgrade as they are and need no data migration: values
+written by the old code stay readable by the new code, and values written by the new code stay
+readable by old readers as well. Older hiqlite versions, tools parsing these columns with chrono,
+and mixed-version clusters therefore keep working unchanged.
+
+`DateTime<Local>` and `DateTime<FixedOffset>` have no jiff counterpart in rusqlite and are gone -
+store an instant with an offset as `jiff::Timestamp`. The serde round trip through `query_as()`
+works for the datetime columns now that jiff ships serde support. chrono stays only behind the
+`backup` feature, where the cron crate requires it.
+
 #### `sql!()`, `sql_map!()` and `sql_batch!()` take any expression
 
 The macros no longer require a string literal. A query shared through a const - one used by the

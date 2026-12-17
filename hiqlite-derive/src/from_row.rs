@@ -619,7 +619,7 @@ mod tests {
             "from_string must read a String and convert: {out}"
         );
 
-        let out = derive("struct Row { #[column(parse)] date: chrono::NaiveDate }");
+        let out = derive("struct Row { #[column(parse)] date: jiff::civil::Date }");
         assert!(
             compact(&out).contains("row.get::<String>(\"date\")")
                 && out.contains(". parse ()")
