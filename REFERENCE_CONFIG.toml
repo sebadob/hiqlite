@@ -372,9 +372,11 @@ secret_api = "{{ SECRET_API }}"
 # See also the `markers` of the `NodeConfig`, and the full guides in `docs/geo-replication.md` and
 # `docs/topology.md`.
 
-# When the auto-backup task should run.
+# When the auto-backup task should run, in the local time zone of the host.
 # Accepts cron syntax:
 # "sec min hour day_of_month month day_of_week year"
+# Seconds and year are optional. Day-of-week numbers follow standard cron:
+# 0 and 7 are Sunday, 1 is Monday. Names like `Mon-Fri` work as well.
 #
 # default: "0 30 2 * * * *"
 # overwritten by: HQL_BACKUP_CRON

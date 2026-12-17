@@ -142,7 +142,9 @@ does it: a file at `/run/secrets/hiqlite.toml`, a Kubernetes secret, a systemd c
 
 ## Backups
 
-- `backup_cron` - when the automatic backup runs, cron syntax with seconds.
+- `backup_cron` - when the automatic backup runs in the local time zone of the host, cron syntax
+  with optional seconds and year. Day-of-week numbers follow standard cron: `0` and `7` are Sunday,
+  `1` is Monday.
 - `backup_keep_for_local` - retention of the local copies on each node.
 - `backup_file_prefix` - the prefix of every backup file name, `backup_node` by default. A backup
   is always `{backup_file_prefix}_{node_id}_{unix_ts}.sqlite`, and only names matching that shape of

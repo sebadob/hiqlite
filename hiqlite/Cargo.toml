@@ -83,7 +83,14 @@ __mimic_network_latency = []
 oversized-entry-error = ["hiqlite-wal/oversized-entry-error"]
 # Local backups: the cron job, the local backup dir + its cleanup, and restore from a local
 # file. S3 storage for backups is opt-in via the `s3` feature on top of this.
-backup = ["dep:cron", "dep:chrono", "sqlite"]
+# The schedule runs in the local time zone of the host, so the jiff time zone support comes with it.
+backup = [
+  "dep:croner",
+  "jiff/tz-system",
+  "jiff/tzdb-bundle-platform",
+  "jiff/tzdb-zoneinfo",
+  "sqlite",
+]
 cache = ["__cluster", "dep:rust_decimal"]
 "__test-double-snapshots" = []
 counters = ["cache"]
@@ -224,11 +231,10 @@ axum-extra = { workspace = true, optional = true }
 axum-server = { workspace = true, optional = true }
 bincode-next = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
-chrono = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 console-subscriber = { workspace = true, optional = true }
 constant_time_eq = { workspace = true, optional = true }
-cron = { workspace = true, optional = true }
+croner = { workspace = true, optional = true }
 crossbeam = { workspace = true, optional = true }
 cryptr = { workspace = true, optional = true }
 ctrlc = { workspace = true, optional = true }
