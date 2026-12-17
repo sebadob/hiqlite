@@ -4,7 +4,7 @@ use crate::helpers::{deserialize_serde, serialize_serde};
 use crate::network::api::ApiStreamResponsePayload;
 use crate::store::state_machine::memory::state_machine::CacheRequest;
 use crate::{Client, Error};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -361,7 +361,7 @@ impl Client {
         P: Serialize,
     {
         self.rate_limit_cache().await?;
-        let now = Utc::now().timestamp_micros();
+        let now = Timestamp::now().as_microsecond();
 
         match self
             .notify_req(CacheRequest::Notify((now, serialize_serde(payload))))

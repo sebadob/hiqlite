@@ -1,9 +1,9 @@
 use crate::execute_query::TestData;
 use crate::start::SECRET_API;
 use crate::{Cache, check, log, start};
-use chrono::Utc;
 use hiqlite::macros::params;
 use hiqlite::{Client, Error, Lock};
+use jiff::Timestamp;
 use std::time::Duration;
 use tokio::{task, time};
 
@@ -46,7 +46,7 @@ pub async fn test_remote_only_client(tls_api: bool) -> Result<(), Error> {
     log("Test Listen / Notify with remote clients");
     let msg = TestData {
         id: 12345,
-        ts: Utc::now().timestamp(),
+        ts: Timestamp::now().as_second(),
         description: Some("Some Message".to_string()),
     };
     client_1.notify(&msg).await?;
@@ -135,7 +135,7 @@ async fn check_client(client: &Client, id: u64) -> Result<(), Error> {
     // single execute / query
     let data = TestData {
         id: 1337,
-        ts: Utc::now().timestamp(),
+        ts: Timestamp::now().as_second(),
         description: Some("My Remote Row".to_string()),
     };
     let rows_affected = client
@@ -167,7 +167,7 @@ async fn check_client(client: &Client, id: u64) -> Result<(), Error> {
     // transaction
 
     let sql = "INSERT INTO test VALUES ($1, $2, $3)";
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let results = client
         .txn([
             (sql, params!(1001, now, "Transaction Data id 1001")),

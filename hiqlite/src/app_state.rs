@@ -1,5 +1,5 @@
 use crate::{NodeId, NodeMarker, NodeMarkers};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::Deserialize;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -56,7 +56,7 @@ impl RaftType {
 // Representation of an application state. This struct can be shared around to share
 // instances of raft, store and more.
 pub(crate) struct AppState {
-    pub app_start: chrono::DateTime<Utc>,
+    pub app_start: Timestamp,
     pub is_shutting_down: AtomicBool,
     pub servers_closed: flume::Receiver<()>,
     #[cfg(feature = "backup")]

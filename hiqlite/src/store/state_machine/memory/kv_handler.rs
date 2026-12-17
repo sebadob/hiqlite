@@ -1,4 +1,4 @@
-use chrono::Utc;
+use jiff::Timestamp;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::thread;
@@ -140,7 +140,7 @@ async fn kv_handler(cache_name: Cow<'static, str>, rx: flume::Receiver<CacheRequ
             let first_exp = expiries.first_key_value().map(|(k, _)| *k);
 
             if let Some(exp) = first_exp {
-                let delta = exp - Utc::now().timestamp_micros();
+                let delta = exp - Timestamp::now().as_microsecond();
                 if delta < 1 {
                     // The earliest expiry is due: remove every key registered at that instant.
                     // The index mirrors `values`, so each of them still carries exactly this
@@ -173,7 +173,7 @@ async fn kv_handler(cache_name: Cow<'static, str>, rx: flume::Receiver<CacheRequ
                         // entries, this also covers the clock advancing inside one iteration.
                         // Pure read - no mutation on Get.
                         let value = match values.get(&key) {
-                            Some((value, Some(exp))) if *exp <= Utc::now().timestamp_micros() => None,
+                            Some((value, Some(exp))) if *exp <= Timestamp::now().as_microsecond() => None,
                             Some((value, _)) => Some(value.clone()),
                             None => None,
                         };
@@ -187,7 +187,7 @@ async fn kv_handler(cache_name: Cow<'static, str>, rx: flume::Receiver<CacheRequ
                         // while it is still readable from the entry.
                         drop_expiry(&mut values, &mut expiries, &key);
                         let value = match values.remove(&key) {
-                            Some((value, Some(exp))) if exp <= Utc::now().timestamp_micros() => None,
+                            Some((value, Some(exp))) if exp <= Timestamp::now().as_microsecond() => None,
                             Some((value, _)) => Some(value),
                             None => None,
                         };
@@ -319,7 +319,7 @@ mod tests {
     use super::*;
 
     fn now() -> i64 {
-        Utc::now().timestamp_micros()
+        Timestamp::now().as_microsecond()
     }
 
     fn harness() -> flume::Sender<CacheRequestHandler> {

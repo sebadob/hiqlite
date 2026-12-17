@@ -1,7 +1,7 @@
 use crate::log;
-use chrono::Utc;
 use hiqlite::macros::{FromRow, TryFromRow, params};
 use hiqlite::{Client, Error, ReadPolicy};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::time;
@@ -131,7 +131,7 @@ pub async fn test_execute_query(
 
     let data = TestData {
         id: 1,
-        ts: Utc::now().timestamp(),
+        ts: Timestamp::now().as_second(),
         description: Some("My First Row from client 1".to_string()),
     };
     let rows_affected = client_1
@@ -163,7 +163,7 @@ pub async fn test_execute_query(
 
     let data = TestData {
         id: 2,
-        ts: Utc::now().timestamp(),
+        ts: Timestamp::now().as_second(),
         description: Some("My First Row from client 2".to_string()),
     };
     let rows_affected = client_2
@@ -193,7 +193,7 @@ pub async fn test_execute_query(
 
     let data = TestData {
         id: 3,
-        ts: Utc::now().timestamp(),
+        ts: Timestamp::now().as_second(),
         description: None,
     };
     let rows_affected = client_3
@@ -310,7 +310,7 @@ pub async fn test_execute_query(
     log("Test Execute Returning RAW");
     let data = TestData {
         id: 7,
-        ts: Utc::now().timestamp(),
+        ts: Timestamp::now().as_second(),
         description: Some("Execute Returning Data".to_string()),
     };
     let mut rows = client_1
@@ -331,7 +331,7 @@ pub async fn test_execute_query(
     log("Test Execute Returning Mapped");
     let data = TestData {
         id: 8,
-        ts: Utc::now().timestamp(),
+        ts: Timestamp::now().as_second(),
         description: None,
     };
     let mut rows: Vec<Result<TestData, Error>> = client_1

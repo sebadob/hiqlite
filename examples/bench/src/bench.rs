@@ -1,5 +1,5 @@
 use crate::{log, Cache, Options};
-use chrono::Utc;
+use jiff::Timestamp;
 use hiqlite::macros::params;
 use hiqlite::{Client, Error, Params, Row};
 use serde::{Deserialize, Serialize};
@@ -277,7 +277,7 @@ fn prepare_data(options: &Options) -> Vec<Vec<Entity>> {
                 .unwrap_or(0);
             data.push(Entity {
                 id: idx,
-                ts: Utc::now().timestamp(),
+                ts: Timestamp::now().as_second(),
                 name: format!("Name {idx}{}", "x".repeat(pad)),
             });
             idx += 1;

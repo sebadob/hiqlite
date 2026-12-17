@@ -9,9 +9,9 @@ use axum::http::{HeaderMap, Method, request};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::CookieJar;
 use bincode_next::{Decode, Encode};
-use chrono::Utc;
 use cryptr::EncValue;
 use cryptr::utils::{b64_decode, b64_encode};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::sync::LazyLock;
@@ -63,7 +63,7 @@ where
 
 impl Session {
     fn new() -> Self {
-        let created = Utc::now().timestamp();
+        let created = Timestamp::now().as_second();
         let expires = created + SESSION_LIFETIME;
         Self { created, expires }
     }
@@ -75,7 +75,7 @@ impl Session {
         let enc_bytes = enc.into_bytes().to_vec();
         let b64 = b64_encode(&enc_bytes);
 
-        let max_age = self.expires - Utc::now().timestamp();
+        let max_age = self.expires - Timestamp::now().as_second();
 
         let cookie_header = if *INSECURE_COOKIES {
             format!("{COOKIE_NAME_DEV}={b64}; HttpOnly; SameSite=Lax; Max-Age={max_age}")
@@ -112,7 +112,7 @@ impl Session {
 
     #[inline]
     fn is_valid(&self) -> Result<(), Error> {
-        if self.expires < Utc::now().timestamp() {
+        if self.expires < Timestamp::now().as_second() {
             Err(Error::Unauthorized("session has expired".into()))
         } else {
             Ok(())

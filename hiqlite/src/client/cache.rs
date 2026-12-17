@@ -5,7 +5,7 @@ use crate::network::api::ApiStreamResponsePayload;
 use crate::store::state_machine::memory::kv_handler::CacheRequestHandler;
 use crate::store::state_machine::memory::state_machine::{CacheRequest, CacheResponse};
 use crate::{CacheVariants, Client, Error};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tokio::sync::oneshot;
@@ -278,8 +278,8 @@ impl Client {
                 key: key.into(),
                 value,
                 expires: ttl.map(|seconds| {
-                    Utc::now()
-                        .timestamp_micros()
+                    Timestamp::now()
+                        .as_microsecond()
                         .saturating_add(seconds.saturating_mul(1_000_000))
                 }),
             },
@@ -444,8 +444,8 @@ impl Client {
                     key: key.into(),
                     value,
                     expires: ttl.map(|seconds| {
-                        Utc::now()
-                            .timestamp_micros()
+                        Timestamp::now()
+                            .as_microsecond()
                             .saturating_add(seconds.saturating_mul(1_000_000))
                     }),
                 },

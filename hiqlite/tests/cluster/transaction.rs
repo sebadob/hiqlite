@@ -1,8 +1,8 @@
 use crate::execute_query::TestData;
 use crate::log;
-use chrono::Utc;
 use hiqlite::macros::params;
 use hiqlite::{Client, Error};
+use jiff::Timestamp;
 use std::time::Duration;
 use tokio::time;
 
@@ -16,7 +16,7 @@ pub async fn test_transactions(
     log("Inserting rows with a transaction");
 
     let sql = "INSERT INTO test VALUES ($1, $2, $3)";
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let results = client_1
         .txn([
             (sql, params!(11, now, "Transaction Data id 11")),

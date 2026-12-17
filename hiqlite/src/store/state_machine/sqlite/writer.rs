@@ -11,8 +11,8 @@ use crate::store::state_machine::sqlite::transaction_env::{
     TransactionEnv, TransactionParamContext,
 };
 use crate::{AppliedMigration, Error, NodeId, Param};
-use chrono::Utc;
 use flume::RecvError;
+use jiff::{SignedDuration, Timestamp};
 use openraft::type_config::alias::{LogIdOf, StoredMembershipOf};
 use rusqlite::backup::Progress;
 use rusqlite::fallible_iterator::FallibleIterator;
@@ -214,7 +214,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                             let mut idx = 1;
                             #[allow(clippy::explicit_counter_loop)]
                             for param in q.params {
-                                if let Err(err) = stmt.raw_bind_parameter(idx, param.into_sql()) {
+                                if let Err(err) = stmt.raw_bind_parameter(idx, &param) {
                                     error!(
                                         "Error binding param on position {} to query {}: {:?}",
                                         idx, q.sql, err
@@ -265,7 +265,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                             let mut idx = 1;
                             #[allow(clippy::explicit_counter_loop)]
                             for param in q.params {
-                                if let Err(err) = stmt.raw_bind_parameter(idx, param.into_sql()) {
+                                if let Err(err) = stmt.raw_bind_parameter(idx, &param) {
                                     error!(
                                         "Error binding param on position {} to query {}: {:?}",
                                         idx, q.sql, err
@@ -350,7 +350,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                                     txn: &txn,
                                     env: &mut txn_env,
                                 };
-                                match param.into_sql_txn_ctx(ctx) {
+                                match param.into_value_txn_ctx(ctx) {
                                     Ok(param) => {
                                         if let Err(err) = stmt.raw_bind_parameter(idx, param) {
                                             let err = format!(
@@ -659,9 +659,11 @@ CREATE TABLE IF NOT EXISTS _metadata
 
                     // TODO include a TS in the req to skip backups if they are replayed after
                     // a restart
-                    let now = Utc::now();
+                    let now = Timestamp::now();
                     if let Some(ts) = ts_last_backup
-                        && ts > now.sub(chrono::Duration::seconds(60))
+                        && now
+                            .saturating_sub(SignedDuration::from_secs(60))
+                            .is_ok_and(|cutoff| ts > cutoff)
                     {
                         info!(
                             "Received duplicate backup request within the last 60 seconds - ignoring it"
@@ -726,7 +728,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                     // window, and its object may be gone by retention, so it is not watched.
                     #[cfg(feature = "s3")]
                     if let Some(s3) = s3_watch
-                        && now.timestamp() - req.ts
+                        && now.as_second() - req.ts
                             < i64::try_from(crate::backup::S3_CONFIRM_TIMEOUT.as_secs())
                                 .unwrap_or(i64::MAX)
                     {

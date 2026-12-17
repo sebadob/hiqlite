@@ -1344,7 +1344,7 @@ impl SQLiteSnapshotBuilder {
                 env: &mut TransactionEnv::default(),
             };
             let value = param
-                .into_sql_txn_ctx(ctx)
+                .into_value_txn_ctx(ctx)
                 .map_err(|err| BuildError::Io(format!("replay binding param on {sql}: {err}")))?;
             stmt.raw_bind_parameter(idx + 1, value)
                 .map_err(|err| BuildError::Io(format!("replay binding param on {sql}: {err}")))?;
@@ -1378,7 +1378,7 @@ impl SQLiteSnapshotBuilder {
                 env: &mut TransactionEnv::default(),
             };
             let value = param
-                .into_sql_txn_ctx(ctx)
+                .into_value_txn_ctx(ctx)
                 .map_err(|err| BuildError::Io(format!("replay binding param on {sql}: {err}")))?;
             stmt.raw_bind_parameter(idx + 1, value)
                 .map_err(|err| BuildError::Io(format!("replay binding param on {sql}: {err}")))?;
@@ -1416,7 +1416,7 @@ impl SQLiteSnapshotBuilder {
 
             for (idx, param) in params.into_iter().enumerate() {
                 let ctx = TransactionParamContext { txn, env: &mut env };
-                let value = param.into_sql_txn_ctx(ctx).map_err(|err| {
+                let value = param.into_value_txn_ctx(ctx).map_err(|err| {
                     BuildError::Io(format!("replay binding transaction param on {sql}: {err}"))
                 })?;
                 stmt.raw_bind_parameter(idx + 1, value).map_err(|err| {

@@ -6,8 +6,7 @@ use crate::store::state_machine::memory::dlock_handler::{
 };
 use crate::store::state_machine::memory::state_machine::{CacheRequest, CacheResponse};
 use crate::{Client, Error};
-use chrono::Utc;
-use std::ops::Sub;
+use jiff::Timestamp;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -71,7 +70,7 @@ fn spawn_alive_ticker(
 ) -> flume::Sender<()> {
     let client = client.clone();
     let (cancel_tx, cancel_rx) = flume::bounded(1);
-    let mut last_renew = Utc::now();
+    let mut last_renew = Timestamp::now();
 
     task::spawn(async move {
         let mut ticker = tokio::time::interval_at(
@@ -92,7 +91,7 @@ fn spawn_alive_ticker(
             {
                 Ok(LockState::Locked(_)) => {
                     is_locked.store(true, Ordering::Relaxed);
-                    last_renew = Utc::now();
+                    last_renew = Timestamp::now();
                 }
                 Ok(LockState::Released) => {
                     is_locked.store(false, Ordering::Relaxed);
@@ -109,10 +108,13 @@ fn spawn_alive_ticker(
 
                     // As long as this lock is still within the timeout window before the next
                     // retry, we can still consider it as being locked.
-                    let elapsed_ms = Utc::now().sub(last_renew).num_milliseconds().unsigned_abs();
+                    let elapsed_ms = Timestamp::now()
+                        .duration_since(last_renew)
+                        .as_millis()
+                        .unsigned_abs();
                     let valid_window = Duration::from_secs(LOCK_VALID_SECONDS.cast_unsigned())
                         .saturating_sub(LOCK_ALIVE_INTERVAL);
-                    if u128::from(elapsed_ms) > valid_window.as_millis() {
+                    if elapsed_ms > valid_window.as_millis() {
                         is_locked.store(false, Ordering::Relaxed);
                         warn!(
                             "Distributed lock for {} / {} is no longer held (timed out); stopping \

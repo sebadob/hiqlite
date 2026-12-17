@@ -4,8 +4,8 @@ use crate::store::state_machine::memory::kv_handler::{CacheRequestHandler, Cache
 use crate::store::state_machine::memory::{TypeConfigCache, kv_handler};
 use crate::{CacheVariants, Error};
 use bincode_next::{Decode, Encode};
-use chrono::Utc;
 use futures_util::{Stream, StreamExt};
+use jiff::Timestamp;
 use openraft::storage::{EntryResponder, RaftStateMachine, Snapshot};
 use openraft::type_config::alias::{
     EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf,
@@ -259,7 +259,7 @@ impl StateMachineMemory {
     /// snapshot reads and the cleanup pick the "newest" one by name, so the timestamp must stay
     /// the leading, fixed-width part.
     fn snapshot_file_name(meta: &SnapshotMetaOf<TypeConfigCache>) -> String {
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         match &meta.last_log_id {
             Some(last) => format!("{}-{}-{}", now, last.leader_id, last.index),
             None => format!("{now}--"),
