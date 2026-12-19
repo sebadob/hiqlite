@@ -12,7 +12,6 @@ use jiff::Timestamp;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use std::env;
 use std::path::Path;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::{fs, task, time};
@@ -32,9 +31,25 @@ pub const DEFAULT_BACKUP_FILE_PREFIX: &str = "backup_node";
 /// a bogus name and is never cleaned up, so a wild timestamp can never delete a fresh backup.
 const TS_MIN: i64 = 1_704_063_600;
 
+/// The default backup schedule: every day at 02:30:00 local time.
+const DEFAULT_BACKUP_CRON: &str = "0 30 2 * * * *";
+
+/// Parses a backup schedule: `sec min hour day_of_month month day_of_week [year]`, where the
+/// seconds are optional and a plain 5-field expression is read as `min hour dom month dow`.
+///
+/// Day-of-week numbers follow standard cron: `0` and `7` are Sunday, `1` is Monday. Names
+/// (`Mon`, `Sun`, `Mon-Fri`) are the same in every cron dialect.
+fn parse_cron(expr: &str) -> Result<croner::Cron, croner::errors::CronError> {
+    croner::parser::CronParser::builder()
+        .seconds(croner::parser::Seconds::Optional)
+        .year(croner::parser::Year::Optional)
+        .build()
+        .parse(expr)
+}
+
 #[derive(Debug, Clone)]
 pub struct BackupConfig {
-    cron_schedule: cron::Schedule,
+    cron_schedule: croner::Cron,
     /// How long backups stay in the S3 bucket. The local retention is `backup_keep_for_local` on
     /// the `NodeConfig`, and without the `s3` feature there is nothing to retain offsite.
     #[cfg(feature = "s3")]
@@ -44,7 +59,7 @@ pub struct BackupConfig {
 impl Default for BackupConfig {
     fn default() -> Self {
         Self {
-            cron_schedule: cron::Schedule::from_str("0 30 2 * * * *").unwrap(),
+            cron_schedule: parse_cron(DEFAULT_BACKUP_CRON).unwrap(),
             #[cfg(feature = "s3")]
             keep_for: Duration::from_hours(30 * 24),
         }
@@ -57,17 +72,18 @@ impl BackupConfig {
         #[cfg(feature = "s3")] keep_for: Duration,
     ) -> Result<Self, Error> {
         Ok(Self {
-            cron_schedule: cron::Schedule::from_str(cron_schedule)
-                .map_err(|_| Error::Config("Invalid syntax for cron_schedule".into()))?,
+            cron_schedule: parse_cron(cron_schedule).map_err(|err| {
+                Error::Config(format!("Invalid syntax for cron_schedule: {err}").into())
+            })?,
             #[cfg(feature = "s3")]
             keep_for,
         })
     }
 
     pub fn from_env() -> Self {
-        let cron_str = env::var("HQL_BACKUP_CRON").unwrap_or_else(|_| "0 30 2 * * * *".to_string());
-        let cron_schedule =
-            cron::Schedule::from_str(&cron_str).expect("Invalid syntax for HQL_BACKUP_CRON");
+        let cron_str =
+            env::var("HQL_BACKUP_CRON").unwrap_or_else(|_| DEFAULT_BACKUP_CRON.to_string());
+        let cron_schedule = parse_cron(&cron_str).expect("Invalid syntax for HQL_BACKUP_CRON");
 
         #[cfg(feature = "s3")]
         let keep_for = env::var("HQL_BACKUP_KEEP_FOR")
@@ -191,27 +207,26 @@ pub fn start_cron(
 
         loop {
             let dur = {
-                // The cron crate speaks chrono; the node clock is a jiff `Timestamp`. Convert once at
-                // this boundary and keep the schedule arithmetic in chrono.
-                let now_ts = jiff::Timestamp::now();
-                let now = chrono::DateTime::from_timestamp_micros(now_ts.as_microsecond())
-                    .expect("system clock within chrono range")
-                    .with_timezone(&chrono::Local);
-                let Some(next) = backup_config.cron_schedule.upcoming(chrono::Local).next() else {
-                    // e.g. a cron with an impossible date like Feb 30: no upcoming event.
-                    // Keep the task alive instead of panicking and silently losing backups.
-                    warn!("Cron schedule has no upcoming event - retrying in 1 hour");
-                    time::sleep(Duration::from_secs(3600)).await;
-                    continue;
+                // The schedule runs in the local time zone of the host.
+                let now = jiff::ZonedDateTime::now();
+                let next = match backup_config
+                    .cron_schedule
+                    .find_next_occurrence(&now, false)
+                {
+                    Ok(next) => next,
+                    Err(err) => {
+                        // e.g. a cron with an impossible date like Feb 30: no upcoming event.
+                        // Keep the task alive instead of panicking and silently losing backups.
+                        warn!("Cron schedule has no upcoming event ({err}) - retrying in 1 hour");
+                        time::sleep(Duration::from_secs(3600)).await;
+                        continue;
+                    }
                 };
-                if next <= now {
+                let delta = next.timestamp().as_microsecond() - now.timestamp().as_microsecond();
+                match u64::try_from(delta) {
+                    Ok(micros) if micros > 0 => Duration::from_micros(micros),
                     // don't set it to 0 to not go crazy in case of a bad config or timing
-                    Duration::from_secs(1)
-                } else {
-                    // `next > now`, so the delta is never negative; a gap below one second
-                    // truncates to 0 and runs the backup immediately, like before.
-                    let delta = (next - now).num_seconds();
-                    Duration::from_secs(u64::try_from(delta).unwrap_or_default())
+                    _ => Duration::from_secs(1),
                 }
             };
             time::sleep(dur).await;
@@ -1261,6 +1276,74 @@ impl BackupInfo {
 #[cfg(test)]
 mod tests {
     use super::{backup_file_name, backup_ts_from_name, is_valid_file_prefix};
+
+    /// The next run after `now` for `expr`, both in UTC.
+    fn next_run(expr: &str, now: &str) -> String {
+        let now: jiff::ZonedDateTime = now.parse().unwrap();
+        super::parse_cron(expr)
+            .unwrap()
+            .find_next_occurrence(&now, false)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn backup_cron_keeps_the_documented_formats() {
+        // Thursday 2026-12-17, 10:00 UTC
+        let now = "2026-12-17T10:00:00+00:00[UTC]";
+        // the default: 7 fields, seconds and year
+        assert_eq!(
+            next_run(super::DEFAULT_BACKUP_CRON, now),
+            "2026-12-18T02:30:00+00:00[UTC]"
+        );
+        // 6 fields without the year
+        assert_eq!(
+            next_run("0 30 2 * * *", now),
+            "2026-12-18T02:30:00+00:00[UTC]"
+        );
+        // 5 fields without seconds
+        assert_eq!(
+            next_run("30 2 * * *", now),
+            "2026-12-18T02:30:00+00:00[UTC]"
+        );
+        assert_eq!(
+            next_run("0 0 */4 * * * *", now),
+            "2026-12-17T12:00:00+00:00[UTC]"
+        );
+        assert_eq!(
+            next_run("0 30 2 * * Sun *", now),
+            "2026-12-20T02:30:00+00:00[UTC]"
+        );
+        assert_eq!(
+            next_run("0 0 3 1 * * 2027", now),
+            "2027-01-01T03:00:00+00:00[UTC]"
+        );
+    }
+
+    #[test]
+    fn backup_cron_day_of_week_numbers_follow_standard_cron() {
+        // Thursday 2026-12-17: 1 is Monday the 21st, 0 and 7 are Sunday the 20th
+        let now = "2026-12-17T10:00:00+00:00[UTC]";
+        assert_eq!(
+            next_run("0 30 2 * * 1 *", now),
+            "2026-12-21T02:30:00+00:00[UTC]"
+        );
+        assert_eq!(
+            next_run("0 30 2 * * 0 *", now),
+            "2026-12-20T02:30:00+00:00[UTC]"
+        );
+        assert_eq!(
+            next_run("0 30 2 * * 7 *", now),
+            "2026-12-20T02:30:00+00:00[UTC]"
+        );
+    }
+
+    #[test]
+    fn backup_cron_rejects_invalid_expressions() {
+        for expr in ["", "not a cron", "0 61 2 * * * *", "0 30 2 * * * * *"] {
+            assert!(super::parse_cron(expr).is_err(), "{expr:?} must be refused");
+        }
+    }
 
     #[tokio::test]
     async fn local_restore_stages_a_separate_copy_of_a_read_only_backup() {
