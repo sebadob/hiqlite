@@ -318,9 +318,11 @@ secret_api = "SuperSecureSecret1337"
 # overwritten by: HQL_INIT_REQUIRE_PEERS
 #init_require_peers = false
 
-# When the auto-backup task should run.
+# When the auto-backup task should run, in the local time zone of the host.
 # Accepts cron syntax:
 # "sec min hour day_of_month month day_of_week year"
+# Seconds and year are optional. Day-of-week numbers follow standard cron:
+# 0 and 7 are Sunday, 1 is Monday. Names like `Mon-Fri` work as well.
 #
 # default: "0 30 2 * * * *"
 # overwritten by: HQL_BACKUP_CRON

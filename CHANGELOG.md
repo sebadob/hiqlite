@@ -17,8 +17,15 @@ and mixed-version clusters therefore keep working unchanged.
 
 `DateTime<Local>` and `DateTime<FixedOffset>` have no jiff counterpart in rusqlite and are gone -
 store an instant with an offset as `jiff::Timestamp`. The serde round trip through `query_as()`
-works for the datetime columns now that jiff ships serde support. chrono stays only behind the
-`backup` feature, where the cron crate requires it.
+works for the datetime columns now that jiff ships serde support.
+
+The backup schedule moved from the `cron` crate to `croner`, which runs on jiff, so chrono is gone
+from hiqlite completely. Every expression that parsed before still parses, with one change in
+meaning: numeric day-of-week values follow standard cron now. The `cron` crate counted `1` as
+Sunday through `7` as Saturday; now `0` and `7` are Sunday and `1` is Monday. A `backup_cron` /
+`HQL_BACKUP_CRON` with a numeric day of week runs one day later than before - use the names (`Sun`,
+`Mon-Fri`) to keep a schedule unambiguous. Seconds and year are optional now, so a plain 5-field
+cron expression is accepted as well.
 
 #### `sql!()`, `sql_map!()` and `sql_batch!()` take any expression
 
