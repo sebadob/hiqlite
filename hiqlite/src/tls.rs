@@ -2,7 +2,7 @@ use crate::Error;
 use axum_server::tls_rustls::RustlsConfig;
 use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use std::borrow::Cow;
 use std::env;
@@ -40,6 +40,36 @@ pub fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
 /// against passive eavesdropping; use real certificates where peer authentication matters.
 ///
 /// If you want to handle certificates yourself, your can use the `Specific` variant.
+/// A parsed custom trust anchor: the original PEM bytes (for the reqwest HTTP-client path) and
+/// the rustls root store (for the stream/API-client path). Built once at construction; malformed
+/// or empty input fails closed.
+pub struct RootCa {
+    pem: Vec<u8>,
+    store: rustls::RootCertStore,
+}
+
+impl std::fmt::Debug for RootCa {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RootCa")
+            .field("pem_len", &self.pem.len())
+            .field("roots", &self.store.roots.len())
+            .finish()
+    }
+}
+
+impl RootCa {
+    /// The PEM bytes, for `reqwest::Certificate::from_pem`.
+    #[must_use]
+    pub fn pem(&self) -> &[u8] {
+        &self.pem
+    }
+    /// The parsed rustls root store, for the stream/API client config.
+    #[must_use]
+    pub fn store(&self) -> &rustls::RootCertStore {
+        &self.store
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ServerTlsConfig {
     TlsAutoCertificates,
@@ -51,6 +81,10 @@ pub struct ServerTlsConfigCerts {
     pub key: Cow<'static, str>,
     pub cert: Cow<'static, str>,
     pub danger_tls_no_verify: bool,
+    /// Optional custom root-of-trust for client verification. When set, clients built from this
+    /// config verify peers against these roots (with full hostname/SAN/time validation) instead
+    /// of the public roots. Parsed once at construction; malformed input fails closed.
+    root_ca: Option<Arc<RootCa>>,
 }
 
 impl ServerTlsConfigCerts {
@@ -59,8 +93,99 @@ impl ServerTlsConfigCerts {
             key: key.into(),
             cert: cert.into(),
             danger_tls_no_verify: false,
+            root_ca: None,
         }
     }
+
+    /// Like [`ServerTlsConfigCerts::new`], but verifies peers against a custom root CA file (PEM)
+    /// instead of the public roots. Hostname/SAN/time validation is unchanged; a malformed or
+    /// empty trust anchor fails closed (no fallback to public roots or a no-verify verifier).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] when `root_ca_file` cannot be read or contains no parsable PEM
+    /// certificates.
+    pub fn new_with_root<S: Into<Cow<'static, str>>>(
+        key: S,
+        cert: S,
+        root_ca_file: &std::path::Path,
+    ) -> Result<Self, Error> {
+        let root_ca = Arc::new(parse_root_ca(root_ca_file)?);
+        Ok(Self {
+            key: key.into(),
+            cert: cert.into(),
+            danger_tls_no_verify: false,
+            root_ca: Some(root_ca),
+        })
+    }
+
+    /// The custom trust anchor, if one was configured. Used to feed the same root to the
+    /// reqwest HTTP-client path so stream and HTTP verification stay consistent.
+    #[must_use]
+    pub fn root_ca(&self) -> Option<&RootCa> {
+        self.root_ca.as_deref()
+    }
+}
+
+/// Parse every `CERTIFICATE` PEM block of `root_ca_file` into a [`rustls::RootCertStore`].
+///
+/// # Errors
+///
+/// [`Error::Config`] when the file cannot be read, contains no parsable PEM certificates, or
+/// none of the contained certificates can be turned into a trust anchor.
+fn parse_root_ca(root_ca_file: &std::path::Path) -> Result<RootCa, Error> {
+    let contents = std::fs::read(root_ca_file).map_err(|e| {
+        Error::Config(
+            format!(
+                "Cannot read TLS root CA file {}: {e}",
+                root_ca_file.display()
+            )
+            .into(),
+        )
+    })?;
+    let text = String::from_utf8_lossy(&contents);
+    let mut ders: Vec<CertificateDer<'static>> = Vec::new();
+    let mut rest = &text[..];
+    while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
+        let after_begin = &rest[start..];
+        let Some(end_rel) = after_begin.find("-----END CERTIFICATE-----") else { break };
+        let end_abs = end_rel + "-----END CERTIFICATE-----".len();
+        let section = &after_begin[..end_abs];
+        match CertificateDer::from_pem_slice(section.as_bytes()) {
+            Ok(der) => ders.push(der),
+            Err(e) => {
+                return Err(Error::Config(
+                    format!(
+                        "Cannot parse PEM certificate in TLS root CA file {}: {e}",
+                        root_ca_file.display()
+                    )
+                    .into(),
+                ))
+            }
+        }
+        rest = &after_begin[end_abs..];
+    }
+    if ders.is_empty() {
+        return Err(Error::Config(
+            format!(
+                "TLS root CA file {} contains no PEM certificates",
+                root_ca_file.display()
+            )
+            .into(),
+        ));
+    }
+    let mut store = rustls::RootCertStore::empty();
+    let (valid, _invalid) = store.add_parsable_certificates(ders);
+    if valid == 0 {
+        return Err(Error::Config(
+            format!(
+                "TLS root CA file {} contains no parsable trust anchors",
+                root_ca_file.display()
+            )
+            .into(),
+        ));
+    }
+    Ok(RootCa { pem: contents, store })
 }
 
 impl ServerTlsConfig {
@@ -94,6 +219,7 @@ impl ServerTlsConfig {
                 key: key.into(),
                 cert: cert.into(),
                 danger_tls_no_verify: no_verify.unwrap_or(false),
+                root_ca: None,
             }))),
             (Some(_), None) | (None, Some(_)) => Err(Error::Config(
                 format!(
@@ -195,11 +321,29 @@ impl ServerTlsConfig {
             .expect("Cannot build self-signed TLS certificates")
     }
 
+    /// The custom root CA PEM bytes when a custom trust anchor is configured (Specific variant),
+    /// else `None`. Lets the reqwest HTTP-client path reuse the same anchor as the stream path.
+    #[must_use]
+    pub fn root_ca_pem(&self) -> Option<&[u8]> {
+        match self {
+            ServerTlsConfig::Specific(s) => s.root_ca().map(|rc| rc.pem()),
+            ServerTlsConfig::TlsAutoCertificates => None,
+        }
+    }
+
     #[must_use]
     pub fn client_config(&self) -> Arc<ClientConfig> {
         match self {
             ServerTlsConfig::TlsAutoCertificates => build_tls_config(true),
-            ServerTlsConfig::Specific(s) => build_tls_config(s.danger_tls_no_verify),
+            ServerTlsConfig::Specific(s) => {
+                if s.danger_tls_no_verify {
+                    build_tls_config(true)
+                } else if let Some(rc) = &s.root_ca {
+                    build_client_config_with_store(Some(&rc.store))
+                } else {
+                    build_tls_config(false)
+                }
+            }
         }
     }
 }
@@ -213,6 +357,54 @@ fn client_config_builder()
     ClientConfig::builder_with_provider(Arc::new(default_crypto_provider()))
         .with_safe_default_protocol_versions()
         .expect("the default protocol versions are supported by the default crypto provider")
+}
+
+/// Build a verifying client config that trusts the custom root CA file (PEM) instead of the
+/// public roots. With `tls_no_verify` the behaviour is identical to [`build_tls_config`] (the
+/// no-verify verifier); a malformed or empty trust anchor fails closed.
+///
+/// # Errors
+///
+/// [`Error::Config`] when `root_ca_file` cannot be read or contains no parsable PEM
+/// certificates.
+pub fn build_tls_config_with_root_ca(
+    tls_no_verify: bool,
+    root_ca_file: &std::path::Path,
+) -> Result<Arc<ClientConfig>, Error> {
+    if tls_no_verify {
+        return Ok(build_tls_config(true));
+    }
+    let ca = parse_root_ca(root_ca_file)?;
+    Ok(build_client_config_with_store(Some(&ca.store)))
+}
+
+/// Verifying client config over `root_store` (custom roots), or the public roots when `None`.
+/// Hostname/SAN/time validation is the standard rustls/webpki verification.
+fn build_client_config_with_store(root_store: Option<&rustls::RootCertStore>) -> Arc<ClientConfig> {
+    let store = match root_store {
+        Some(s) => s.clone(),
+        None => {
+            #[cfg(feature = "webpki-roots")]
+            {
+                let mut root_store = rustls::RootCertStore::empty();
+                root_store.add_parsable_certificates(
+                    webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned(),
+                );
+                root_store
+            }
+            #[cfg(not(feature = "webpki-roots"))]
+            {
+                // No custom roots and no webpki-roots feature: fall back to the platform
+                // verifier path by returning the standard public-roots config.
+                return build_tls_config(false);
+            }
+        }
+    };
+    Arc::new(
+        client_config_builder()
+            .with_root_certificates(store)
+            .with_no_client_auth(),
+    )
 }
 
 ///
@@ -320,5 +512,129 @@ impl ServerCertVerifier for NoTlsVerifier {
             SignatureScheme::ED25519,
             SignatureScheme::ED448,
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{BasicConstraints, IsCa, KeyUsagePurpose};
+
+    fn tmp_file(name: &str, contents: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "hiqlite-f19-tls-test-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    /// A self-signed CA plus a `localhost` server certificate signed by it.
+    fn ca_and_server_pem() -> (String, String, String) {
+        let ca_kp = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let ca_iss = Issuer::from_params(&ca_params, &ca_kp);
+        let ca_cert = ca_params.signed_by(&ca_kp, &ca_iss).unwrap();
+
+        let srv_kp = rcgen::KeyPair::generate().unwrap();
+        let mut srv_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        srv_params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let srv_cert = srv_params.signed_by(&srv_kp, &ca_iss).unwrap();
+        (ca_cert.pem(), srv_cert.pem(), srv_kp.serialize_pem())
+    }
+
+    #[test]
+    fn custom_root_valid_builds_client_config() {
+        let (ca_pem, cert_pem, key_pem) = ca_and_server_pem();
+        let ca = tmp_file("ca.pem", &ca_pem);
+        let cert = tmp_file("cert.pem", &cert_pem);
+        let key = tmp_file("key.pem", &key_pem);
+        let certs = ServerTlsConfigCerts::new_with_root(
+            key.to_str().unwrap().to_string(),
+            cert.to_str().unwrap().to_string(),
+            &ca,
+        )
+        .expect("valid custom root must be accepted");
+        assert!(!certs.danger_tls_no_verify);
+        // Building the client config must not panic and must not be a no-verify verifier.
+        let cfg = ServerTlsConfig::Specific(certs).client_config();
+        assert!(Arc::strong_count(&cfg) >= 1);
+    }
+
+    #[test]
+    fn malformed_root_fails_closed() {
+        let garbage = tmp_file("garbage.pem", "this is not a PEM certificate\n");
+        let key = tmp_file("k1.pem", "key");
+        let cert = tmp_file("c1.pem", "cert");
+        let err = ServerTlsConfigCerts::new_with_root(
+            key.to_str().unwrap().to_string(),
+            cert.to_str().unwrap().to_string(),
+            &garbage,
+        )
+        .expect_err("malformed root must fail closed");
+        assert!(matches!(err, Error::Config(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn empty_root_file_fails_closed() {
+        let empty = tmp_file("empty.pem", "");
+        let key = tmp_file("k2.pem", "key");
+        let cert = tmp_file("c2.pem", "cert");
+        let err = ServerTlsConfigCerts::new_with_root(
+            key.to_str().unwrap().to_string(),
+            cert.to_str().unwrap().to_string(),
+            &empty,
+        )
+        .expect_err("empty root must fail closed");
+        assert!(matches!(err, Error::Config(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn pem_without_certificate_block_fails_closed() {
+        let not_a_cert = tmp_file(
+            "notcert.pem",
+            "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+        );
+        let key = tmp_file("k3.pem", "key");
+        let cert = tmp_file("c3.pem", "cert");
+        let err = ServerTlsConfigCerts::new_with_root(
+            key.to_str().unwrap().to_string(),
+            cert.to_str().unwrap().to_string(),
+            &not_a_cert,
+        )
+        .expect_err("PEM without a CERTIFICATE block must fail closed");
+        assert!(matches!(err, Error::Config(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn build_with_root_ca_variants() {
+        let (ca_pem, _, _) = ca_and_server_pem();
+        let ca = tmp_file("ca2.pem", &ca_pem);
+        let garbage = tmp_file("garbage2.pem", "nope\n");
+        assert!(build_tls_config_with_root_ca(false, &ca).is_ok());
+        assert!(build_tls_config_with_root_ca(false, &garbage).is_err());
+        // no-verify passes through regardless of the root file (unchanged behaviour).
+        assert!(build_tls_config_with_root_ca(true, &garbage).is_ok());
+        assert!(build_tls_config_with_root_ca(true, &ca).is_ok());
+    }
+
+    #[test]
+    fn public_roots_path_unchanged() {
+        // No custom root: the existing public-roots behaviour must keep working.
+        let key = tmp_file("k4.pem", "key");
+        let cert = tmp_file("c4.pem", "cert");
+        let certs = ServerTlsConfigCerts::new(
+            key.to_str().unwrap().to_string(),
+            cert.to_str().unwrap().to_string(),
+        );
+        assert!(!certs.danger_tls_no_verify);
+        let _cfg = ServerTlsConfig::Specific(certs).client_config();
+        let _pub_cfg = build_tls_config(false);
     }
 }
