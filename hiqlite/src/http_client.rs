@@ -56,7 +56,9 @@ pub fn build_http_client_with_root(
         let mut rest = &text[..];
         while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
             let after_begin = &rest[start..];
-            let Some(end_rel) = after_begin.find("-----END CERTIFICATE-----") else { break };
+            let Some(end_rel) = after_begin.find("-----END CERTIFICATE-----") else {
+                break;
+            };
             let end_abs = end_rel + "-----END CERTIFICATE-----".len();
             let section = &after_begin[..end_abs];
             match reqwest::Certificate::from_pem(section.as_bytes()) {
@@ -86,5 +88,7 @@ pub fn build_http_client_with_root(
         }
     }
 
-    builder.build().map_err(|e| Error::Config(format!("Cannot build HTTP client: {e}").into()))
+    builder
+        .build()
+        .map_err(|e| Error::Config(format!("Cannot build HTTP client: {e}").into()))
 }

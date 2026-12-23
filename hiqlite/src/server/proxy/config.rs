@@ -179,6 +179,7 @@ impl Config {
                 key: tls_api_key.into(),
                 cert: tls_api_cert.into(),
                 danger_tls_no_verify: tls_api_danger_tls_no_verify,
+                root_ca: None,
             }))
         } else if tls_auto_certificates {
             Some(ServerTlsConfig::TlsAutoCertificates)

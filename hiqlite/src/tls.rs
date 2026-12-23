@@ -2,7 +2,7 @@ use crate::Error;
 use axum_server::tls_rustls::RustlsConfig;
 use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use std::borrow::Cow;
 use std::env;
@@ -83,8 +83,12 @@ pub struct ServerTlsConfigCerts {
     pub danger_tls_no_verify: bool,
     /// Optional custom root-of-trust for client verification. When set, clients built from this
     /// config verify peers against these roots (with full hostname/SAN/time validation) instead
-    /// of the public roots. Parsed once at construction; malformed input fails closed.
-    root_ca: Option<Arc<RootCa>>,
+    /// of the public roots. Parsed once at construction; malformed or empty input fails closed.
+    //
+    // This field is public because this type historically supported public struct literals. The
+    // added field necessarily means downstream struct literals must add `root_ca: None`; callers
+    // that use `ServerTlsConfigCerts::new` retain the existing no-root behavior without changes.
+    pub root_ca: Option<Arc<RootCa>>,
 }
 
 impl ServerTlsConfigCerts {
@@ -148,7 +152,9 @@ fn parse_root_ca(root_ca_file: &std::path::Path) -> Result<RootCa, Error> {
     let mut rest = &text[..];
     while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
         let after_begin = &rest[start..];
-        let Some(end_rel) = after_begin.find("-----END CERTIFICATE-----") else { break };
+        let Some(end_rel) = after_begin.find("-----END CERTIFICATE-----") else {
+            break;
+        };
         let end_abs = end_rel + "-----END CERTIFICATE-----".len();
         let section = &after_begin[..end_abs];
         match CertificateDer::from_pem_slice(section.as_bytes()) {
@@ -160,7 +166,7 @@ fn parse_root_ca(root_ca_file: &std::path::Path) -> Result<RootCa, Error> {
                         root_ca_file.display()
                     )
                     .into(),
-                ))
+                ));
             }
         }
         rest = &after_begin[end_abs..];
@@ -185,7 +191,10 @@ fn parse_root_ca(root_ca_file: &std::path::Path) -> Result<RootCa, Error> {
             .into(),
         ));
     }
-    Ok(RootCa { pem: contents, store })
+    Ok(RootCa {
+        pem: contents,
+        store,
+    })
 }
 
 impl ServerTlsConfig {
