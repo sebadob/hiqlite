@@ -68,6 +68,9 @@ pub(crate) struct DbClient {
     pub(crate) tx_client_db: flume::Sender<ClientStreamReq>,
     pub(crate) tls_config: Option<Arc<rustls::ClientConfig>>,
     pub(crate) tls_no_verify: bool,
+    /// Custom root CA PEM (if any), so the management HTTP path verifies against the same
+    /// trust anchor as the stream/API path.
+    pub(crate) root_ca_pem: Option<Arc<Vec<u8>>>,
     pub(crate) api_secret: Option<String>,
     pub(crate) request_id: AtomicUsize,
     pub(crate) tx_shutdown: Option<watch::Sender<Option<ShutdownResult>>>,

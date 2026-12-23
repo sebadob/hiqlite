@@ -1087,7 +1087,10 @@ impl Client {
             .as_ref()
             .expect("get_metrics_local should only be called with local state");
 
-        let client = crate::http_client::build_http_client(self.inner.tls_no_verify);
+        let client = crate::http_client::build_http_client_with_root(
+            self.inner.tls_no_verify,
+            self.inner.root_ca_pem.as_ref().map(|v| v.as_slice()),
+        )?;
         let res = client
             .get(url)
             .bearer_auth(&state.secret_api)
