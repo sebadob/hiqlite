@@ -153,7 +153,13 @@ fn parse_root_ca(root_ca_file: &std::path::Path) -> Result<RootCa, Error> {
     while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
         let after_begin = &rest[start..];
         let Some(end_rel) = after_begin.find("-----END CERTIFICATE-----") else {
-            break;
+            return Err(Error::Config(
+                format!(
+                    "TLS root CA file {} contains an unterminated PEM certificate",
+                    root_ca_file.display()
+                )
+                .into(),
+            ));
         };
         let end_abs = end_rel + "-----END CERTIFICATE-----".len();
         let section = &after_begin[..end_abs];
@@ -587,6 +593,24 @@ mod tests {
             &garbage,
         )
         .expect_err("malformed root must fail closed");
+        assert!(matches!(err, Error::Config(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn unterminated_trailing_certificate_fails_closed() {
+        let (ca_pem, _, _) = ca_and_server_pem();
+        let malformed = tmp_file(
+            "trailing-malformed.pem",
+            &format!("{ca_pem}\n-----BEGIN CERTIFICATE-----\nAAAA\n"),
+        );
+        let key = tmp_file("k1-trailing.pem", "key");
+        let cert = tmp_file("c1-trailing.pem", "cert");
+        let err = ServerTlsConfigCerts::new_with_root(
+            key.to_str().unwrap().to_string(),
+            cert.to_str().unwrap().to_string(),
+            &malformed,
+        )
+        .expect_err("unterminated trailing certificate must fail closed");
         assert!(matches!(err, Error::Config(_)), "got {err:?}");
     }
 

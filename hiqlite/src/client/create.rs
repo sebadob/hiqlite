@@ -220,7 +220,7 @@ impl Client {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn remote_with_tls_config(
+    pub(crate) async fn remote_with_tls_config(
         nodes: Vec<String>,
         tls_config: Option<Arc<ClientConfig>>,
         tls_no_verify: bool,
