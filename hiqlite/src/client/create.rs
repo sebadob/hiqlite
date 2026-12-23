@@ -191,13 +191,14 @@ impl Client {
                 "You must provide at least 1 node to connect to".into(),
             ));
         }
-        let root_pem = if tls {
-            Some(std::fs::read(root_ca_file).map_err(|e| {
-                Error::Config(format!("Cannot read TLS root CA file: {e}").into())
-            })?)
-        } else {
-            None
-        };
+        let root_pem =
+            if tls {
+                Some(std::fs::read(root_ca_file).map_err(|e| {
+                    Error::Config(format!("Cannot read TLS root CA file: {e}").into())
+                })?)
+            } else {
+                None
+            };
         let tls_config = if tls {
             Some(tls::build_tls_config_with_root_ca(false, root_ca_file)?)
         } else {
@@ -272,7 +273,10 @@ impl Client {
             #[cfg(feature = "cache")]
             leader_lookup_cache: AtomicBool::new(false),
             nodes,
-            client: Some(build_http_client_with_root(tls_no_verify, root_ca_pem.as_deref())?),
+            client: Some(build_http_client_with_root(
+                tls_no_verify,
+                root_ca_pem.as_deref(),
+            )?),
             #[cfg(feature = "cache")]
             tx_client_cache,
             #[cfg(feature = "sqlite")]
