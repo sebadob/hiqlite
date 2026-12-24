@@ -208,6 +208,40 @@ impl Client {
         }
     }
 
+    /// Returns the number of values currently stored in the given cache.
+    ///
+    /// This function does not work for remote caches, only if this node is actually a Raft member.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Error`] when this node is not a Raft member - only a member holds the cache
+    /// values locally. [`Error::Error`] and [`Error::Connect`] when the local cache handler does
+    /// not answer.
+    ///
+    /// # Panics
+    ///
+    /// If the cache handler for the requested cache index is not running.
+    pub async fn cache_len<C>(&self, cache: C) -> Result<usize, Error>
+    where
+        C: CacheVariants,
+    {
+        if let Some(state) = &self.inner.state {
+            let (ack, rx) = oneshot::channel();
+            state
+                .raft_cache
+                .tx_caches
+                .get(cache.hiqlite_cache_name())
+                .unwrap()
+                .send(CacheRequestHandler::Len { reply: ack })
+                .expect("cache handler to always be running");
+            await_channel_response(rx).await
+        } else {
+            Err(Error::Error(
+                "This function does only work for Raft members and not on remote nodes.".into(),
+            ))
+        }
+    }
+
     /// `Put` a value into the cache.
     /// The optional `ttl` is the lifetime of the value in seconds from *now* on.
     ///
@@ -600,6 +634,41 @@ impl Client {
         .await?;
 
         Ok(())
+    }
+
+    /// Returns the number of counters currently stored in the given cache.
+    ///
+    /// This function does not work for remote caches, only if this node is actually a Raft member.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Error`] when this node is not a Raft member - only a member holds the counters
+    /// locally. [`Error::Error`] and [`Error::Connect`] when the local cache handler does not
+    /// answer.
+    ///
+    /// # Panics
+    ///
+    /// If the cache handler for the requested cache index is not running.
+    #[cfg(feature = "counters")]
+    pub async fn counters_len<C>(&self, cache: C) -> Result<usize, Error>
+    where
+        C: CacheVariants,
+    {
+        if let Some(state) = &self.inner.state {
+            let (ack, rx) = oneshot::channel();
+            state
+                .raft_cache
+                .tx_caches
+                .get(cache.hiqlite_cache_name())
+                .unwrap()
+                .send(CacheRequestHandler::CountersLen { reply: ack })
+                .expect("cache handler to always be running");
+            await_channel_response(rx).await
+        } else {
+            Err(Error::Error(
+                "This function does only work for Raft members and not on remote nodes.".into(),
+            ))
+        }
     }
 
     pub(crate) async fn cache_req_retry(
