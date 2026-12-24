@@ -3,6 +3,7 @@
 use crate::app_state::{AppState, RaftType};
 use crate::dto::DtoEntryCodec;
 use crate::network::NetworkStreaming;
+use crate::network::raft_server::SnapshotReceiver;
 use crate::{CacheVariants, Error, NodeConfig, NodeId, RaftConfig, init};
 use hiqlite_wal::LogSync;
 use openraft::Raft;
@@ -156,6 +157,7 @@ pub(crate) async fn start_raft_db(
         sql_writer,
         read_actors,
         path_snapshots,
+        snapshot_receiver: SnapshotReceiver::default(),
         log_statements: node_config.log_statements,
         is_raft_stopped,
         is_startup_finished,
@@ -298,6 +300,7 @@ where
         is_startup_finished,
         shutdown_handle,
         path_snapshots,
+        snapshot_receiver: SnapshotReceiver::default(),
         startup_replay_target,
         startup_replay_done: AtomicBool::new(false),
         cache_storage_disk: node_config.cache_storage_disk,

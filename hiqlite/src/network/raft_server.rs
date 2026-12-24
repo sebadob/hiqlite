@@ -15,8 +15,9 @@ use openraft::ErrorSubject;
 use openraft::ErrorVerb;
 use openraft::StorageError;
 use openraft::errors::{ErrorSource, Fatal, NodeNotFound, RaftError, StreamingError, Unreachable};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::select;
+use tokio::sync::{Mutex, MutexGuard};
 use tokio::task;
 use tracing::{debug, error, warn};
 
@@ -267,6 +268,7 @@ async fn handle_heartbeat_socket(
     state: AppStateExt,
     socket: upgrade::UpgradeFut,
 ) -> Result<(), fastwebsockets::WebSocketError> {
+    let conn_id = next_conn_id();
     let mut ws = socket.await?;
     ws.set_auto_close(true);
 
@@ -306,7 +308,7 @@ async fn handle_heartbeat_socket(
             _ => continue,
         };
 
-        let Some((request_id, payload)) = handle_request(&state, req).await else {
+        let Some((request_id, payload)) = handle_request(&state, conn_id, req).await else {
             break;
         };
 
@@ -386,6 +388,7 @@ pub async fn stream_sqlite_heartbeat(
 /// connection in that order.
 async fn handle_request(
     state: &AppStateExt,
+    conn_id: u64,
     req: RaftStreamRequest,
 ) -> Option<(usize, RaftStreamResponsePayload)> {
     let (request_id, payload) = match req {
@@ -425,7 +428,7 @@ async fn handle_request(
         #[cfg(feature = "sqlite")]
         RaftStreamRequest::SnapshotDB(req) => {
             let request_id = req.request_id;
-            let res = snapshot_chunk_db(state, req).await;
+            let res = snapshot_chunk_db(state, conn_id, req).await;
             (
                 request_id,
                 RaftStreamResponsePayload::SnapshotDB(
@@ -474,7 +477,7 @@ async fn handle_request(
         #[cfg(feature = "cache")]
         RaftStreamRequest::SnapshotCache(req) => {
             let request_id = req.request_id;
-            let res = snapshot_chunk_cache(state, req).await;
+            let res = snapshot_chunk_cache(state, conn_id, req).await;
             (
                 request_id,
                 RaftStreamResponsePayload::SnapshotCache(
@@ -644,6 +647,7 @@ async fn handle_socket(
     state: AppStateExt,
     socket: upgrade::UpgradeFut,
 ) -> Result<(), fastwebsockets::WebSocketError> {
+    let conn_id = next_conn_id();
     let mut ws = socket.await?;
     ws.set_auto_close(true);
 
@@ -746,7 +750,7 @@ async fn handle_socket(
         // to achieve higher throughput. After in depth testing, at least with openraft 0.9, it
         // has no benefit at all to do the extra work. Instead, it is actually a tiny performance
         // penalty if we spawn a task each time - requests are coming in in-order anyway.
-        let Some((request_id, payload)) = handle_request(&state, req).await else {
+        let Some((request_id, payload)) = handle_request(&state, conn_id, req).await else {
             break;
         };
 
@@ -776,14 +780,60 @@ async fn handle_socket(
     Ok(())
 }
 
+/// Guards the one receive file a Raft group assembles an incoming snapshot in.
+///
+/// A leader that gives up on an answer sends the snapshot again on a new connection, while the
+/// task of the old connection may still write a chunk or install the file. Without the guard, the
+/// new transfer would truncate a file that is being read, or both would append to it.
+#[derive(Default)]
+pub(crate) struct SnapshotReceiver {
+    /// The connection whose transfer the receive file belongs to.
+    owner: Mutex<Option<u64>>,
+}
+
+impl SnapshotReceiver {
+    /// Take the receive file for one chunk. The first chunk of a transfer makes its connection the
+    /// owner. A later chunk from any other connection belongs to a transfer that was replaced and
+    /// is refused, so the leader starts over.
+    async fn claim(
+        &self,
+        conn_id: u64,
+        first: bool,
+    ) -> Result<MutexGuard<'_, Option<u64>>, std::io::Error> {
+        let mut owner = self.owner.lock().await;
+        if first {
+            *owner = Some(conn_id);
+        } else if *owner != Some(conn_id) {
+            return Err(std::io::Error::other(
+                "this snapshot transfer was replaced by a newer one",
+            ));
+        }
+        Ok(owner)
+    }
+}
+
+/// A process-wide unique id for one incoming Raft connection.
+fn next_conn_id() -> u64 {
+    static CONN_ID: AtomicU64 = AtomicU64::new(0);
+    CONN_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// openraft hands the network the snapshot data instead of a payload, so the chunk assembly is
 /// ours: every chunk lands in the receive file the state machine reads, and only the last one is
 /// handed to the Raft. Earlier chunks get the sender's vote echoed back as an ack.
 #[cfg(feature = "sqlite")]
 async fn snapshot_chunk_db(
     state: &AppStateExt,
+    conn_id: u64,
     req: SnapshotWireRequest,
 ) -> Result<SnapshotResponse<TypeConfigSqlite>, StreamingError<TypeConfigSqlite>> {
+    // Held until the install below has finished: it reads the receive file by path.
+    let _receiving = state
+        .raft_db
+        .snapshot_receiver
+        .claim(conn_id, req.first)
+        .await
+        .map_err(|err| StreamingError::Unreachable(Unreachable::new(&err)))?;
     let (receiver, received_path) =
         receiver_file(&state.raft_db.path_snapshots, SNAPSHOT_RECEIVE_FILE, &req)
             .await
@@ -822,8 +872,16 @@ async fn snapshot_chunk_db(
 #[cfg(feature = "cache")]
 async fn snapshot_chunk_cache(
     state: &AppStateExt,
+    conn_id: u64,
     req: SnapshotWireRequest,
 ) -> Result<SnapshotResponse<TypeConfigCache>, StreamingError<TypeConfigCache>> {
+    // Held until the install below has finished: it reads the receive file by path.
+    let _receiving = state
+        .raft_cache
+        .snapshot_receiver
+        .claim(conn_id, req.first)
+        .await
+        .map_err(|err| StreamingError::Unreachable(Unreachable::new(&err)))?;
     let (receiver, _) = receiver_file(&state.raft_cache.path_snapshots, "temp~", &req)
         .await
         .map_err(|err| StreamingError::Unreachable(Unreachable::new(&err)))?;
@@ -938,7 +996,32 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::RequestKind;
+    use super::{RequestKind, SnapshotReceiver};
+    use std::time::Duration;
+
+    /// A retried transfer must not touch the receive file while the previous one still uses it,
+    /// and what is left of the previous one must not write into the file of the new one.
+    #[tokio::test]
+    async fn a_retried_snapshot_waits_for_the_running_install_and_replaces_it() {
+        let receiver = SnapshotReceiver::default();
+
+        drop(receiver.claim(1, true).await.unwrap());
+        let installing = receiver.claim(1, false).await.unwrap();
+
+        let retry = tokio::time::timeout(Duration::from_millis(50), receiver.claim(2, true)).await;
+        assert!(
+            retry.is_err(),
+            "the retry got the file during a running install"
+        );
+
+        drop(installing);
+        drop(receiver.claim(2, true).await.unwrap());
+        assert!(
+            receiver.claim(1, false).await.is_err(),
+            "a chunk of the replaced transfer was accepted"
+        );
+        assert!(receiver.claim(2, false).await.is_ok());
+    }
 
     /// Every kind, in every build.
     fn all_kinds() -> Vec<RequestKind> {

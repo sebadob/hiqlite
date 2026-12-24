@@ -129,6 +129,15 @@ unwritable query cache stays a warning.
 The `hiqlite::Client` exposes 2 new functions: `cache_len` + `counters_len` , which return the `len`
 of the underlying cache or counter.
 
+#### A Snapshot Transfer Cannot Hang Forever
+
+A leader waited without a limit for the answer to each snapshot chunk, so an answer that never came
+kept the receiving node out of the cluster until the leader restarted. Every chunk now has to be
+answered within `install_snapshot_timeout`, and the last one, which is answered after the node has
+restored its state from the snapshot, within ten times that. After that the leader logs an error,
+opens a new connection and sends the snapshot again. The receiving node never lets such a retry
+write into a snapshot file it is still installing.
+
 ## v0.17.0
 
 `openraft` was updated from 0.9 to 0.10 which made quite a few optimizations possible.

@@ -70,6 +70,12 @@ use openraft::type_config::alias::{SnapshotOf, VoteOf};
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use openraft::{OptionalSend, RaftTypeConfig};
 
+/// How many times longer than a plain chunk the last chunk of a snapshot may take. Its answer comes
+/// only after the follower has restored its whole state from the snapshot, which grows with the size
+/// of the database and not with the network.
+#[cfg(any(feature = "cache", feature = "sqlite"))]
+const SNAPSHOT_INSTALL_TTL_FACTOR: u32 = 10;
+
 /// The answer of one group's `AppendEntries` RPC, as it travels back over the wire.
 type AppendAnswer<C> = Result<AppendResult<C>, RaftError<C>>;
 
@@ -619,6 +625,9 @@ pub(crate) enum RaftRequest {
     StreamResponse(RaftStreamResponse),
 
     ReaderExit,
+    /// A caller gave up on an answer: drop the connection and open a new one. The reorder buffer
+    /// delivers in send order, so a lost answer holds back every later one on that connection.
+    Reconnect,
     Shutdown,
 }
 
@@ -882,6 +891,14 @@ impl NetworkStreaming {
                         );
                         break;
                     }
+                    RaftRequest::Reconnect => {
+                        warn!(
+                            "Raft {} stream to node {} left a request unanswered - reconnecting",
+                            raft_type.as_str(),
+                            node.id
+                        );
+                        break;
+                    }
                     RaftRequest::Shutdown => {
                         debug!("RaftRequest::Shutdown");
                         shutdown = true;
@@ -926,6 +943,10 @@ impl NetworkStreaming {
                 break;
             }
         }
+
+        // The channel keeps what is queued in it for as long as a sender is alive, so a request that
+        // is still in there would leave its caller waiting for an answer that never comes.
+        Self::drain_requests(&rx, "the Raft client has shut down");
 
         debug!("Raft Client shut down, tx closed, exiting WsHandler");
     }
@@ -1125,7 +1146,9 @@ impl NetworkStreaming {
             | RaftRequest::SnapshotCache((ack, _))
             | RaftRequest::TransferLeaderCache((ack, _)) => Some(AckTarget::Call(ack)),
 
-            RaftRequest::StreamResponse(_) | RaftRequest::ReaderExit => None,
+            RaftRequest::StreamResponse(_) | RaftRequest::ReaderExit | RaftRequest::Reconnect => {
+                None
+            }
             RaftRequest::Shutdown => None,
         };
 
@@ -1799,6 +1822,10 @@ impl NetworkConnectionStreaming {
     /// openraft 0.10 hands the network a whole snapshot instead of a payload, so the chunking
     /// over the WebSocket is ours again: every chunk is one message with its own ack, and only
     /// the last one is answered with the real response.
+    ///
+    /// Every answer has a deadline, because openraft does not limit how long a snapshot takes: an
+    /// answer that never comes would keep the follower out of the cluster for good. A missed
+    /// deadline drops the connection, and openraft sends the snapshot again on a new one.
     async fn chunk_stream<C, R>(
         &mut self,
         vote: WireVote,
@@ -1814,6 +1841,7 @@ impl NetworkConnectionStreaming {
     {
         use tokio::io::AsyncReadExt;
 
+        let chunk_ttl = option.hard_ttl();
         let chunk_size = option.snapshot_chunk_size().unwrap_or(WIRE_CHUNK_BYTES);
         let mut buf = vec![0u8; chunk_size];
         let mut first = true;
@@ -1842,12 +1870,27 @@ impl NetworkConnectionStreaming {
             };
             first = false;
 
-            let payload = select! {
-                payload = self.send(snapshot_request((ack, req)), rx) => {
-                    payload.map_err(|err| StreamingError::Unreachable(Unreachable::new(&err)))?
-                },
+            let ttl = if last {
+                chunk_ttl.saturating_mul(SNAPSHOT_INSTALL_TTL_FACTOR)
+            } else {
+                chunk_ttl
+            };
+            let answer = select! {
+                answer = time::timeout(ttl, self.send(snapshot_request((ack, req)), rx)) => answer,
                 closed = &mut cancel => return Err(StreamingError::Closed(closed)),
             };
+            let Ok(payload) = answer else {
+                let err = Error::Connect(format!(
+                    "Node {} did not answer a snapshot chunk within {ttl:?} (last chunk: {last})",
+                    self.node.id
+                ));
+                error!("{err}");
+                // The request channel is unbounded, so this never fails on a full queue.
+                let _ = self.sender.try_send(RaftRequest::Reconnect);
+                return Err(StreamingError::Unreachable(Unreachable::new(&err)));
+            };
+            let payload =
+                payload.map_err(|err| StreamingError::Unreachable(Unreachable::new(&err)))?;
 
             if last {
                 return Ok(payload);
@@ -2038,6 +2081,114 @@ mod tests {
             vec![Ok(Ok(Some(partial)))],
             "the stream went on after an answer that was not the whole request"
         );
+    }
+
+    /// One `chunk_stream` call against a socket the test plays, with a 50 ms deadline per chunk.
+    fn stream_test_snapshot(
+        data: &'static [u8],
+    ) -> (
+        flume::Receiver<RaftRequest>,
+        JoinHandle<Result<RaftStreamResponsePayload, StreamingError<TypeConfigSqlite>>>,
+    ) {
+        let (tx, rx) = flume::unbounded();
+        let mut conn = NetworkConnectionStreaming {
+            node: Node::from("2 127.0.0.1:5100 127.0.0.1:5200"),
+            sender: tx,
+            task: None,
+        };
+        let res = tokio::spawn(async move {
+            conn.chunk_stream(
+                openraft::type_config::alias::VoteOf::<TypeConfigSqlite>::from(
+                    Vote::new_committed(1, 1),
+                ),
+                openraft::type_config::alias::SnapshotMetaOf::<TypeConfigSqlite>::default(),
+                data,
+                Box::pin(std::future::pending::<ReplicationClosed>()),
+                RPCOption::new(Duration::from_millis(50)),
+                RaftRequest::SnapshotDB,
+            )
+            .await
+        });
+        (rx, res)
+    }
+
+    async fn next_snapshot_chunk(rx: &flume::Receiver<RaftRequest>) -> (Ack, SnapshotWireRequest) {
+        let req = time::timeout(Duration::from_millis(500), rx.recv_async())
+            .await
+            .expect("a chunk never reached the socket")
+            .expect("the request channel is closed");
+        let RaftRequest::SnapshotDB(chunk) = req else {
+            panic!("unexpected request on the socket: {req:?}")
+        };
+        chunk
+    }
+
+    fn snapshot_answer() -> Result<RaftStreamResponsePayload, Error> {
+        Ok(RaftStreamResponsePayload::SnapshotDB(Ok(
+            SnapshotResponse::<TypeConfigSqlite>::new(Vote::new_committed(1, 1)).into(),
+        )))
+    }
+
+    /// A follower that never answers a chunk must not hold the snapshot stream forever, and the
+    /// connection has to go with it, because its reorder buffer would hold back later answers.
+    #[tokio::test]
+    async fn an_unanswered_snapshot_chunk_ends_the_stream_and_the_connection() {
+        let (rx, res) = stream_test_snapshot(b"snapshot");
+        let (_ack, chunk) = next_snapshot_chunk(&rx).await;
+        assert!(chunk.first && !chunk.last);
+
+        let res = time::timeout(Duration::from_secs(5), res)
+            .await
+            .expect("the stream waits forever")
+            .unwrap();
+        assert!(
+            matches!(res, Err(StreamingError::Unreachable(_))),
+            "{res:?}"
+        );
+        assert!(matches!(rx.try_recv(), Ok(RaftRequest::Reconnect)));
+    }
+
+    /// The last chunk is answered after the follower has installed the snapshot, so it may take
+    /// longer than a plain chunk.
+    #[tokio::test]
+    async fn the_last_snapshot_chunk_may_take_longer_than_the_others() {
+        let (rx, res) = stream_test_snapshot(b"snapshot");
+        let (ack, _) = next_snapshot_chunk(&rx).await;
+        ack.send(snapshot_answer()).unwrap();
+
+        let (ack, chunk) = next_snapshot_chunk(&rx).await;
+        assert!(chunk.last);
+        time::sleep(Duration::from_millis(150)).await;
+        ack.send(snapshot_answer())
+            .expect("the stream gave up on a running install");
+        assert!(res.await.unwrap().is_ok());
+    }
+
+    /// A request that is queued when the connection task ends must fail, not wait forever.
+    #[tokio::test]
+    async fn a_stopped_raft_fails_the_requests_still_queued() {
+        let (tx, rx) = flume::unbounded();
+        let (ack, answer) = oneshot::channel();
+        let vote = VoteRequest::<TypeConfigSqlite>::new(Vote::new_committed(1, 1), None);
+        tx.send(RaftRequest::VoteDB((ack, vote))).unwrap();
+
+        NetworkStreaming::ws_handler(
+            1,
+            RaftType::Sqlite,
+            Node::from("2 127.0.0.1:5100 127.0.0.1:5200"),
+            None,
+            Vec::new(),
+            rx,
+            100,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await;
+
+        let answer = time::timeout(Duration::from_millis(500), answer)
+            .await
+            .expect("the caller waits forever");
+        assert!(matches!(answer, Ok(Err(_)) | Err(_)), "{answer:?}");
     }
 
     /// The reorder buffer of a connection delivers answers in request order, whatever order the
