@@ -65,6 +65,7 @@ let taken: Option<User> = client.get_remove(Cache::One, "session:42").await?;
 client.delete(Cache::One, "session:42").await?;
 
 let all: BTreeMap<String, User> = client.get_snapshot(Cache::One).await?;
+let len = client.cache_len(Cache::One).await?;
 client.clear_cache(Cache::One).await?;
 client.clear_cache_all().await?;
 ```
@@ -76,6 +77,8 @@ client.clear_cache_all().await?;
   returns the value and deletes it in one cluster step.
 - `get_snapshot` gives you the whole cache as a map. It is a read of local state: use it
   deliberately, not in a loop. (Caution: this is very expensive for big caches)
+- `cache_len` counts the stored values. Like `get_snapshot` it reads local state, so it only
+  answers on a Raft member, not on a remote client.
 
 > Cache entries are serialize with `bincode_next` under the hood, which does not support `serde`s
 > `Deserialize::Any`. This means could must not annotate `struct`s with `skip_serializing`. If a
@@ -99,12 +102,15 @@ no volume at all. It roughly doubles the memory per entry.
 let value = client.counter_add(Cache::Two, "logins:today", 1).await?;
 client.counter_set(Cache::Two, "logins:today", 0).await?;
 let current = client.counter_get(Cache::Two, "logins:today").await?;
+let count = client.counters_len(Cache::Two).await?;
 client.counter_del(Cache::Two, "logins:today").await?;
 client.clear_counters(Cache::Two).await?;
 ```
 
 A counter is an integer entry that every node can increment in one cluster step. `counter_add`
-returns the new value. Counters live in a cache you picked, so they inherit its storage settings.
+returns the new value. `counters_len` counts the stored counters and, like `cache_len`, reads local
+state only, so it answers on a Raft member and not on a remote client. Counters live in a cache you
+picked, so they inherit its storage settings.
 
 ## Distributed locks
 

@@ -41,6 +41,13 @@ pub enum CacheRequestHandler {
     Clear,
     #[cfg(feature = "counters")]
     ClearCounters,
+    Len {
+        reply: oneshot::Sender<usize>,
+    },
+    #[cfg(feature = "counters")]
+    CountersLen {
+        reply: oneshot::Sender<usize>,
+    },
     SnapshotBuildCacheOnly {
         reply: oneshot::Sender<BTreeMap<String, Vec<u8>>>,
     },
@@ -233,6 +240,17 @@ async fn kv_handler(cache_name: Cow<'static, str>, rx: flume::Receiver<CacheRequ
                     CacheRequestHandler::ClearCounters => {
                         debug!("Clearing all counters for {cache_name}");
                         counters.clear();
+                    }
+                    CacheRequestHandler::Len { reply } => {
+                        if reply.send(values.len()).is_err() {
+                            error!("Error sending back Cache LEN response: channel closed");
+                        }
+                    }
+                    #[cfg(feature = "counters")]
+                    CacheRequestHandler::CountersLen { reply } => {
+                        if reply.send(counters.len()).is_err() {
+                            error!("Error sending back Counters LEN response: channel closed");
+                        }
                     }
                     CacheRequestHandler::SnapshotBuildCacheOnly { reply } => {
                         let kvs = values

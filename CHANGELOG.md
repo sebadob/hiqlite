@@ -2,59 +2,6 @@
 
 ## Unreleased
 
-#### jiff replaces chrono
-
-Datetime parameters and row extractors run on jiff now. `params!()` accepts `jiff::Timestamp`,
-`jiff::civil::Date`, `jiff::civil::Time` and `jiff::civil::DateTime`, and the row mappers extract
-the same four types from TEXT columns. Code that passed chrono types passes the corresponding jiff
-types.
-
-The stored text changes format - jiff writes ISO output where chrono wrote space-separated strings
-- but nothing breaks. Existing databases upgrade as they are and need no data migration: values
-written by the old code stay readable by the new code, and values written by the new code stay
-readable by old readers as well. Older hiqlite versions, tools parsing these columns with chrono,
-and mixed-version clusters therefore keep working unchanged.
-
-`DateTime<Local>` and `DateTime<FixedOffset>` have no jiff counterpart in rusqlite and are gone -
-store an instant with an offset as `jiff::Timestamp`. The serde round trip through `query_as()`
-works for the datetime columns now that jiff ships serde support.
-
-The backup schedule moved from the `cron` crate to `croner`, which runs on jiff, so chrono is gone
-from hiqlite completely. Every expression that parsed before still parses, with one change in
-meaning: numeric day-of-week values follow standard cron now. The `cron` crate counted `1` as
-Sunday through `7` as Saturday; now `0` and `7` are Sunday and `1` is Monday. A `backup_cron` /
-`HQL_BACKUP_CRON` with a numeric day of week runs one day later than before - use the names (`Sun`,
-`Mon-Fri`) to keep a schedule unambiguous. Seconds and year are optional now, so a plain 5-field
-cron expression is accepted as well.
-
-#### `sql!()`, `sql_map!()` and `sql_batch!()` take any expression
-
-The macros no longer require a string literal. A query shared through a const - one used by the
-Hiqlite path, another database path and the bootstrap migrations alike - can now go through the
-macros everywhere while staying a single const, instead of duplicating the literal at each call
-site or dropping compile-time validation where the macro is used.
-
-A string literal is checked exactly as before. Any other expression - a const, or a string built at
-runtime - passes through untouched and unchecked. The column check of `sql_map!()` works on string
-literals only. The macro converts nothing, so the call keeps the type of its input: a string
-literal stays a `&'static str`, and every query sink takes `impl Into<Cow<'static, str>>`.
-
-#### Migrations resolve from the workspace root
-
-The compile-time check looks for `migrations` at the project root - the workspace root when the
-crate belongs to a workspace, the crate itself otherwise - and falls back to the `migrations` next
-to the crate's `Cargo.toml` when the project root has none. A workspace with one shared
-`migrations` directory needs no `HQL_MIGRATIONS` in its member crates any more.
-
-#### Schema problems stop the build by default
-
-The compile-time check panics on a missing or empty `migrations` directory, on migration files it
-cannot use, and on any failure while preparing a query - a warning line alone is too easy to miss in
-CI. A crate that uses the macros needs a usable `migrations` directory now, or the opt-in
-`prepare-no-panic` feature of `hiqlite`, which keeps the old behavior: one warning per compile and
-queries unchecked. A release build without `sql-check-release` is untouched as before, and an
-unwritable query cache stays a warning.
-
 ### Breaking
 
 #### Batches apply as one transaction, and the shapes around them change
@@ -120,6 +67,67 @@ the outcome. A transfer that does not land - an unreachable target, or one whose
 answers an `Err` instead of a best-effort membership, so code that inspected the answered leader
 field after a transfer must handle the `Err`. The graceful-shutdown handover keeps its best-effort
 walk, because a shutdown must not stall on a handover that cannot land.
+
+### Changes
+
+#### jiff replaces chrono
+
+Datetime parameters and row extractors run on jiff now. `params!()` accepts `jiff::Timestamp`,
+`jiff::civil::Date`, `jiff::civil::Time` and `jiff::civil::DateTime`, and the row mappers extract
+the same four types from TEXT columns. Code that passed chrono types passes the corresponding jiff
+types.
+
+The stored text changes format - jiff writes ISO output where chrono wrote space-separated strings
+
+- but nothing breaks. Existing databases upgrade as they are and need no data migration: values
+  written by the old code stay readable by the new code, and values written by the new code stay
+  readable by old readers as well. Older hiqlite versions, tools parsing these columns with chrono,
+  and mixed-version clusters therefore keep working unchanged.
+
+`DateTime<Local>` and `DateTime<FixedOffset>` have no jiff counterpart in rusqlite and are gone -
+store an instant with an offset as `jiff::Timestamp`. The serde round trip through `query_as()`
+works for the datetime columns now that jiff ships serde support.
+
+The backup schedule moved from the `cron` crate to `croner`, which runs on jiff, so chrono is gone
+from hiqlite completely. Every expression that parsed before still parses, with one change in
+meaning: numeric day-of-week values follow standard cron now. The `cron` crate counted `1` as
+Sunday through `7` as Saturday; now `0` and `7` are Sunday and `1` is Monday. A `backup_cron` /
+`HQL_BACKUP_CRON` with a numeric day of week runs one day later than before - use the names (`Sun`,
+`Mon-Fri`) to keep a schedule unambiguous. Seconds and year are optional now, so a plain 5-field
+cron expression is accepted as well.
+
+#### `sql!()`, `sql_map!()` and `sql_batch!()` take any expression
+
+The macros no longer require a string literal. A query shared through a const - one used by the
+Hiqlite path, another database path and the bootstrap migrations alike - can now go through the
+macros everywhere while staying a single const, instead of duplicating the literal at each call
+site or dropping compile-time validation where the macro is used.
+
+A string literal is checked exactly as before. Any other expression - a const, or a string built at
+runtime - passes through untouched and unchecked. The column check of `sql_map!()` works on string
+literals only. The macro converts nothing, so the call keeps the type of its input: a string
+literal stays a `&'static str`, and every query sink takes `impl Into<Cow<'static, str>>`.
+
+#### Migrations resolve from the workspace root
+
+The compile-time check looks for `migrations` at the project root - the workspace root when the
+crate belongs to a workspace, the crate itself otherwise - and falls back to the `migrations` next
+to the crate's `Cargo.toml` when the project root has none. A workspace with one shared
+`migrations` directory needs no `HQL_MIGRATIONS` in its member crates any more.
+
+#### Schema problems stop the build by default
+
+The compile-time check panics on a missing or empty `migrations` directory, on migration files it
+cannot use, and on any failure while preparing a query - a warning line alone is too easy to miss in
+CI. A crate that uses the macros needs a usable `migrations` directory now, or the opt-in
+`prepare-no-panic` feature of `hiqlite`, which keeps the old behavior: one warning per compile and
+queries unchecked. A release build without `sql-check-release` is untouched as before, and an
+unwritable query cache stays a warning.
+
+#### `cache_len` + `counters_len`
+
+The `hiqlite::Client` exposes 2 new functions: `cache_len` + `counters_len` , which return the `len`
+of the underlying cache or counter.
 
 ## v0.17.0
 
