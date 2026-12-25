@@ -21,7 +21,7 @@ use crate::store::state_machine::memory::TypeConfigCache;
 #[cfg(feature = "cache")]
 use crate::store::state_machine::memory::state_machine::StateMachineMemory;
 
-use crate::http_client::build_http_client;
+use crate::http_client::build_http_client_with_root;
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use std::collections::BTreeMap;
 use std::env;
@@ -173,6 +173,8 @@ pub(crate) struct InitCheck<'a> {
     pub tls_no_verify: bool,
     /// [`NodeConfig::init_require_peers`]
     pub require_peers: bool,
+    /// Custom root CA PEM (if any), so membership HTTP calls verify against the same anchor.
+    pub root_ca_pem: Option<&'a [u8]>,
 }
 
 #[cfg(any(feature = "cache", feature = "sqlite"))]
@@ -187,6 +189,7 @@ impl<'a> InitCheck<'a> {
                 .as_ref()
                 .is_some_and(|c| c.danger_tls_no_verify()),
             require_peers: node_config.init_require_peers,
+            root_ca_pem: node_config.tls_api.as_ref().and_then(|c| c.root_ca_pem()),
         }
     }
 }
@@ -313,12 +316,13 @@ async fn should_node_1_skip_init(
         tls,
         tls_no_verify,
         require_peers,
+        root_ca_pem,
     } = *check;
     if nodes.len() < 2 {
         return Ok(false);
     }
 
-    let client = build_http_client(tls_no_verify);
+    let client = build_http_client_with_root(tls_no_verify, root_ca_pem)?;
     let scheme = if tls { "https" } else { "http" };
     let remotes = nodes
         .iter()
@@ -401,6 +405,7 @@ pub async fn become_cluster_member(
     nodes: &[Node],
     tls: bool,
     tls_no_verify: bool,
+    root_ca_pem: Option<&[u8]>,
 ) -> Result<(), Error> {
     if helpers::is_raft_initialized(&state, raft_type).await? {
         info!(
@@ -433,7 +438,7 @@ pub async fn become_cluster_member(
         return Ok(());
     }
 
-    let client = build_http_client(tls_no_verify);
+    let client = build_http_client_with_root(tls_no_verify, root_ca_pem)?;
     let scheme = if tls { "https" } else { "http" };
 
     // It is possible that this node is un-initialized while still being a member on a remote
@@ -1258,6 +1263,7 @@ mod tests {
             tls: false,
             tls_no_verify: false,
             require_peers,
+            root_ca_pem: None,
         };
         time::timeout(within, should_node_1_skip_init(&RaftType::Sqlite, &check))
             .await
