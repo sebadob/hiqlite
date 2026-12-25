@@ -569,6 +569,13 @@ mod tests {
         answer(rx).await
     }
 
+    /// Sleep until the wall clock, which the leases run on, has reached `second`.
+    async fn sleep_until_second(second: i64) {
+        while Timestamp::now().as_second() < second {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn snapshot_build(tx: &flume::Sender<LockRequest>) -> HashMap<String, LockQueue> {
         let (ack, rx) = oneshot::channel();
         send(tx, LockRequest::SnapshotBuild(ack));
@@ -855,12 +862,15 @@ mod tests {
         let tx = spawn();
         assert_eq!(lock(&tx, "k", 1).await, LockState::Locked(1));
         assert_eq!(lock(&tx, "k", 2).await, LockState::Queued(2));
-        // Heartbeat just before the original lease would expire.
-        tokio::time::sleep(Duration::from_secs(LOCK_VALID_SECONDS as u64 - 1)).await;
+        // Leases count in whole wall clock seconds, so the test waits for those seconds instead of
+        // sleeping fixed amounts: a sleep that overshoots into the next second must not matter.
+        let original_exp = snapshot_build(&tx).await["k"].exp;
+        // Heartbeat in the last second of the original lease.
+        sleep_until_second(original_exp).await;
         assert_eq!(alive_lock(&tx, "k", 1).await, LockState::Locked(1));
         // Past the original expiry: without the heartbeat the leader would expire ticket 1 by
-        // now; with it, ticket 1 still holds.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // now; with it, ticket 1 still holds for almost a whole lease window.
+        sleep_until_second(original_exp + 1).await;
         assert!(expired(&tx).await.is_empty());
         let snap = snapshot_build(&tx).await;
         assert_eq!(snap["k"].current_ticket, Some(1));

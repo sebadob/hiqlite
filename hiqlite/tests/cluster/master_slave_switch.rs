@@ -230,6 +230,11 @@ async fn config(node_id: u64, combo: crate::start::TlsCombo) -> NodeConfig {
         crate::start::build_config_with_nodes(node_id, nodes(), TEST_DATA_DIR, combo).await;
     // every node lists the same marker: node 3 joins as a Learner and never votes in an election
     config.markers = crate::start::markers(&[(3, NodeMarker::LearnerOnly)]);
+    // This test is about where a handover goes. With the LAN defaults, a busy machine can delay the
+    // first heartbeat of the new leader past the election timeout of the other nodes, and one of
+    // them wins the seat instead. A handover asks its target only once, so it would not recover.
+    config.raft_config.election_timeout_min = 1_000;
+    config.raft_config.election_timeout_max = 2_000;
     config
 }
 
