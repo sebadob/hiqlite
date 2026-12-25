@@ -89,12 +89,22 @@ store an instant with an offset as `jiff::Timestamp`. The serde round trip throu
 works for the datetime columns now that jiff ships serde support.
 
 The backup schedule moved from the `cron` crate to `croner`, which runs on jiff, so chrono is gone
-from hiqlite completely. Every expression that parsed before still parses, with one change in
-meaning: numeric day-of-week values follow standard cron now. The `cron` crate counted `1` as
-Sunday through `7` as Saturday; now `0` and `7` are Sunday and `1` is Monday. A `backup_cron` /
-`HQL_BACKUP_CRON` with a numeric day of week runs one day later than before - use the names (`Sun`,
-`Mon-Fri`) to keep a schedule unambiguous. Seconds and year are optional now, so a plain 5-field
-cron expression is accepted as well.
+from hiqlite completely. The default schedule stays the same, but `croner` is stricter and closer to
+standard cron. Check a custom `backup_cron` / `HQL_BACKUP_CRON` before you upgrade, because an
+expression that does not parse stops the node at startup:
+
+- A step needs a range or `*`: `0/15` is refused, write `*/15` or `0-59/15`.
+- Only short names are accepted: `Mon` and `Jan`, not `Monday` or `January`.
+- Numeric day-of-week values follow standard cron. The `cron` crate counted `1` as Sunday through
+  `7` as Saturday; now `0` and `7` are Sunday and `1` is Monday. A schedule with a numeric day of
+  week runs one day later than before - use the names (`Sun`, `Mon-Fri`) to keep it unambiguous.
+- When day of month and day of week are both set, a day matches if either one does. Before, both had
+  to match. `0 0 3 1-7 * Sun` was the first Sunday of a month and now runs on the days 1 to 7 and on
+  every Sunday - write `0 0 3 * * Sun#1` instead, or `+Sun` to require both fields.
+- A fixed time inside a daylight saving switch runs exactly once. Before, it was skipped in spring
+  and ran twice in autumn. This affects the default of 02:30 in time zones that switch at that hour.
+
+Seconds and year are optional now, so a plain 5-field cron expression is accepted as well.
 
 #### `sql!()`, `sql_map!()` and `sql_batch!()` take any expression
 
