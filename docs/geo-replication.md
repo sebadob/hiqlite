@@ -414,8 +414,9 @@ Practical consequences:
 7. **Put the geo node's latency into the tuning knobs.** The defaults (heartbeat 100 ms, election
    250-500 ms) are tuned for a LAN, and a window that a far link can overrun switches leaders on
    latency alone. On a geo link raise `election_timeout_min` and `election_timeout_max` well above
-   four times the round trip, keep `heartbeat_interval` below the min, and make sure a full snapshot
-   transfer fits into `install_snapshot_timeout`.
+   four times the round trip, keep `heartbeat_interval` below the min, and make sure one snapshot
+   chunk (`snapshot_max_chunk_size`, 4 MiB by default) fits into `install_snapshot_timeout`. The
+   restore on the receiving node has ten times that.
 8. **The marker does not change what the geo node stores.** Its WAL, snapshots and state machine
    are identical to any other voter's, so disk sizing, backup and restore behave the same
    everywhere.
