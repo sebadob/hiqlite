@@ -139,6 +139,16 @@ unwritable query cache stays a warning.
 The `hiqlite::Client` exposes 2 new functions: `cache_len` + `counters_len` , which return the `len`
 of the underlying cache or counter.
 
+#### A Lost `add_learner` Answer Does Not Stop a Join
+
+A node that joined a cluster stayed a learner if the leader added it, but the answer to its
+`add_learner` request got lost, for instance in a timeout. The node now sees in its own membership
+that it is a learner already, and goes on to become a voter. A node with the `learner_only` marker
+stays a learner, and so does a node that was demoted with `demote_node()`, over a restart as well.
+
+A node that an earlier version left as a learner is not promoted by the update, because it looks the
+same as a demoted one. Promote it once with `Client::promote_node(node_id)`.
+
 ## v0.17.0
 
 `openraft` was updated from 0.9 to 0.10 which made quite a few optimizations possible.
