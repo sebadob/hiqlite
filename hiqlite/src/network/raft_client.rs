@@ -76,6 +76,12 @@ use openraft::{OptionalSend, RaftTypeConfig};
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 const SNAPSHOT_INSTALL_TTL_FACTOR: u32 = 10;
 
+/// The shortest deadline for one snapshot chunk, whatever `install_snapshot_timeout` says. With a
+/// deadline of `0` no chunk could ever be answered in time, and the leader would reconnect and send
+/// the snapshot again in an endless loop.
+#[cfg(any(feature = "cache", feature = "sqlite"))]
+const SNAPSHOT_CHUNK_TTL_MIN: Duration = Duration::from_secs(1);
+
 /// The answer of one group's `AppendEntries` RPC, as it travels back over the wire.
 type AppendAnswer<C> = Result<AppendResult<C>, RaftError<C>>;
 
@@ -1841,7 +1847,7 @@ impl NetworkConnectionStreaming {
     {
         use tokio::io::AsyncReadExt;
 
-        let chunk_ttl = option.hard_ttl();
+        let chunk_ttl = option.hard_ttl().max(SNAPSHOT_CHUNK_TTL_MIN);
         let chunk_size = option.snapshot_chunk_size().unwrap_or(WIRE_CHUNK_BYTES);
         let mut buf = vec![0u8; chunk_size];
         let mut first = true;
@@ -2083,7 +2089,8 @@ mod tests {
         );
     }
 
-    /// One `chunk_stream` call against a socket the test plays, with a 50 ms deadline per chunk.
+    /// One `chunk_stream` call against a socket the test plays. The configured deadline is `0`, so
+    /// every chunk gets `SNAPSHOT_CHUNK_TTL_MIN`.
     fn stream_test_snapshot(
         data: &'static [u8],
     ) -> (
@@ -2104,7 +2111,7 @@ mod tests {
                 openraft::type_config::alias::SnapshotMetaOf::<TypeConfigSqlite>::default(),
                 data,
                 Box::pin(std::future::pending::<ReplicationClosed>()),
-                RPCOption::new(Duration::from_millis(50)),
+                RPCOption::new(Duration::ZERO),
                 RaftRequest::SnapshotDB,
             )
             .await
@@ -2158,10 +2165,26 @@ mod tests {
 
         let (ack, chunk) = next_snapshot_chunk(&rx).await;
         assert!(chunk.last);
-        time::sleep(Duration::from_millis(150)).await;
+        time::sleep(SNAPSHOT_CHUNK_TTL_MIN + Duration::from_millis(500)).await;
         ack.send(snapshot_answer())
             .expect("the stream gave up on a running install");
         assert!(res.await.unwrap().is_ok());
+    }
+
+    /// A configured deadline of `0` must not fail every chunk at once, which would reconnect and
+    /// send the snapshot again forever.
+    #[tokio::test]
+    async fn a_zero_snapshot_timeout_still_leaves_time_for_an_answer() {
+        let (rx, res) = stream_test_snapshot(b"snapshot");
+        for _ in 0..2 {
+            let (ack, _) = next_snapshot_chunk(&rx).await;
+            time::sleep(Duration::from_millis(100)).await;
+            ack.send(snapshot_answer())
+                .expect("the stream did not wait for the answer");
+        }
+        assert!(res.await.unwrap().is_ok());
+        // Dropping the connection sends the `Shutdown`; a `Reconnect` would come before it.
+        assert!(matches!(rx.try_recv(), Ok(RaftRequest::Shutdown)));
     }
 
     /// A request that is queued when the connection task ends must fail, not wait forever.
