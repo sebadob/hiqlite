@@ -575,13 +575,25 @@ async fn try_become(
 ) -> Result<SkipBecome, Error> {
     let mut url = String::with_capacity(48);
     loop {
-        // maybe we are initialized in the meantime
+        // Maybe we are initialized in the meantime. That alone does not mean the join is done: the
+        // Raft is initialized as soon as the leader replicates to us, which also happens when it
+        // added us as a learner and only its answer got lost.
         if check_init && helpers::is_raft_initialized(state, raft_type).await? {
-            info!(
-                "Init check at loop start in try_become - this node became the raft leader in \
-            the meantime - skipping init"
-            );
-            return Ok(SkipBecome::Yes);
+            let membership = helpers::get_raft_view(state, raft_type)?.membership;
+            if membership.voter_ids().any(|id| id == this_node) {
+                info!(
+                    "Init check at loop start in try_become - this node became a raft voter in \
+                     the meantime - skipping init"
+                );
+                return Ok(SkipBecome::Yes);
+            }
+            if membership.nodes().any(|(id, _)| *id == this_node) {
+                info!(
+                    "Init check at loop start in try_become - the leader has added this node as a \
+                     learner already"
+                );
+                return Ok(SkipBecome::No);
+            }
         }
 
         for node in nodes {
