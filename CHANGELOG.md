@@ -68,6 +68,13 @@ answers an `Err` instead of a best-effort membership, so code that inspected the
 field after a transfer must handle the `Err`. The graceful-shutdown handover keeps its best-effort
 walk, because a shutdown must not stall on a handover that cannot land.
 
+The call also works while the sqlite and the cache group have different leaders, which is normal,
+because they elect them independently. Before, every node refused it in that case. Now a node hands
+over the groups it leads and leaves the others alone, and only a node that leads no group answers
+with an `Err`. A remote client asks both leaders, so one call still brings all groups to the target.
+An embedded client only moves the groups of its own node: check the leader of each group in the
+answer.
+
 ### Changes
 
 #### jiff replaces chrono

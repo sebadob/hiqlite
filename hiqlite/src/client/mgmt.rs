@@ -1,4 +1,6 @@
 use crate::app_state::{AppState, RaftType};
+#[cfg(all(feature = "sqlite", feature = "cache"))]
+use crate::client::helpers::LEADER_LOOKUP_TIMEOUT;
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 use crate::helpers::{
     await_leader_in_metrics, shutdown_transfer_deadline, transfer_leadership_before_shutdown,
@@ -43,6 +45,12 @@ const CLUSTER_SYNC_ALLOWED_DIFF: u64 = 100;
 /// the group gets this window to elect before the handover and the shutdown start.
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 const LEADER_VOTE_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// The group whose leader gets a request that needs one node to lead every group.
+#[cfg(feature = "sqlite")]
+const DEFAULT_GROUP: RaftType = RaftType::Sqlite;
+#[cfg(all(feature = "cache", not(feature = "sqlite")))]
+const DEFAULT_GROUP: RaftType = RaftType::Cache;
 
 impl Client {
     /// Get cluster metrics for the database Raft.
@@ -304,7 +312,7 @@ impl Client {
         }
 
         let body = serialize(&NodeReq { node_id })?;
-        self.leader_request(Method::POST, "/cluster/promote", body)
+        self.leader_request(&DEFAULT_GROUP, Method::POST, "/cluster/promote", body)
             .await
     }
 
@@ -341,7 +349,7 @@ impl Client {
             node_id,
             stay_as_learner,
         })?;
-        self.leader_request(Method::DELETE, "/cluster/membership", body)
+        self.leader_request(&DEFAULT_GROUP, Method::DELETE, "/cluster/membership", body)
             .await
     }
 
@@ -351,31 +359,66 @@ impl Client {
     /// scaled with the cluster's election timeouts - and the answer then shows the settled
     /// leadership. A target that is unreachable or whose log is behind never takes over, so the
     /// call answers an `Err` once the budget passes instead of leaving the caller to poll for the
-    /// outcome. A learner can never take over and is refused outright. It must run on the current
-    /// leader, like `promote_node()`.
+    /// outcome. A learner can never take over and is refused outright.
+    ///
+    /// The Raft groups elect their leaders independently, so they can have different ones. A remote
+    /// client asks each leader until the target leads all groups. An embedded client can only hand
+    /// over the groups its own node leads and leaves the others where they are: the answer names the
+    /// leader of each group. It is refused only when its node leads no group at all.
     ///
     /// # Errors
     ///
     /// The [`Error`] of the change: on an embedded client a [`Error::ClientWriteErrorDb`] style
-    /// redirect when its own node is not the leader, on a remote client [`Error::Token`] when
+    /// redirect when its own node leads no group, on a remote client [`Error::Token`] when
     /// the client has no API secret, [`Error::Connect`] when the node does not answer,
     /// [`Error::Bincode`] for an answer that cannot be deserialized, the [`Error`] the node
     /// reports back - which includes the handover budget passing without the target leading every
-    /// group - and [`Error::Connect`] when the leader keeps changing during all three attempts.
+    /// group - and [`Error::Connect`] when the leader keeps changing during all attempts.
     pub async fn transfer_leadership(&self, node_id: NodeId) -> Result<MembersState, Error> {
         if let Some(state) = &self.inner.state {
             return management::local_transfer_leader(state, node_id).await;
         }
 
+        let path = "/cluster/transfer_leader";
         let body = serialize(&NodeReq { node_id })?;
-        self.leader_request(Method::POST, "/cluster/transfer_leader", body)
+
+        #[cfg(all(feature = "sqlite", feature = "cache"))]
+        {
+            // Every node that leads any group accepts the call, so a success alone does not say
+            // that the group we asked for has moved. The answer does.
+            let mut group = RaftType::Sqlite;
+            for _ in 0..4 {
+                let members = self
+                    .leader_request(&group, Method::POST, path, body.clone())
+                    .await?;
+                let next = if members.sqlite.leader != Some(node_id) {
+                    RaftType::Sqlite
+                } else if members.cache.leader != Some(node_id) {
+                    RaftType::Cache
+                } else {
+                    return Ok(members);
+                };
+                if next == group {
+                    // the node we took for the leader of this group only leads the other one
+                    let _ =
+                        time::timeout(LEADER_LOOKUP_TIMEOUT, self.find_set_active_leader()).await;
+                }
+                group = next;
+            }
+            Err(Error::Connect(
+                "The cluster leader kept changing during the leadership transfer".into(),
+            ))
+        }
+        #[cfg(not(all(feature = "sqlite", feature = "cache")))]
+        self.leader_request(&DEFAULT_GROUP, Method::POST, path, body)
             .await
     }
 
-    /// Send a `/cluster` request to the node that leads the cluster, following one leader redirect
-    /// per attempt, because a leader change between our look and our call is normal.
+    /// Send a `/cluster` request to the node that leads the given group, following one leader
+    /// redirect per attempt, because a leader change between our look and our call is normal.
     async fn leader_request(
         &self,
+        raft_type: &RaftType,
         method: Method,
         path: &str,
         body: Vec<u8>,
@@ -396,18 +439,21 @@ impl Client {
             .as_ref()
             .ok_or_else(|| Error::Connect("Client has no http client".into()))?;
 
-        #[cfg(feature = "sqlite")]
-        let (leader, lookup, tx) = (
-            &self.inner.leader_db,
-            &self.inner.leader_lookup_db,
-            &self.inner.tx_client_db,
-        );
-        #[cfg(not(feature = "sqlite"))]
-        let (leader, lookup, tx) = (
-            &self.inner.leader_cache,
-            &self.inner.leader_lookup_cache,
-            &self.inner.tx_client_cache,
-        );
+        let (leader, lookup, tx) = match raft_type {
+            #[cfg(feature = "sqlite")]
+            RaftType::Sqlite => (
+                &self.inner.leader_db,
+                &self.inner.leader_lookup_db,
+                &self.inner.tx_client_db,
+            ),
+            #[cfg(feature = "cache")]
+            RaftType::Cache => (
+                &self.inner.leader_cache,
+                &self.inner.leader_lookup_cache,
+                &self.inner.tx_client_cache,
+            ),
+            RaftType::Unknown => return Err(Error::Error("Unknown Raft type".into())),
+        };
 
         for attempt in 0..3 {
             let addr = leader.read().await.1.clone();

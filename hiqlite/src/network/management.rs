@@ -997,20 +997,53 @@ fn leader_self_demotion_refused(node_id: NodeId) -> Error {
     )
 }
 
-/// The local counterpart of `POST /cluster/transfer_leader`: hand the leadership of every group to
-/// one specific node, waiting until the target leads all of them within a bounded budget and
-/// answering an `Err` when it does not.
+/// The groups this node leads.
+///
+/// The groups elect their leaders independently, so this can be only some of them. An `Err` means
+/// that it leads none, and it is the redirect of the first group when that group has a leader.
+async fn groups_we_lead(state: &Arc<AppState>) -> Result<Vec<RaftType>, Error> {
+    let mut led = Vec::new();
+    let mut first_err = None;
+
+    for raft_type in raft_types() {
+        let res = if helpers::is_raft_stopped(state, &raft_type)
+            || !helpers::is_raft_initialized(state, &raft_type).await?
+        {
+            Err(Error::Error("Raft is not initialized".into()))
+        } else {
+            are_we_leader(state, &raft_type).await
+        };
+        match res {
+            Ok(()) => led.push(raft_type),
+            Err(err) => {
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+
+    match first_err {
+        Some(err) if led.is_empty() => Err(err),
+        _ => Ok(led),
+    }
+}
+
+/// The local counterpart of `POST /cluster/transfer_leader`: hand the leadership of every group
+/// this node leads to one specific node, waiting until the target leads all of them within a
+/// bounded budget and answering an `Err` when it does not.
+///
+/// Different leaders per group are normal, so a group that another node leads is left alone. Only a
+/// node that leads no group at all refuses the call.
 pub(crate) async fn local_transfer_leader(
     state: &Arc<AppState>,
     node_id: NodeId,
 ) -> Result<MembersState, Error> {
-    require_we_lead_all_groups(state).await?;
+    let groups = groups_we_lead(state).await?;
+    if node_id == state.id {
+        return members_state(state);
+    }
 
-    for raft_type in raft_types() {
-        if node_id == state.id {
-            continue;
-        }
-        let view = helpers::get_raft_view(state, &raft_type)?;
+    for raft_type in &groups {
+        let view = helpers::get_raft_view(state, raft_type)?;
         if !view.membership.voter_ids().any(|id| id == node_id) {
             return Err(Error::Error(
                 format!(
@@ -1053,10 +1086,7 @@ pub(crate) async fn local_transfer_leader(
 
     let deadline = time::Instant::now() + Duration::from_millis(budget_ms);
 
-    for raft_type in raft_types() {
-        if node_id == state.id {
-            continue;
-        }
+    for raft_type in groups {
         // The wait runs until this group's metrics name the target as their leader, so a handover
         // that lands answers with the settled leadership and one that does not fails loudly
         // instead of leaving the caller to poll for the outcome.
@@ -1114,7 +1144,8 @@ pub(crate) async fn delete_members(
     )
 }
 
-/// Hand the leadership of every group to one specific node: `POST /cluster/transfer_leader`.
+/// Hand the leadership of every group this node leads to one specific node:
+/// `POST /cluster/transfer_leader`.
 #[tracing::instrument(skip_all)]
 pub(crate) async fn post_transfer_leader(
     state: AppStateExt,

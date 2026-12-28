@@ -33,7 +33,7 @@ pub(crate) const LOCAL_CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Budget for looking the current leader up after a node answered that it is not the leader and
 /// does not know who is. That answer means an election is running, and an election is short, so a
 /// lookup that needs much longer than this has no leader to find.
-const LEADER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const LEADER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Waits for a response channel to resolve, surfacing a stall or a dead handler as an error
 /// instead of hanging or panicking the calling task.

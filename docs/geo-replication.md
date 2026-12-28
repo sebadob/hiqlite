@@ -267,14 +267,21 @@ The `ElectionState` type is re-exported at the crate root, so you can name it in
 
 The election markers decide _who may lead_. The membership endpoints decide _who is in the voter
 set_, and they are what turns a leaner node into the master. They act on **every** Raft group of the
-node in the same way, so sqlite and cache never drift apart.
+node in the same way, so sqlite and cache keep the same voters.
+
+The leaders are a different matter: the sqlite and the cache group elect theirs independently, so
+after a crash, or already after the start, they can be on different nodes. That is by design and
+nothing to repair. `promote` and `DELETE` need one node that leads every group and are refused until
+then. `transfer_leader` works per group: a node hands over the groups it leads and leaves the others
+alone, and only a node that leads no group refuses the call. To bring both groups to one node, send
+it to both leaders, which is what a remote client does for you.
 
 | Method + Path                   | Body                                           | What it does                                     |
 | ------------------------------- | ---------------------------------------------- | ------------------------------------------------ |
 | `GET /cluster/membership`       | -                                              | voters, learners, leader and state of each group |
 | `POST /cluster/promote`         | `{"node_id": <id>}`                            | learner becomes a voter in every group           |
 | `DELETE /cluster/membership`    | `{"node_id": <id>, "stay_as_learner": <bool>}` | voter drops to learner, or leaves entirely       |
-| `POST /cluster/transfer_leader` | `{"node_id": <id>}`                            | this node hands its leadership to that node      |
+| `POST /cluster/transfer_leader` | `{"node_id": <id>}`                            | hands every group this node leads to that node   |
 
 ```bash
 # the same bearer token as in section 4
@@ -336,12 +343,13 @@ client.transfer_leadership(2).await?;             // node 2 becomes the leader
 
 `MembersState` and `NodeMembers` are re-exported at the crate root. A remote client sends the three
 calls to the leader address it knows and follows a redirect, an embedded client runs them on its own
-node and fails with the redirect payload when its node is not the leader.
+node and fails with the redirect payload when its node is not the leader. For a transfer, leading
+one of the groups is enough.
 
 Three things are worth knowing before you use them:
 
 - **A transfer waits for its outcome.** The call hands each group over in turn and waits until the
-  target leads all of them, within a budget of at least 20 seconds scaled with the election
+  target leads all of those, within a budget of at least 20 seconds scaled with the election
   timeouts. A learner can never accept a transfer, so `transfer_leader` refuses one outright, and a
   target whose log is behind or that is unreachable never takes over - the call then answers an
   `Err` instead of returning a leadership that never moved.
