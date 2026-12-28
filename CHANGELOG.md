@@ -149,6 +149,15 @@ stays a learner, and so does a node that was demoted with `demote_node()`, over 
 A node that an earlier version left as a learner is not promoted by the update, because it looks the
 same as a demoted one. Promote it once with `Client::promote_node(node_id)`.
 
+#### A Snapshot Transfer Cannot Hang Forever
+
+A leader waited without a limit for the answer to each snapshot chunk, so an answer that never came
+kept the receiving node out of the cluster until the leader restarted. Every chunk now has to be
+answered within `install_snapshot_timeout` (at least one second), and the last one, which is
+answered after the node has restored its state from the snapshot, within ten times that. After that
+the leader logs an error, opens a new connection and sends the snapshot again. The receiving node
+never lets such a retry write into a snapshot file it is still installing.
+
 ## v0.17.0
 
 `openraft` was updated from 0.9 to 0.10 which made quite a few optimizations possible.

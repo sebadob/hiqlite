@@ -1,3 +1,5 @@
+#[cfg(any(feature = "cache", feature = "sqlite"))]
+use crate::network::raft_server::SnapshotReceiver;
 use crate::{NodeId, NodeMarker, NodeMarkers};
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -209,6 +211,8 @@ pub struct StateRaftDB {
     pub(crate) read_actors: Arc<ReadPool>,
     /// Where the network layer assembles an incoming snapshot, for the state machine to read.
     pub path_snapshots: String,
+    /// Which connection may write that receive file, held for as long as an install reads it.
+    pub(crate) snapshot_receiver: SnapshotReceiver,
     pub log_statements: bool,
     pub is_raft_stopped: Arc<AtomicBool>,
     pub is_startup_finished: Arc<AtomicBool>,
@@ -239,6 +243,8 @@ pub struct StateRaftCache {
     pub shutdown_handle: Option<hiqlite_wal::ShutdownHandle>,
     /// Where the network layer assembles an incoming snapshot, for the state machine to read.
     pub path_snapshots: String,
+    /// Which connection may write that receive file, held for as long as an install reads it.
+    pub(crate) snapshot_receiver: SnapshotReceiver,
     /// The last log index this node has to re-apply before it is ready, taken from its own log
     /// store at startup. A single node targets its whole log tail, a cluster node the persisted
     /// `committed` pointer. `None` when the log store has no pointer to give, which is the case
