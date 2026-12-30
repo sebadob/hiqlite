@@ -596,53 +596,69 @@ mod tests {
         (ca_cert.pem(), srv_cert.pem(), srv_kp.serialize_pem())
     }
 
-    async fn stream_handshake_succeeds(ca_pem: &str, cert_pem: &str, key_pem: &str) -> bool {
+    async fn stream_handshake(
+        cert_pem: &str,
+        key_pem: &str,
+        config: Arc<ClientConfig>,
+    ) -> Result<(), String> {
         let certs = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+            .map_err(|error| error.to_string())?;
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+            .map_err(|error| error.to_string())?;
         let server_config =
             rustls::ServerConfig::builder_with_provider(Arc::new(default_crypto_provider()))
                 .with_safe_default_protocol_versions()
-                .unwrap()
+                .map_err(|error| error.to_string())?
                 .with_no_client_auth()
                 .with_single_cert(certs, key)
-                .unwrap();
+                .map_err(|error| error.to_string())?;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
-            .unwrap();
+            .map_err(|error| error.to_string())?;
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
+            let (stream, _) = listener.accept().await.map_err(|error| error.to_string())?;
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
-            let _ = acceptor.accept(stream).await;
+            acceptor
+                .accept(stream)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
         });
 
-        let root = RootCa::from_pem(ca_pem.as_bytes()).unwrap();
-        let stream = TcpStream::connect(address).await.unwrap();
+        let stream = TcpStream::connect(address)
+            .await
+            .map_err(|error| error.to_string())?;
         let result = tokio::time::timeout(
             Duration::from_secs(3),
-            into_tls_stream(
-                "localhost",
-                stream,
-                build_client_config_with_store(Some(root.store())),
-            ),
+            into_tls_stream("localhost", stream, config),
         )
         .await;
         server.abort();
-        result.is_ok_and(|result| result.is_ok())
+        match result {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(format!("{error:?}")),
+            Err(_) => Err("TLS handshake timed out".to_string()),
+        }
     }
 
-    async fn http_handshake_succeeds(ca_pem: &str, cert_pem: &str, key_pem: &str) -> bool {
+    async fn http_handshake(
+        cert_pem: &str,
+        key_pem: &str,
+        config: Arc<ClientConfig>,
+    ) -> Result<(), String> {
         let server_config = axum_server::tls_rustls::RustlsConfig::from_pem(
             cert_pem.as_bytes().to_vec(),
             key_pem.as_bytes().to_vec(),
         )
         .await
-        .unwrap();
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = axum_server::from_tcp_rustls(listener, server_config).unwrap();
+        .map_err(|error| error.to_string())?;
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|error| error.to_string())?;
+        let address = listener.local_addr().map_err(|error| error.to_string())?;
+        let server = axum_server::from_tcp_rustls(listener, server_config)
+            .map_err(|error| error.to_string())?;
         let task = tokio::spawn(
             server.serve(
                 axum::Router::new()
@@ -652,9 +668,8 @@ mod tests {
         );
         tokio::task::yield_now().await;
 
-        let root = RootCa::from_pem(ca_pem.as_bytes()).unwrap();
-        let config = build_client_config_with_store(Some(root.store()));
-        let client = crate::http_client::build_http_client_config(Some(&config), false).unwrap();
+        let client = crate::http_client::build_http_client_config(Some(&config), false)
+            .map_err(|error| error.to_string())?;
         let result = tokio::time::timeout(
             Duration::from_secs(3),
             client
@@ -663,7 +678,32 @@ mod tests {
         )
         .await;
         task.abort();
-        result.is_ok_and(|result| result.is_ok_and(|response| response.status().is_success()))
+        match result {
+            Ok(Ok(response)) if response.status().is_success() => Ok(()),
+            Ok(Ok(response)) => Err(format!("unexpected HTTP status {}", response.status())),
+            Ok(Err(error)) => Err(format!("{error:?}")),
+            Err(_) => Err("HTTP handshake timed out".to_string()),
+        }
+    }
+
+    fn assert_certificate_validation_error(result: Result<(), String>, variant: &str) {
+        let error = result.expect_err("invalid certificate unexpectedly succeeded");
+        let error = error.to_ascii_lowercase();
+        assert!(
+            error.contains("certificate"),
+            "{variant} failed for a non-certificate reason: {error}"
+        );
+        let expected_reason = match variant {
+            "wrong_ca" => "unknownissuer",
+            "wrong_hostname" => "notvalidforname",
+            "expired" => "expired",
+            "future" => "notyetvalid",
+            _ => panic!("unknown certificate variant: {variant}"),
+        };
+        assert!(
+            error.contains(expected_reason),
+            "{variant} returned an unexpected certificate error: {error}"
+        );
     }
 
     #[test]
@@ -848,9 +888,12 @@ mod tests {
     async fn custom_root_stream_loopback_handshakes_reject_invalid_leaves() {
         for variant in ["wrong_ca", "wrong_hostname", "expired", "future"] {
             let (ca_pem, cert_pem, key_pem) = ca_and_server_variant(variant);
-            assert!(
-                !stream_handshake_succeeds(&ca_pem, &cert_pem, &key_pem).await,
-                "stream handshake unexpectedly accepted {variant} certificate"
+            let config = build_client_config_with_store(Some(
+                RootCa::from_pem(ca_pem.as_bytes()).unwrap().store(),
+            ));
+            assert_certificate_validation_error(
+                stream_handshake(&cert_pem, &key_pem, config).await,
+                variant,
             );
         }
     }
@@ -859,9 +902,12 @@ mod tests {
     async fn custom_root_http_loopback_handshakes_reject_invalid_leaves() {
         for variant in ["wrong_ca", "wrong_hostname", "expired", "future"] {
             let (ca_pem, cert_pem, key_pem) = ca_and_server_variant(variant);
-            assert!(
-                !http_handshake_succeeds(&ca_pem, &cert_pem, &key_pem).await,
-                "HTTP handshake unexpectedly accepted {variant} certificate"
+            let config = build_client_config_with_store(Some(
+                RootCa::from_pem(ca_pem.as_bytes()).unwrap().store(),
+            ));
+            assert_certificate_validation_error(
+                http_handshake(&cert_pem, &key_pem, config).await,
+                variant,
             );
         }
     }
@@ -892,9 +938,9 @@ mod tests {
         let _pub_cfg = build_tls_config(false);
     }
 
-    #[test]
-    fn conflicting_node_tls_flags_use_the_resolved_custom_root_policy() {
-        let (ca_pem, cert_pem, key_pem) = ca_and_server_pem();
+    #[tokio::test]
+    async fn conflicting_node_tls_flags_use_the_resolved_custom_root_policy() {
+        let (ca_pem, cert_pem, key_pem) = ca_and_server_variant("wrong_hostname");
         let ca = tmp_file("conflicting-ca.pem", &ca_pem);
         let cert = tmp_file("conflicting-cert.pem", &cert_pem);
         let key = tmp_file("conflicting-key.pem", &key_pem);
@@ -907,7 +953,11 @@ mod tests {
         certs.danger_tls_no_verify = true;
 
         let resolved = ServerTlsConfig::Specific(certs).client_config();
-        let _http = crate::http_client::build_http_client_config(Some(&resolved), true)
-            .expect("HTTP must reuse the resolved TLS policy");
+        stream_handshake(&cert_pem, &key_pem, Arc::clone(&resolved))
+            .await
+            .expect("no-verify stream policy must accept the invalid hostname");
+        http_handshake(&cert_pem, &key_pem, resolved)
+            .await
+            .expect("no-verify HTTP policy must accept the invalid hostname");
     }
 }
