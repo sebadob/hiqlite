@@ -4,6 +4,12 @@
 
 ### Breaking
 
+#### `LogSync` parsing uses `FromStr`
+
+Parse `LogSync` with `.parse()` instead of `LogSync::try_from(...)`. For example,
+`"immediate".parse::<LogSync>()?` replaces `LogSync::try_from("immediate")`. The accepted values
+stay the same.
+
 #### Batches apply as one transaction, and the shapes around them change
 
 `Client::batch()` runs every statement inside a single transaction: a failing statement rolls the
@@ -69,6 +75,56 @@ field after a transfer must handle the `Err`. The graceful-shutdown handover kee
 walk, because a shutdown must not stall on a handover that cannot land.
 
 ### Changes
+
+#### Backups Are Created Without Blocking Writes
+
+Creating a backup no longer blocks the database for writes. A backup now brings the node's
+snapshot up to the latest acknowledged log position first, the same incremental replay a regular
+snapshot rebuild runs, and then copies that file into the backups folder. The live database is
+not touched by a backup, so writes keep flowing while it is being created.
+
+The one exception is the very first snapshot build on a node that has no snapshot file at all
+(fresh node, or after a restore cleared the folder). That build falls back to a classic
+`VACUUM INTO` of the live database on the writer thread, but the database is tiny at that point,
+so the pause is brief. Every later backup replays incrementally off the writer task.
+
+`Client::backup()` waits for the local backup of the node that handles the request and returns its
+result, including a failure to create that local file. The local cleanup starts independently of
+the S3 push, and both continue in the background. The dedup window opens only after a local backup
+succeeds, so a failed attempt leaves an immediate retry able to re-run.
+
+#### Free Pages Are Reclaimed Automatically After Write Batches
+
+Removing the backup from the writer task also removed the only full `VACUUM` of the live
+database. Free pages now get reclaimed by an incremental vacuum that runs automatically at the
+end of every Raft apply batch, with no timer, cron, or configuration. The database stays
+trimmed as a consequence of write activity: write-heavy DELETE workloads reclaim often,
+read-heavy workloads rarely trigger it at all.
+
+An existing database that still has another auto-vacuum mode is converted once by the writer
+task on startup with a full `VACUUM`. `apply_pragmas` only sets the pragmas and never vacuums.
+
+Each batch end sends a fire-and-forget check to the writer. The check reads the free page count
+(a cheap header read) and, when it exceeds 4096 pages (16MB), reclaims all free pages in one
+pass. Capping the page count per call would let the freelist grow unboundedly under high write
+traffic, where new free pages arrive faster than a fixed budget can reclaim them. The check
+never blocks the apply loop: when the writer queue is full the check is skipped and the next
+batch triggers another one.
+
+```
+openraft apply() batch         state machine              writer thread
+     │                              │                           │
+     │  entries stream              │                           │
+     │ ──────────────────────────►  │  for each entry:          │
+     │                              │    send to writer         │
+     │                              │    wait for response      │
+     │                              │                           │
+     │  (batch done)                │  try_send(VacuumCheck)    │
+     │                              │ ────────────────────────► │  PRAGMA freelist_count
+     │                              │  (fire-and-forget,        │  if > 4096 pages:
+     │                              │   never blocks apply)     │    incremental_vacuum(4096)
+     │                              │                           │
+```
 
 #### jiff replaces chrono
 

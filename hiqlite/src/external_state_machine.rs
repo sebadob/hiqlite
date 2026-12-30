@@ -1016,37 +1016,45 @@ where
             .await
             .map_err(|err| ExternalError::Setup(err.to_string()))?;
 
+        // The owner lock, dirty marker check and initial marker write are blocking std file work
+        // and `flock` syscalls with no tokio equivalent. They run inside `spawn_blocking`. The
+        // owner lock handle is `Send` and moves into the writer thread later.
         let owner_path = base_dir.join("owner.lock");
-        let owner_lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&owner_path)?;
-        match owner_lock.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(ExternalError::Locked(owner_path));
-            }
-            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
-        }
-        sync_file_and_parent_blocking(&owner_path)?;
-
         let dirty_path = base_dir.join("dirty");
-        let dirty_existed = std::fs::exists(&dirty_path)?;
+        let active_marker = options.durability.dirty_marker();
+        let owner_path_clone = owner_path.clone();
+        let dirty_path_clone = dirty_path.clone();
+        let (owner_lock, dirty_existed, rebuild_required) = task::spawn_blocking(move || {
+            let owner_lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&owner_path_clone)?;
+            match owner_lock.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(ExternalError::Locked(owner_path_clone));
+                }
+                Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+            }
+            sync_file_and_parent_blocking(&owner_path_clone)?;
+
+            let dirty_existed = std::fs::exists(&dirty_path_clone)?;
+            let rebuild_required = dirty_existed
+                && !matches!(
+                    std::fs::read(&dirty_path_clone)?.as_slice(),
+                    DIRTY_FULL | DIRTY_NORMAL
+                );
+            Ok::<_, ExternalError>((owner_lock, dirty_existed, rebuild_required))
+        })
+        .await??;
+
         if adopt_existing && dirty_existed {
             return Err(ExternalError::AdoptionNotAllowed(
                 "an external dirty marker already exists".to_string(),
             ));
         }
-        let rebuild_required = if dirty_existed {
-            !matches!(
-                std::fs::read(&dirty_path)?.as_slice(),
-                DIRTY_FULL | DIRTY_NORMAL
-            )
-        } else {
-            false
-        };
         if rebuild_projection {
             if !rebuild_required {
                 return Err(ExternalError::RebuildNotRequired(dirty_path));
@@ -1060,8 +1068,10 @@ where
             path: dirty_path.clone(),
             armed: !dirty_existed,
         };
-        let active_marker = options.durability.dirty_marker();
-        write_dirty_marker(&dirty_path, active_marker)?;
+        {
+            let dp = dirty_path.clone();
+            task::spawn_blocking(move || write_dirty_marker(&dp, active_marker)).await??;
+        }
 
         let db_existed = fs::metadata(db_dir.join(&options.filename)).await.is_ok();
         if adopt_existing && !db_existed {
@@ -1070,37 +1080,53 @@ where
             ));
         }
         if db_existed {
-            let preflight_result = (|| {
-                let preflight = Connection::open_with_flags(
-                    db_dir.join(&options.filename),
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
-                        | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-                )?;
-                if adopt_existing {
-                    if metadata_table_exists(&preflight)? {
-                        return Err(ExternalError::AdoptionNotAllowed(
-                            "external metadata already exists".to_string(),
-                        ));
+            // The preflight opens a read-only SQLite connection and runs `quick_check` or metadata
+            // validation — all blocking rusqlite calls. The poisoned-marker write on failure is
+            // blocking std file work too. Both run inside `spawn_blocking`.
+            let preflight_db = db_dir.join(&options.filename);
+            let preflight_dirty = dirty_path.clone();
+            let preflight_adopt = adopt_existing;
+            let preflight_options = options.clone();
+            let preflight_result = task::spawn_blocking(move || {
+                let result = (|| {
+                    let preflight = Connection::open_with_flags(
+                        &preflight_db,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                            | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+                    )?;
+                    if preflight_adopt {
+                        if metadata_table_exists(&preflight)? {
+                            return Err(ExternalError::AdoptionNotAllowed(
+                                "external metadata already exists".to_string(),
+                            ));
+                        }
+                        let quick_check: String =
+                            preflight.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+                        if quick_check != "ok" {
+                            return Err(ExternalError::AdoptionNotAllowed(format!(
+                                "SQLite quick_check returned {quick_check}"
+                            )));
+                        }
+                    } else {
+                        require_metadata_table(&preflight)?;
+                        let state = load_state::<C>(&preflight)?;
+                        validate_configuration(&state, &preflight_options, O::RECEIPT_CODEC)?;
+                        validate_receipts::<C, O>(&preflight, &state)?;
                     }
-                    let quick_check: String =
-                        preflight.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-                    if quick_check != "ok" {
-                        return Err(ExternalError::AdoptionNotAllowed(format!(
-                            "SQLite quick_check returned {quick_check}"
-                        )));
+                    Ok::<(), ExternalError>(())
+                })();
+                if let Err(err) = result {
+                    if requires_projection_rebuild(&err) {
+                        let _ = write_dirty_marker(&preflight_dirty, DIRTY_POISONED);
                     }
-                } else {
-                    require_metadata_table(&preflight)?;
-                    let state = load_state::<C>(&preflight)?;
-                    validate_configuration(&state, &options, O::RECEIPT_CODEC)?;
-                    validate_receipts::<C, O>(&preflight, &state)?;
+                    return Err(err);
                 }
                 Ok::<(), ExternalError>(())
-            })();
+            })
+            .await?;
             if let Err(err) = preflight_result {
                 if requires_projection_rebuild(&err) {
-                    write_dirty_marker(&dirty_path, DIRTY_POISONED)?;
                     init_lock.disarm();
                 }
                 return Err(err);
@@ -1116,22 +1142,32 @@ where
         )
         .await
         .map_err(|err| ExternalError::Setup(err.to_string()))?;
-        let actual_sync: i64 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
-        if actual_sync != options.durability.expected_pragma_value() {
-            return Err(ExternalError::ConfigurationMismatch(format!(
-                "requested synchronous={:?}, SQLite reported {actual_sync}",
-                options.durability
-            )));
-        }
 
-        if db_existed && !adopt_existing {
-            require_metadata_table(&conn)?;
-        } else {
-            create_metadata_tables(&conn, &options, O::RECEIPT_CODEC)?;
-        }
-        let state = load_state::<C>(&conn)?;
-        validate_configuration(&state, &options, O::RECEIPT_CODEC)?;
-        validate_receipts::<C, O>(&conn, &state)?;
+        // The pragma check, metadata table setup and state validation are blocking rusqlite calls
+        // on the fresh connection. They run inside `spawn_blocking`, which takes the connection
+        // in and hands it back for the writer thread.
+        let setup_options = options.clone();
+        let (conn, state) = task::spawn_blocking(move || {
+            let actual_sync: i64 =
+                conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+            if actual_sync != setup_options.durability.expected_pragma_value() {
+                return Err(ExternalError::ConfigurationMismatch(format!(
+                    "requested synchronous={:?}, SQLite reported {actual_sync}",
+                    setup_options.durability
+                )));
+            }
+
+            if db_existed && !adopt_existing {
+                require_metadata_table(&conn)?;
+            } else {
+                create_metadata_tables(&conn, &setup_options, O::RECEIPT_CODEC)?;
+            }
+            let state = load_state::<C>(&conn)?;
+            validate_configuration(&state, &setup_options, O::RECEIPT_CODEC)?;
+            validate_receipts::<C, O>(&conn, &state)?;
+            Ok::<_, ExternalError>((conn, state))
+        })
+        .await??;
 
         let conns = connect_read_conns_once(
             &db_dir_text,

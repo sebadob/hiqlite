@@ -10,9 +10,8 @@ use crate::store::state_machine::sqlite::state_machine::{
 use crate::store::state_machine::sqlite::transaction_env::{
     TransactionEnv, TransactionParamContext,
 };
-use crate::{AppliedMigration, Error, NodeId, Param};
+use crate::{AppliedMigration, Error, Param};
 use flume::RecvError;
-use jiff::{SignedDuration, Timestamp};
 use openraft::type_config::alias::{LogIdOf, StoredMembershipOf};
 use rusqlite::backup::Progress;
 use rusqlite::fallible_iterator::FallibleIterator;
@@ -40,13 +39,26 @@ pub enum WriterRequest {
     SnapshotApply((String, oneshot::Sender<Result<(), Error>>)),
     MetadataRead(oneshot::Sender<StateMachineData>),
     MetadataMembership(MetaMembershipRequest),
-    Backup(BackupRequest),
+    /// Advances the writer's acknowledged apply position for an entry that has no database
+    /// effect of its own, such as a backup trigger.
+    Applied(AppliedRequest),
+    /// Checks the freelist and reclaims free pages when they exceed the threshold. Sent by the
+    /// state machine at the end of each apply batch - the natural "end of a write chunk" - so
+    /// vacuuming happens automatically as a consequence of write activity, with no timer or
+    /// cron. Reclaims all free pages in one pass; capping the page count would let the freelist
+    /// grow unboundedly under high write traffic.
+    VacuumCheck,
     /// Answers with the writer's current `StateMachineData` after its queue drains: the
     /// acknowledged apply position, which is the only safe boundary for a snapshot build.
     Shutdown(oneshot::Sender<Result<(), Error>>),
     #[allow(clippy::upper_case_acronyms)]
     RTT(RTTRequest),
 }
+
+/// Free pages (at 4KB each) above which an incremental vacuum runs. 4096 pages = 16MB. Below
+/// this the freelist is small enough to ignore; above it the file is holding meaningful dead
+/// space that should be reclaimed.
+const VACUUM_FREELIST_THRESHOLD: i64 = 4096;
 
 #[derive(Debug)]
 pub enum Query {
@@ -123,14 +135,9 @@ pub struct MetaMembershipRequest {
 }
 
 #[derive(Debug)]
-pub struct BackupRequest {
-    pub node_id: NodeId,
-    pub target_folder: String,
-    pub ts: i64,
-    #[cfg(feature = "s3")]
-    pub s3_config: Option<std::sync::Arc<crate::s3::S3Config>>,
+pub struct AppliedRequest {
     pub last_applied_log_id: Option<LogIdOf<TypeConfigSqlite>>,
-    pub ack: oneshot::Sender<Result<(), Error>>,
+    pub ack: oneshot::Sender<()>,
 }
 
 #[derive(Debug)]
@@ -143,27 +150,25 @@ pub struct RTTRequest {
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_writer(
     mut conn: rusqlite::Connection,
-    this_node: NodeId,
+    prepared_statement_cache_capacity: usize,
     path_lock_file: String,
     log_statements: bool,
     do_reset_metadata: bool,
-    #[cfg(feature = "backup")] local_backup_keep_for: Duration,
-    #[cfg(feature = "backup")] backup_file_prefix: String,
-    #[cfg(feature = "backup")] backup_status: std::sync::Arc<crate::backup::BackupStatus>,
     lock_file: std::fs::File,
 ) -> flume::Sender<WriterRequest> {
     let (tx, rx) = flume::bounded::<WriterRequest>(1);
-
-    let rt = runtime::Handle::current();
 
     thread::spawn(move || {
         let _ = ThreadPriority::Max.set_for_current();
 
         let mut sm_data = StateMachineData::default();
-        let mut ts_last_backup = None;
         let mut shutdown_ack = None;
 
-        // TODO should we maybe save a backup task handle in case of shutdown overlap?
+        // Convert an existing database to incremental auto-vacuum mode. Setting the pragma
+        // alone does not change an existing file - only a full VACUUM makes it take effect.
+        if let Err(err) = convert_to_incremental_vacuum(&conn) {
+            error!("Cannot convert database to incremental auto-vacuum: {err}");
+        }
 
         if do_reset_metadata && let Err(err) = conn.execute("DROP TABLE IF EXISTS _metadata", ()) {
             error!(
@@ -654,118 +659,19 @@ CREATE TABLE IF NOT EXISTS _metadata
                         .expect("membership ack listener to always exist");
                 }
 
-                WriterRequest::Backup(req) => {
+                WriterRequest::Applied(req) => {
                     sm_data.last_applied_log_id = req.last_applied_log_id;
+                    req.ack
+                        .send(())
+                        .expect("applied ack listener to always exist");
+                }
 
-                    // TODO include a TS in the req to skip backups if they are replayed after
-                    // a restart
-                    let now = Timestamp::now();
-                    if let Some(ts) = ts_last_backup
-                        && now
-                            .saturating_sub(SignedDuration::from_secs(60))
-                            .is_ok_and(|cutoff| ts > cutoff)
-                    {
-                        info!(
-                            "Received duplicate backup request within the last 60 seconds - ignoring it"
-                        );
-                        req.ack.send(Ok(()));
-                        continue;
-                    }
-
-                    info!("VACUUMing the database");
-                    let start = Instant::now();
-                    match conn.execute("VACUUM", ()) {
-                        Ok(_) => {
-                            info!("VACUUM finished after {} ms", start.elapsed().as_millis());
-                        }
-                        Err(err) => error!("Error during VACUUM: {}", err),
-                    }
-
-                    // only the current leader should push the backup, every other node watches
-                    // the bucket for it once its own local backup is done
-                    #[cfg(feature = "s3")]
-                    let (s3_config, s3_watch) = if this_node == req.node_id {
-                        (req.s3_config, None)
-                    } else {
-                        (None, req.s3_config)
-                    };
-
-                    if let Err(err) = create_backup(
-                        &conn,
-                        req.node_id,
-                        req.ts,
-                        &req.target_folder,
-                        #[cfg(feature = "backup")]
-                        &backup_file_prefix,
-                        #[cfg(feature = "s3")]
-                        s3_config,
-                        #[cfg(feature = "s3")]
-                        &backup_status,
-                        #[cfg(feature = "s3")]
-                        &rt,
-                    ) {
-                        error!("Error creating backup: {:?}", err);
-                        #[cfg(feature = "backup")]
-                        backup_status.backup_failed(
-                            &crate::backup::backup_file_name(
-                                &backup_file_prefix,
-                                req.node_id,
-                                req.ts,
-                            ),
-                            &err,
-                        );
-                        req.ack.send(Err(err));
-                        continue;
-                    }
-                    #[cfg(feature = "backup")]
-                    backup_status.backup_ok(&crate::backup::backup_file_name(
-                        &backup_file_prefix,
-                        req.node_id,
-                        req.ts,
-                    ));
-
-                    // A backup entry that is replayed after a restart is older than the watch
-                    // window, and its object may be gone by retention, so it is not watched.
-                    #[cfg(feature = "s3")]
-                    if let Some(s3) = s3_watch
-                        && now.as_second() - req.ts
-                            < i64::try_from(crate::backup::S3_CONFIRM_TIMEOUT.as_secs())
-                                .unwrap_or(i64::MAX)
-                    {
-                        rt.spawn(crate::backup::await_s3_backup(
-                            s3,
-                            backup_status.clone(),
-                            crate::backup::backup_file_name(
-                                &backup_file_prefix,
-                                req.node_id,
-                                req.ts,
-                            ),
-                            req.ts,
-                        ));
-                    }
-
-                    #[cfg(feature = "backup")]
-                    {
-                        let prefix = backup_file_prefix.clone();
-                        rt.spawn(async move {
-                            if let Err(err) = crate::backup::backup_local_cleanup(
-                                req.target_folder,
-                                local_backup_keep_for,
-                                &prefix,
-                            )
-                            .await
-                            {
-                                error!("Error during local backup cleanup: {:?}", err);
-                            }
-                        });
-                    }
-
-                    if let Err(err) = conn.execute("PRAGMA optimize", []) {
-                        error!("Error during 'PRAGMA optimize': {}", err);
-                    }
-
-                    ts_last_backup = Some(now);
-                    req.ack.send(Ok(()));
+                WriterRequest::VacuumCheck => {
+                    // End of a write chunk: reclaim free pages when they exceed the threshold.
+                    // `freelist_count` is a cheap header read. The incremental vacuum reclaims
+                    // all free pages in one pass - capping the page count would let the freelist
+                    // grow unboundedly under high write traffic.
+                    reclaim_free_pages(&conn);
                 }
 
                 WriterRequest::RTT(req) => {
@@ -909,79 +815,48 @@ fn vacuum_publish(
 #[cfg(feature = "s3")]
 const S3_MAX_RETRIES: u64 = 10;
 
-#[allow(clippy::too_many_arguments)]
-fn create_backup(
-    conn: &rusqlite::Connection,
-    node_id: NodeId,
-    ts: i64,
-    target_folder: &str,
-    #[cfg(feature = "backup")] file_prefix: &str,
-    #[cfg(feature = "s3")] s3_config: Option<std::sync::Arc<crate::s3::S3Config>>,
-    #[cfg(feature = "s3")] backup_status: &std::sync::Arc<crate::backup::BackupStatus>,
-    #[cfg(feature = "s3")] rt: &runtime::Handle,
-) -> Result<(), Error> {
-    // - build target db file name with node id and timestamp
-    // - vacuum into target file
-    // - connect to vacuumed db and reset metadata
-    // - if we have an s3 target, encrypt and push it
-
-    // A backup file is always `{prefix}_{node_id}_{ts}.sqlite`. The prefix comes from the config;
-    // without the `backup` feature nothing lists, cleans up, or restores these files, so the
-    // default shape is all that is left.
-    #[cfg(feature = "backup")]
-    let file = crate::backup::backup_file_name(file_prefix, node_id, ts);
-    #[cfg(not(feature = "backup"))]
-    let file = format!("backup_node_{node_id}_{ts}.sqlite");
-    let path_full = format!("{target_folder}/{file}");
-    info!("Creating database backup into {path_full}");
-
-    // A backup becomes visible only after its old Raft metadata has been cleared. The backup is
-    // published into its own fresh file and never touches the snapshots folder, so it needs no
-    // lock against snapshot builds.
-    vacuum_publish(conn, Path::new(&path_full), |staged| {
-        let backup = rusqlite::Connection::open(staged)?;
-        persist_metadata(&backup, &StateMachineData::default())?;
-        backup.close().map_err(|(_, err)| err)?;
-        Ok(())
-    })?;
-
-    info!("Database backup finished");
-
-    #[cfg(feature = "s3")]
-    if let Some(s3) = s3_config {
-        let backup_status = backup_status.clone();
-        rt.spawn(async move {
-            info!("Background task for database encryption and S3 backup task has been started");
-
-            // The backup was already acked; retry the upload so a failure is not just a log line.
-            let mut attempt = 0;
-            loop {
-                attempt += 1;
-                match s3.push(&path_full, &file).await {
-                    Ok(()) => {
-                        info!("Push backup to S3 has been finished");
-                        backup_status.s3_confirmed(&file, ts).await;
-                        break;
-                    }
-                    Err(err) if attempt < S3_MAX_RETRIES => {
-                        error!(
-                            "Error pushing Backup to S3 (attempt {attempt}/{S3_MAX_RETRIES}): {err} - retrying"
-                        );
-                        time::sleep(Duration::from_secs(5 * attempt)).await;
-                    }
-                    Err(err) => {
-                        error!(
-                            "Error pushing Backup to S3 after {attempt} attempts: {err} - \
-                            the backup exists locally but not offsite"
-                        );
-                        backup_status.s3_failed(&file, &err.to_string());
-                        break;
-                    }
-                }
-            }
-        });
+fn reclaim_free_pages(conn: &rusqlite::Connection) {
+    let free = match conn.query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0)) {
+        Ok(free) => free,
+        Err(err) => {
+            warn!("Error reading freelist_count: {err}");
+            return;
+        }
+    };
+    if free <= VACUUM_FREELIST_THRESHOLD {
+        return;
     }
 
+    // Reclaim ALL free pages. Capping the page count per call would let the freelist grow
+    // unboundedly under high write traffic, where new free pages arrive faster than a fixed
+    // budget can reclaim them. Without the argument, SQLite moves every free page to the
+    // beginning of the file in one pass.
+    let result = (|| -> Result<(), rusqlite::Error> {
+        let mut stmt = conn.prepare("PRAGMA incremental_vacuum")?;
+        let mut rows = stmt.query([])?;
+        while rows.next()?.is_some() {}
+        Ok(())
+    })();
+    if let Err(err) = result {
+        warn!("Error during incremental vacuum: {err}");
+    }
+}
+
+/// Converts an existing database file to incremental auto-vacuum mode. Setting the pragma
+/// alone does not change an existing file - only a full `VACUUM` makes it take effect. The
+/// writer opens first and owns the file, so this runs on the writer thread at startup.
+fn convert_to_incremental_vacuum(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
+    conn.pragma_update(None, "page_size", 4096)?;
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    let page_size: i64 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    let auto_vacuum: i64 = conn.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+    if page_size == 4096 && auto_vacuum == 2 {
+        return Ok(());
+    }
+    info!("VACUUMing the database to convert to incremental auto-vacuum");
+    let start = Instant::now();
+    conn.execute("VACUUM", ())?;
+    info!("VACUUM finished after {} ms", start.elapsed().as_millis());
     Ok(())
 }
 

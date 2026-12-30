@@ -47,8 +47,10 @@ second cluster that is not a member of the first.
 client.backup().await?;
 ```
 
-`Client::backup` starts the backup in the background and returns; it is not finished when the call
-returns. `POST /backup` on the API port does the same on a node.
+`Client::backup` runs the backup on a background task and waits for the local backup result of the
+node that handles the request. The local cleanup and optional S3 push continue independently in the
+background.
+`POST /backup` on the API port does the same on a node.
 
 ## Backup status
 

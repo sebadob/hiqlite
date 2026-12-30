@@ -188,7 +188,7 @@ impl NodeConfig {
             t_bool(&mut map, t_name, "log_slow_queries", "HQL_LOG_SLOW_QUERIES")?.unwrap_or(true);
 
         let wal_sync = if let Some(v) = t_str(&mut map, t_name, "log_sync", "HQL_LOG_SYNC")? {
-            let Ok(sync) = LogSync::try_from(v.as_str()) else {
+            let Ok(sync) = v.parse::<LogSync>() else {
                 return Err(Error::config(err_t("log_sync", t_name, "LogSync")));
             };
             sync

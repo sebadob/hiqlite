@@ -282,7 +282,7 @@ async fn backup_info(state: &AppStateExt) -> Result<crate::backup::BackupInfo, E
     Ok(crate::backup::BackupInfo {
         node_id: state.id,
         local: crate::backup::local_backups(&state.backups_dir, &state.backup_file_prefix).await?,
-        status: state.raft_db.backup_status.get(),
+        status: state.raft_db.backup_status.get().await,
     })
 }
 
@@ -338,11 +338,21 @@ pub async fn post_create_backup(state: AppStateExt, headers: HeaderMap) -> Resul
 
         let now = Timestamp::now().as_second();
         if leader == state.id {
-            state
+            let _guard = state.raft_db.backup_status.lock_backup().await;
+            let waiter = state.raft_db.backup_status.register_waiter(state.id, now);
+            let resp = state
                 .raft_db
                 .raft
                 .client_write(QueryWrite::Backup((state.id, now)))
                 .await?;
+            let resp: crate::Response = resp.data;
+            let crate::Response::Backup(res) = resp else {
+                unreachable!()
+            };
+            match res {
+                Ok(()) => waiter.wait().await?,
+                Err(err) => return Err(err),
+            }
         } else {
             let (ack, rx) = tokio::sync::oneshot::channel();
             state
@@ -1052,6 +1062,8 @@ async fn handle_socket_concurrent(
 
                 #[cfg(feature = "backup")]
                 ApiStreamRequestPayload::Backup((node_id, ts)) => {
+                    let _guard = state.raft_db.backup_status.lock_backup().await;
+                    let waiter = state.raft_db.backup_status.register_waiter(node_id, ts);
                     match state
                         .raft_db
                         .raft
@@ -1062,6 +1074,10 @@ async fn handle_socket_concurrent(
                             let resp: crate::Response = resp.data;
                             let crate::Response::Backup(res) = resp else {
                                 unreachable!()
+                            };
+                            let res = match res {
+                                Ok(()) => waiter.wait().await,
+                                Err(err) => Err(err),
                             };
                             ApiStreamResponse {
                                 request_id,

@@ -150,14 +150,14 @@ pub struct StateMachineData {
 #[derive(Debug, Clone)]
 pub struct StateMachineSqlite {
     // pub data: StateMachineData,
-    this_node: NodeId,
+    pub(crate) this_node: NodeId,
     path_snapshots: String,
     #[cfg(feature = "backup")]
     path_backups: String,
     path_lock_file: String,
 
     #[cfg(feature = "s3")]
-    s3_config: Option<Arc<crate::s3::S3Config>>,
+    pub(crate) s3_config: Option<Arc<crate::s3::S3Config>>,
 
     /// The handle into the WAL log store that lets snapshot builds fetch a missing log window.
     log_reader: LogStoreReader<TypeConfigSqlite, DtoEntryCodec<TypeConfigSqlite>>,
@@ -176,6 +176,16 @@ pub struct StateMachineSqlite {
     pub(crate) write_tx: flume::Sender<WriterRequest>,
     #[cfg(feature = "backup")]
     pub(crate) backup_status: Arc<crate::backup::BackupStatus>,
+    /// The file name prefix of every backup this node writes: `{prefix}_{node_id}_{ts}.sqlite`.
+    #[cfg(feature = "backup")]
+    pub(crate) backup_file_prefix: String,
+    /// How long local backups stay on disk before the cleanup reaps them.
+    #[cfg(feature = "backup")]
+    pub(crate) local_backup_keep_for: Duration,
+    /// Dedup window for backup triggers, so replayed or concurrent triggers inside 60 seconds
+    /// never create multiple backups back-to-back. Shared with the background backup task.
+    #[cfg(feature = "backup")]
+    pub(crate) backup_dedup: crate::store::state_machine::sqlite::backup::BackupDedup,
 }
 
 impl StateMachineSqlite {
@@ -232,16 +242,10 @@ impl StateMachineSqlite {
         }
         let write_tx = writer::spawn_writer(
             conn,
-            this_node,
+            prepared_statement_cache_capacity,
             path_lock_file.clone(),
             log_statements,
             do_reset_metadata,
-            #[cfg(feature = "backup")]
-            local_backup_keep_for,
-            #[cfg(feature = "backup")]
-            backup_file_prefix.to_string(),
-            #[cfg(feature = "backup")]
-            backup_status.clone(),
             lock_file,
         );
 
@@ -276,6 +280,12 @@ impl StateMachineSqlite {
             write_tx,
             #[cfg(feature = "backup")]
             backup_status,
+            #[cfg(feature = "backup")]
+            backup_file_prefix: backup_file_prefix.to_string(),
+            #[cfg(feature = "backup")]
+            local_backup_keep_for,
+            #[cfg(feature = "backup")]
+            backup_dedup: crate::store::state_machine::sqlite::backup::BackupDedup::default(),
         };
 
         if !db_exists && let Some(snapshot) = slf.read_current_snapshot().await? {
@@ -394,19 +404,22 @@ impl StateMachineSqlite {
     /// file existence, which also survives a crash. If the file is both present and held, another
     /// process is still using this state machine, so we refuse to start on top of it instead of
     /// silently deleting and rebuilding the DB.
-    // openraft declares this trait method `async`, so the impl has to keep `async`; the lock file
-    // check is pure std file work and has nothing to await.
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn check_set_lock_file(
         path_lock_file: &str,
         path_db: &str,
         db_exists: &mut bool,
     ) -> std::fs::File {
         // The lock file doubles as a crash marker: we remove it on graceful shutdown, so its mere
-        // presence means the previous run did not shut down cleanly.
-        let existed = std::fs::metadata(path_lock_file).is_ok();
-
-        let file = Self::try_lock_file(path_lock_file).unwrap_or_else(|err| panic!("{err}"));
+        // presence means the previous run did not shut down cleanly. The metadata check and the
+        // advisory lock are blocking std file work, so they run inside `spawn_blocking`.
+        let path_lock = path_lock_file.to_string();
+        let (existed, file) = task::spawn_blocking(move || {
+            let existed = std::fs::metadata(&path_lock).is_ok();
+            let file = Self::try_lock_file(&path_lock).unwrap_or_else(|err| panic!("{err}"));
+            (existed, file)
+        })
+        .await
+        .expect("lock file check task panicked");
 
         if existed {
             #[cfg(feature = "auto-heal")]
@@ -618,9 +631,11 @@ impl StateMachineSqlite {
         conn.busy_timeout(Duration::from_secs(30))?;
 
         if !read_only {
-            conn.pragma_update(None, "journal_mode", "WAL")?;
+            // These pragmas only set the desired layout. An existing file takes them on with the
+            // writer's VACUUM, never from this shared connection helper.
             conn.pragma_update(None, "page_size", 4096)?;
             conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+            conn.pragma_update(None, "journal_mode", "WAL")?;
             // `PRAGMA optimize` writes ANALYZE stats into the database file.
             conn.pragma_update(None, "optimize", "0x10002")?;
         }
@@ -659,6 +674,31 @@ impl StateMachineSqlite {
         }
 
         conn.set_prepared_statement_cache_capacity(prepared_statement_cache_capacity);
+
+        #[cfg(debug_assertions)]
+        if !read_only {
+            let journal_mode: String =
+                conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+            debug_assert!(
+                journal_mode.eq_ignore_ascii_case("wal"),
+                "writer journal_mode is {journal_mode:?}, expected WAL"
+            );
+            let busy_timeout: i64 =
+                conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+            debug_assert_eq!(busy_timeout, 30_000, "writer busy_timeout");
+            let synchronous: i64 =
+                conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+            debug_assert_eq!(synchronous, 0, "writer synchronous");
+            let journal_size_limit: i64 =
+                conn.pragma_query_value(None, "journal_size_limit", |row| row.get(0))?;
+            debug_assert_eq!(journal_size_limit, 16_384, "writer journal_size_limit");
+            let wal_autocheckpoint: i64 =
+                conn.pragma_query_value(None, "wal_autocheckpoint", |row| row.get(0))?;
+            debug_assert_eq!(wal_autocheckpoint, 4_000, "writer wal_autocheckpoint");
+            let foreign_keys: i64 =
+                conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+            debug_assert_eq!(foreign_keys, 1, "writer foreign_keys");
+        }
 
         Ok(())
     }
@@ -707,19 +747,17 @@ impl StateMachineSqlite {
 
         validate_db_backup_snapshot(src.clone()).await?;
 
+        // Publishing, superseding and sweeping must not overlap a snapshot build or another install:
+        // the in-memory folder lock serializes all of them. Hold it across the restore too, so no
+        // backup build can sample the old writer state and publish a snapshot while this install
+        // replaces the database, then survive cleanup under an active lease.
+        let folder_lock = self.snapshot_lock.clone();
+        let _folder = folder_lock.write().await;
+
         // Restore from the received file before publishing it. If the restore fails, no new
         // snapshot exists under a valid ID, so a restart cannot select a snapshot this node's
         // database was never restored from. Publishing first would leave exactly that behind.
         self.update_state_machine_(src.clone()).await?;
-
-        // Publishing, superseding and sweeping must not overlap a snapshot build or another install:
-        // the in-memory folder lock serializes all of them, and this install holds it across the
-        // rename and the cleanup so no build can publish beside a file being moved into place. The
-        // restore above runs before the lock on purpose - it is the long part, and a node installs
-        // snapshots while it is inactive, so waiting for the lock here is safe. A build that already
-        // holds the lock simply delays this publish until its rebuild ends; neither side waits on the
-        // other for anything the lock does not cover, so the wait always ends.
-        let _folder = self.snapshot_lock.write().await;
 
         atomic_file_switch(src, &dest).await?;
 
@@ -869,7 +907,9 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
             .send_async(WriterRequest::MetadataRead(ack))
             .await
             .map_err(|err| io::Error::other(format!("sql writer channel closed: {err}")))?;
-        let data = rx.await.expect("To always get Metadata from DB");
+        let data = rx
+            .await
+            .map_err(|err| io::Error::other(format!("metadata reply dropped: {err}")))?;
 
         debug!("applied_state: {:?}", data);
 
@@ -969,23 +1009,18 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
                     #[cfg(feature = "backup")]
                     {
                         let (ack, rx) = oneshot::channel();
-                        let req = WriterRequest::Backup(writer::BackupRequest {
-                            node_id,
-                            target_folder: self.path_backups.clone(),
-                            ts,
-                            #[cfg(feature = "s3")]
-                            s3_config: self.s3_config.clone(),
+                        let req = WriterRequest::Applied(writer::AppliedRequest {
                             last_applied_log_id,
                             ack,
                         });
-
                         self.write_tx
                             .send_async(req)
                             .await
                             .expect("sql writer to always be listening");
-
-                        let result = rx.await.expect("to always get a response from sql writer");
-                        Response::Backup(result)
+                        rx.await
+                            .expect("to always get an applied response from sql writer");
+                        let res = self.trigger_backup(node_id, ts).await;
+                        Response::Backup(res)
                     }
                     #[cfg(not(feature = "backup"))]
                     unreachable!("Backup requires the `backup` feature")
@@ -1050,6 +1085,10 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
                 responder.send(resp);
             }
         }
+
+        // End of a write chunk: all entries in this apply batch are committed. Ask the writer
+        // to reclaim free pages if the freelist has grown past the threshold.
+        let _ = self.write_tx.send_async(WriterRequest::VacuumCheck).await;
 
         Ok(())
     }

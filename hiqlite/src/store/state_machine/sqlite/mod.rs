@@ -2,6 +2,8 @@ use crate::Node;
 use crate::Response;
 use crate::store::state_machine::sqlite::state_machine::QueryWrite;
 
+#[cfg(feature = "backup")]
+pub mod backup;
 pub mod param;
 pub mod snapshot_builder;
 pub mod state_machine;
