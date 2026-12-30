@@ -158,6 +158,24 @@ answered after the node has restored its state from the snapshot, within ten tim
 the leader logs an error, opens a new connection and sends the snapshot again. The receiving node
 never lets such a retry write into a snapshot file it is still installing.
 
+### Bugfix
+
+#### Out-of-Order `$N` Parameters Bind by Name
+
+SQLite treats `$1`, `$2` and so on as named parameters and assigns each a position by order of
+first appearance in the SQL text, not by the number in the name. Binding was positional, so
+values were silently swapped when `$N` parameters appeared out of numerical order.
+
+```rust
+// Before: values silently swapped — `a` got 42, `b` got "value-for-a".
+// Now:   `a` = "value-for-a", `b` = 42, matching `$1` and `$2` by name.
+client.execute("UPDATE t SET b = $2, a = $1", params!("value-for-a", 42)).await?
+```
+
+`?N` parameters are positional in SQLite and were never affected. Anonymous `?` and named
+`:foo` parameters bind positionally as before. The common case of in-order `$1, $2` and so on
+takes the same fast path as before with no extra allocations.
+
 ## v0.17.0
 
 `openraft` was updated from 0.9 to 0.10 which made quite a few optimizations possible.

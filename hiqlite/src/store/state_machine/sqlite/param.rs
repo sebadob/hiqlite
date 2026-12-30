@@ -75,6 +75,157 @@ impl ToSql for Param {
     }
 }
 
+/// Binds parameters to a statement, correctly handling out-of-order `$N` parameters.
+///
+/// SQLite treats `$1`, `$2`, … as *named* parameters and assigns each distinct name a position
+/// by order of first appearance in the statement, not by the number in the name. Binding
+/// positionally therefore swaps values when `$N` parameters appear out of numerical order
+/// (e.g. `UPDATE t SET b = $2, a = $1`). This function binds `params[i]` to the position where
+/// `$N` (with N = i+1) actually appears.
+///
+/// `?N` parameters are positional in SQLite (position N is assigned directly) and anonymous `?`
+/// / named `:foo` parameters bind positionally, so none of those are affected.
+///
+/// The common case — `$1`, `$2`, … in numerical order — is a single pass: each position's name
+/// is checked and the parameter bound in the same iteration, with zero allocations. Only when
+/// an out-of-order `$N` is actually detected does the function fall back to the remapping path,
+/// which rebinds every parameter to its correct position (SQLite overwrites prior bindings on
+/// rebind).
+#[inline]
+pub(crate) fn bind_params<T: ToSql>(
+    stmt: &mut rusqlite::Statement,
+    params: &[T],
+) -> Result<(), rusqlite::Error> {
+    // Single pass: check each position's name and bind in the same iteration.
+    // On the first out-of-order `$N`, fall back to the remapping path, which
+    // rebinds every parameter — overwriting any positional bindings already made.
+    //
+    // `parameter_name` returns `None` for out-of-bounds positions, so a param
+    // count mismatch needs no special case here: extra params fall through to
+    // `raw_bind_parameter`, which fails with `SQLITE_RANGE`. Callers run
+    // `check_stmt_params_count` in debug builds for a loud early warning.
+    for (i, param) in params.iter().enumerate() {
+        let pos = i + 1;
+        if let Some(name) = stmt.parameter_name(pos)
+            && let Some(n) = parse_dollar_param(name)
+            && n != pos
+        {
+            return bind_params_remapped(stmt, params);
+        }
+        stmt.raw_bind_parameter(pos, param)?;
+    }
+
+    Ok(())
+}
+
+/// Slow path for `bind_params`: builds the position remapping and binds every parameter to its
+/// correct position. Called only when an out-of-order `$N` was detected during the single-pass
+/// loop above. Any positional bindings already made are overwritten by the rebind.
+fn bind_params_remapped<T: ToSql>(
+    stmt: &mut rusqlite::Statement,
+    params: &[T],
+) -> Result<(), rusqlite::Error> {
+    let positions = build_bind_positions(stmt, params.len());
+    for (i, param) in params.iter().enumerate() {
+        stmt.raw_bind_parameter(positions[i], param)?;
+    }
+    Ok(())
+}
+
+/// Builds the position remapping vector without checking whether remapping is needed.
+/// Callers must have already determined that an out-of-order `$N` exists.
+#[inline]
+fn build_bind_positions(stmt: &rusqlite::Statement, param_count: usize) -> Vec<usize> {
+    let stmt_count = stmt.parameter_count();
+    let mut pos = vec![0usize; param_count];
+    let mut pos_next = 1usize;
+
+    for p in 1..=stmt_count {
+        if let Some(name) = stmt.parameter_name(p)
+            && let Some(n) = parse_dollar_param(name)
+        {
+            // `parse_dollar_param` returns `None` for `$0`, so n >= 1 is guaranteed.
+            // The `n <= param_count` bounds check stays: `$99` with 3 params provided
+            // must not write out of bounds.
+            if n <= param_count {
+                pos[n - 1] = p;
+            }
+        } else {
+            // `?N`, `:foo`, `@bar`, `$name`, or anonymous `?` — claim the next unassigned slot.
+            while pos_next <= param_count && pos[pos_next - 1] != 0 {
+                pos_next += 1;
+            }
+            if pos_next <= param_count {
+                pos[pos_next - 1] = p;
+                pos_next += 1;
+            }
+        }
+    }
+
+    for (i, slot) in pos.iter_mut().enumerate() {
+        if *slot == 0 {
+            *slot = i + 1;
+        }
+    }
+
+    pos
+}
+
+/// Computes the SQLite bind position (1-based) for each parameter index.
+///
+/// Returns `None` when every `$N` parameter sits at the position matching its number — the
+/// common case, where positional binding is correct. The detection scan is allocation-free:
+/// `parameter_name` returns a `&str` borrowed from SQLite. Only when an out-of-order `$N` is
+/// found does the function allocate and build the remapping vector.
+///
+/// `?N` parameters are positional in SQLite and need no remapping. Anonymous `?` and named
+/// parameters (`:foo`, `@bar`, `$name`) are assigned positionally among the remaining unclaimed
+/// slots.
+#[inline]
+pub(crate) fn param_bind_positions(
+    stmt: &rusqlite::Statement,
+    param_count: usize,
+) -> Option<Vec<usize>> {
+    let stmt_count = stmt.parameter_count();
+
+    // Detection scan: allocation-free, breaks on the first out-of-order `$N`.
+    let mut needs_remapping = false;
+    for p in 1..=stmt_count {
+        if let Some(name) = stmt.parameter_name(p)
+            && let Some(n) = parse_dollar_param(name)
+            && n != p
+        {
+            needs_remapping = true;
+            break;
+        }
+    }
+
+    if !needs_remapping {
+        return None;
+    }
+
+    Some(build_bind_positions(stmt, param_count))
+}
+
+/// Parses a `$N` parameter name like `$1` or `$42` and returns the number N.
+/// Returns `None` for `?N` (positional in SQLite), anonymous `?`, named parameters like
+/// `:foo` or `$name`, and `$0`.
+#[inline]
+fn parse_dollar_param(name: &str) -> Option<usize> {
+    let bytes = name.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'$' {
+        return None;
+    }
+    let mut num: usize = 0;
+    for &b in &bytes[1..] {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        num = num.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+    }
+    if num == 0 { None } else { Some(num) }
+}
+
 impl From<rusqlite::types::Null> for Param {
     #[inline]
     fn from(_: rusqlite::types::Null) -> Param {
@@ -336,5 +487,162 @@ mod tests {
         let v = ValueOwned::Text(s);
         let url_back = Url::try_from(v).unwrap();
         assert_eq!(url, url_back);
+    }
+
+    /// SQLite assigns positions to `$N` parameters by order of first appearance in the SQL
+    /// text, not by the number N. Binding positionally therefore swaps values when `$N`
+    /// parameters appear out of numerical order. This test pins the correct behavior:
+    /// `params[i]` must always bind to `$N` where N = i+1, regardless of appearance order.
+    #[test]
+    fn out_of_order_numbered_params_bind_by_name() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE t (a TEXT, b INTEGER)", [])
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES ('original', 0)", [])
+            .unwrap();
+
+        // $2 appears before $1: SQLite assigns position 1 to $2, position 2 to $1.
+        let sql = "UPDATE t SET b = $2, a = $1";
+        let mut stmt = conn.prepare(sql).unwrap();
+
+        // Sanity check: confirm SQLite's position assignment matches the bug report.
+        assert_eq!(stmt.parameter_name(1), Some("$2"));
+        assert_eq!(stmt.parameter_name(2), Some("$1"));
+
+        let params = vec![Param::Text("value-for-a".to_string()), Param::Integer(42)];
+
+        bind_params(&mut stmt, &params).unwrap();
+        stmt.raw_execute().unwrap();
+
+        let (a, b): (String, i64) = conn
+            .query_row("SELECT a, b FROM t", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+
+        // $1 = params[0] = "value-for-a" must land in column a.
+        // $2 = params[1] = 42 must land in column b.
+        assert_eq!(a, "value-for-a", "a should receive the $1 value");
+        assert_eq!(b, 42, "b should receive the $2 value");
+    }
+
+    /// `?N` parameters are positional in SQLite (position N is assigned directly), so they are
+    /// not affected by the out-of-order bug. This test confirms they still bind correctly.
+    #[test]
+    fn question_mark_numbered_params_bind_positionally() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE t (a TEXT, b INTEGER)", [])
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES ('original', 0)", [])
+            .unwrap();
+
+        // ?N assigns position N directly, regardless of appearance order.
+        let sql = "UPDATE t SET b = ?2, a = ?1";
+        let mut stmt = conn.prepare(sql).unwrap();
+
+        assert_eq!(stmt.parameter_name(1), Some("?1"));
+        assert_eq!(stmt.parameter_name(2), Some("?2"));
+
+        let params = vec![Param::Text("value-for-a".to_string()), Param::Integer(42)];
+
+        bind_params(&mut stmt, &params).unwrap();
+        stmt.raw_execute().unwrap();
+
+        let (a, b): (String, i64) = conn
+            .query_row("SELECT a, b FROM t", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+
+        assert_eq!(a, "value-for-a");
+        assert_eq!(b, 42);
+    }
+
+    /// In-order `$1, $2, $3` must take the fast path and bind positionally, exactly as before.
+    #[test]
+    fn in_order_params_bind_positionally() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE t (a TEXT, b INTEGER, c TEXT)", [])
+            .unwrap();
+
+        let sql = "INSERT INTO t VALUES ($1, $2, $3)";
+        let mut stmt = conn.prepare(sql).unwrap();
+
+        let params = vec![
+            Param::Text("hello".to_string()),
+            Param::Integer(42),
+            Param::Text("world".to_string()),
+        ];
+
+        bind_params(&mut stmt, &params).unwrap();
+        stmt.raw_execute().unwrap();
+
+        let (a, b, c): (String, i64, String) = conn
+            .query_row("SELECT a, b, c FROM t", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+
+        assert_eq!(a, "hello");
+        assert_eq!(b, 42);
+        assert_eq!(c, "world");
+    }
+
+    /// Anonymous `?` parameters and named `:foo` parameters always bind positionally.
+    #[test]
+    fn anonymous_and_named_params_bind_positionally() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE t (a TEXT, b INTEGER)", [])
+            .unwrap();
+
+        // Anonymous ? params
+        let mut stmt = conn.prepare("INSERT INTO t VALUES (?, ?)").unwrap();
+        let params = vec![Param::Text("hello".to_string()), Param::Integer(42)];
+        bind_params(&mut stmt, &params).unwrap();
+        stmt.raw_execute().unwrap();
+
+        // Named :foo params
+        let mut stmt = conn
+            .prepare("INSERT INTO t VALUES (:first, :second)")
+            .unwrap();
+        let params = vec![Param::Text("world".to_string()), Param::Integer(99)];
+        bind_params(&mut stmt, &params).unwrap();
+        stmt.raw_execute().unwrap();
+
+        let rows: Vec<(String, i64)> = conn
+            .prepare("SELECT a, b FROM t ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+
+        assert_eq!(rows[0], ("hello".to_string(), 42));
+        assert_eq!(rows[1], ("world".to_string(), 99));
+    }
+
+    /// Out-of-order `$N` in a WHERE clause: the row must be found by the right id.
+    #[test]
+    fn out_of_order_params_in_where_clause() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE t (id TEXT PRIMARY KEY, val INTEGER)", [])
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES ('row-1', 100), ('row-2', 200)", [])
+            .unwrap();
+
+        // $2 appears before $1 in the WHERE clause.
+        // params[0] = "row-1" should bind to $1 (the id).
+        // params[1] = 200 should bind to $2 (the val).
+        let sql = "SELECT id FROM t WHERE val = $2 AND id = $1";
+        let mut stmt = conn.prepare(sql).unwrap();
+
+        let params = vec![Param::Text("row-2".to_string()), Param::Integer(200)];
+
+        bind_params(&mut stmt, &params).unwrap();
+
+        let mut rows = stmt.raw_query();
+        let row = rows.next().unwrap().unwrap();
+        let id: String = row.get(0).unwrap();
+        assert_eq!(id, "row-2", "should find the row where id=$1 and val=$2");
     }
 }

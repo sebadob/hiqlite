@@ -33,6 +33,7 @@
 use crate::dto::DtoEntryCodec;
 use crate::helpers::deserialize_serde;
 use crate::store::state_machine::sqlite::TypeConfigSqlite;
+use crate::store::state_machine::sqlite::param::param_bind_positions;
 use crate::store::state_machine::sqlite::state_machine::{
     self, Params, QueryWrite, StateMachineData, StateMachineSqlite,
 };
@@ -1338,7 +1339,8 @@ impl SQLiteSnapshotBuilder {
             .prepare_cached(sql)
             .map_err(|err| BuildError::Io(format!("replay preparing {sql}: {err}")))?;
 
-        for (idx, param) in params.into_iter().enumerate() {
+        let positions = param_bind_positions(&stmt, params.len());
+        for (i, param) in params.into_iter().enumerate() {
             let ctx = TransactionParamContext {
                 txn,
                 env: &mut TransactionEnv::default(),
@@ -1346,7 +1348,8 @@ impl SQLiteSnapshotBuilder {
             let value = param
                 .into_value_txn_ctx(ctx)
                 .map_err(|err| BuildError::Io(format!("replay binding param on {sql}: {err}")))?;
-            stmt.raw_bind_parameter(idx + 1, value)
+            let pos = positions.as_ref().map_or(i + 1, |p| p[i]);
+            stmt.raw_bind_parameter(pos, value)
                 .map_err(|err| BuildError::Io(format!("replay binding param on {sql}: {err}")))?;
         }
 
@@ -1372,7 +1375,8 @@ impl SQLiteSnapshotBuilder {
             .prepare_cached(sql)
             .map_err(|err| BuildError::Io(format!("replay preparing {sql}: {err}")))?;
 
-        for (idx, param) in params.into_iter().enumerate() {
+        let positions = param_bind_positions(&stmt, params.len());
+        for (i, param) in params.into_iter().enumerate() {
             let ctx = TransactionParamContext {
                 txn,
                 env: &mut TransactionEnv::default(),
@@ -1380,7 +1384,8 @@ impl SQLiteSnapshotBuilder {
             let value = param
                 .into_value_txn_ctx(ctx)
                 .map_err(|err| BuildError::Io(format!("replay binding param on {sql}: {err}")))?;
-            stmt.raw_bind_parameter(idx + 1, value)
+            let pos = positions.as_ref().map_or(i + 1, |p| p[i]);
+            stmt.raw_bind_parameter(pos, value)
                 .map_err(|err| BuildError::Io(format!("replay binding param on {sql}: {err}")))?;
         }
 
@@ -1414,12 +1419,14 @@ impl SQLiteSnapshotBuilder {
                 BuildError::Io(format!("replay preparing transaction stmt {sql}: {err}"))
             })?;
 
-            for (idx, param) in params.into_iter().enumerate() {
+            let positions = param_bind_positions(&stmt, params.len());
+            for (i, param) in params.into_iter().enumerate() {
                 let ctx = TransactionParamContext { txn, env: &mut env };
                 let value = param.into_value_txn_ctx(ctx).map_err(|err| {
                     BuildError::Io(format!("replay binding transaction param on {sql}: {err}"))
                 })?;
-                stmt.raw_bind_parameter(idx + 1, value).map_err(|err| {
+                let pos = positions.as_ref().map_or(i + 1, |p| p[i]);
+                stmt.raw_bind_parameter(pos, value).map_err(|err| {
                     BuildError::Io(format!("replay binding transaction param on {sql}: {err}"))
                 })?;
             }

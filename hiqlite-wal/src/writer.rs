@@ -53,9 +53,9 @@ pub enum LogSync {
     IntervalMillis(u64),
 }
 
-impl TryFrom<&str> for LogSync {
-    type Error = Error;
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+impl core::str::FromStr for LogSync {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "immediate" => Ok(Self::Immediate),
             "immediate_async" => Ok(Self::ImmediateAsync),

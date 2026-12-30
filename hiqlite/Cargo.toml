@@ -47,6 +47,13 @@ path = "benches/conn_pool.rs"
 harness = false
 required-features = ["sqlite"]
 
+# `param_bind` compares `$N` vs `?` vs `?N` parameter styles and the `bind_params` overhead.
+[[bench]]
+name = "param_bind"
+path = "benches/param_bind.rs"
+harness = false
+required-features = ["sqlite"]
+
 [features]
 default = ["auto-heal", "aws_lc_rs", "backup", "sqlite", "toml"]
 
