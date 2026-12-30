@@ -57,6 +57,11 @@ impl std::fmt::Debug for RootCa {
 
 impl RootCa {
     /// Parse an in-memory PEM bundle into a custom trust store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] when the PEM bundle is empty, malformed, or
+    /// contains a certificate that cannot be added to the trust store.
     pub fn from_pem(pem: &[u8]) -> Result<Self, Error> {
         let certificates = CertificateDer::pem_slice_iter(pem)
             .collect::<Result<Vec<_>, _>>()
@@ -101,6 +106,7 @@ pub enum RemoteClientTls {
 
 impl RemoteClientTls {
     /// Build the rustls configuration represented by this mode.
+    #[must_use]
     pub fn client_config(&self) -> Option<Arc<ClientConfig>> {
         match self {
             Self::Plaintext => None,
