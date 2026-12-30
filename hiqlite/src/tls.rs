@@ -770,10 +770,6 @@ mod tests {
         assert_eq!(roots.store().roots.len(), 2);
     }
 
-    #[cfg_attr(
-        windows,
-        ignore = "the native Windows test environment forbids loopback sockets"
-    )]
     #[tokio::test]
     async fn custom_root_stream_loopback_handshake_succeeds() {
         let (ca_pem, cert_pem, key_pem) = ca_and_server_pem();
@@ -815,10 +811,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[cfg_attr(
-        windows,
-        ignore = "the native Windows test environment forbids loopback sockets"
-    )]
     #[tokio::test]
     async fn custom_root_http_loopback_request_succeeds() {
         let (ca_pem, cert_pem, key_pem) = ca_and_server_pem();
@@ -852,10 +844,6 @@ mod tests {
         task.abort();
     }
 
-    #[cfg_attr(
-        windows,
-        ignore = "the native Windows test environment forbids loopback sockets"
-    )]
     #[tokio::test]
     async fn custom_root_stream_loopback_handshakes_reject_invalid_leaves() {
         for variant in ["wrong_ca", "wrong_hostname", "expired", "future"] {
@@ -867,10 +855,6 @@ mod tests {
         }
     }
 
-    #[cfg_attr(
-        windows,
-        ignore = "the native Windows test environment forbids loopback sockets"
-    )]
     #[tokio::test]
     async fn custom_root_http_loopback_handshakes_reject_invalid_leaves() {
         for variant in ["wrong_ca", "wrong_hostname", "expired", "future"] {
