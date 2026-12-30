@@ -1,7 +1,7 @@
 use crate::app_state::{AppState, RaftType};
 use crate::client::DbClient;
 use crate::config::RateLimitConfig;
-use crate::http_client::build_http_client_with_root;
+use crate::http_client::build_http_client_config;
 use crate::{Client, Error, tls};
 use rustls::ClientConfig;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ impl Client {
         state: Arc<AppState>,
         tls_config: Option<Arc<rustls::ClientConfig>>,
         tls_no_verify: bool,
-        root_ca_pem: Option<Vec<u8>>,
+        _root_ca_pem: Option<Vec<u8>>,
         #[cfg(feature = "sqlite")] tx_client_db: flume::Sender<ClientStreamReq>,
         #[cfg(feature = "sqlite")] rx_client_db: flume::Receiver<ClientStreamReq>,
         tx_shutdown: watch::Sender<Option<super::ShutdownResult>>,
@@ -67,7 +67,6 @@ impl Client {
             tx_client_db,
             tls_config,
             tls_no_verify,
-            root_ca_pem: root_ca_pem.map(Arc::new),
             api_secret: None,
             request_id: AtomicUsize::new(0),
             tx_shutdown: Some(tx_shutdown),
@@ -136,8 +135,7 @@ impl Client {
     #[allow(clippy::too_many_arguments)]
     pub async fn remote(
         nodes: Vec<String>,
-        tls: bool,
-        tls_no_verify: bool,
+        tls: tls::RemoteClientTls,
         api_secret: String,
         with_proxy: bool,
         #[cfg(feature = "cache")] rate_limit_cache: Option<RateLimitConfig>,
@@ -149,68 +147,13 @@ impl Client {
             ));
         }
 
-        let tls_config = if tls {
-            Some(tls::build_tls_config(tls_no_verify))
-        } else {
-            None
-        };
+        let tls_config = tls.client_config();
         Self::remote_with_tls_config(
             nodes,
             tls_config,
-            tls_no_verify,
+            tls.no_verify(),
             api_secret,
             with_proxy,
-            None,
-            #[cfg(feature = "cache")]
-            rate_limit_cache,
-            #[cfg(feature = "sqlite")]
-            rate_limit_db,
-        )
-        .await
-    }
-
-    /// Like [`Client::remote`], but verifies TLS peers against a custom root CA file (PEM)
-    /// instead of the public roots. Hostname/SAN/time validation is unchanged; a malformed or
-    /// empty trust anchor fails closed.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Config`] when `nodes` is empty or `root_ca_file` cannot be read/parsed.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn remote_with_root_ca(
-        nodes: Vec<String>,
-        tls: bool,
-        root_ca_file: &std::path::Path,
-        api_secret: String,
-        with_proxy: bool,
-        #[cfg(feature = "cache")] rate_limit_cache: Option<RateLimitConfig>,
-        #[cfg(feature = "sqlite")] rate_limit_db: Option<RateLimitConfig>,
-    ) -> Result<Self, Error> {
-        if nodes.is_empty() {
-            return Err(Error::Config(
-                "You must provide at least 1 node to connect to".into(),
-            ));
-        }
-        let root_pem =
-            if tls {
-                Some(std::fs::read(root_ca_file).map_err(|e| {
-                    Error::Config(format!("Cannot read TLS root CA file: {e}").into())
-                })?)
-            } else {
-                None
-            };
-        let tls_config = if tls {
-            Some(tls::build_tls_config_with_root_ca(false, root_ca_file)?)
-        } else {
-            None
-        };
-        Self::remote_with_tls_config(
-            nodes,
-            tls_config,
-            false,
-            api_secret,
-            with_proxy,
-            root_pem,
             #[cfg(feature = "cache")]
             rate_limit_cache,
             #[cfg(feature = "sqlite")]
@@ -226,7 +169,6 @@ impl Client {
         tls_no_verify: bool,
         api_secret: String,
         with_proxy: bool,
-        root_ca_pem: Option<Vec<u8>>,
         #[cfg(feature = "cache")] rate_limit_cache: Option<RateLimitConfig>,
         #[cfg(feature = "sqlite")] rate_limit_db: Option<RateLimitConfig>,
     ) -> Result<Self, Error> {
@@ -273,9 +215,9 @@ impl Client {
             #[cfg(feature = "cache")]
             leader_lookup_cache: AtomicBool::new(false),
             nodes,
-            client: Some(build_http_client_with_root(
+            client: Some(build_http_client_config(
+                tls_config.as_ref(),
                 tls_no_verify,
-                root_ca_pem.as_deref(),
             )?),
             #[cfg(feature = "cache")]
             tx_client_cache,
@@ -283,7 +225,6 @@ impl Client {
             tx_client_db,
             tls_config,
             tls_no_verify,
-            root_ca_pem: root_ca_pem.map(Arc::new),
             api_secret: Some(api_secret),
             request_id: AtomicUsize::new(0),
             tx_shutdown: None,

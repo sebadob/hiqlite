@@ -43,6 +43,7 @@ pub fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
 /// A parsed custom trust anchor: the original PEM bytes (for the reqwest HTTP-client path) and
 /// the rustls root store (for the stream/API-client path). Built once at construction; malformed
 /// or empty input fails closed.
+#[derive(Clone)]
 pub struct RootCa {
     pem: Vec<u8>,
     store: rustls::RootCertStore,
@@ -58,16 +59,79 @@ impl std::fmt::Debug for RootCa {
 }
 
 impl RootCa {
-    /// The PEM bytes, for `reqwest::Certificate::from_pem`.
-    #[must_use]
-    pub fn pem(&self) -> &[u8] {
-        &self.pem
+    /// Parse an in-memory PEM bundle into a custom trust store.
+    pub fn from_pem(pem: &[u8]) -> Result<Self, Error> {
+        let certificates = CertificateDer::pem_slice_iter(pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| Error::Config(format!("Cannot parse TLS root CA: {error}").into()))?;
+
+        if certificates.is_empty() {
+            return Err(Error::Config(
+                "TLS root CA contains no PEM certificates".into(),
+            ));
+        }
+
+        let mut store = rustls::RootCertStore::empty();
+        for certificate in certificates {
+            store.add(certificate).map_err(|error| {
+                Error::Config(format!("Cannot add TLS root CA certificate: {error}").into())
+            })?;
+        }
+
+        Ok(Self {
+            pem: pem.to_vec(),
+            store,
+        })
     }
     /// The parsed rustls root store, for the stream/API client config.
     #[must_use]
     pub fn store(&self) -> &rustls::RootCertStore {
         &self.store
     }
+
+    /// Return the original PEM bytes for integrations that require PEM input.
+    #[must_use]
+    pub fn pem(&self) -> &[u8] {
+        &self.pem
+    }
+}
+
+/// TLS mode for a remote client.
+#[derive(Clone, Debug)]
+pub enum RemoteClientTls {
+    /// Connect without TLS.
+    Plaintext,
+    /// Verify against the configured public roots.
+    PublicRoots,
+    /// Verify against the supplied private roots only.
+    CustomRoot(RootCa),
+    /// Encrypt without certificate verification.
+    NoVerify,
+    /// Use a caller-provided rustls client configuration.
+    Config(Arc<ClientConfig>),
+}
+
+impl RemoteClientTls {
+    /// Build the rustls configuration represented by this mode.
+    pub fn client_config(&self) -> Option<Arc<ClientConfig>> {
+        match self {
+            Self::Plaintext => None,
+            Self::PublicRoots => Some(build_tls_config(false)),
+            Self::CustomRoot(root) => Some(build_client_config_with_store(Some(root.store()))),
+            Self::NoVerify => Some(build_tls_config(true)),
+            Self::Config(config) => Some(config.clone()),
+        }
+    }
+
+    /// Whether this mode disables certificate verification.
+    #[must_use]
+    pub fn no_verify(&self) -> bool {
+        matches!(self, Self::NoVerify)
+    }
+}
+
+pub(crate) fn build_client_config_for_root(root: &RootCa) -> Arc<ClientConfig> {
+    build_client_config_with_store(Some(root.store()))
 }
 
 #[derive(Debug, Clone)]
@@ -114,7 +178,7 @@ impl ServerTlsConfigCerts {
         cert: S,
         root_ca_file: &std::path::Path,
     ) -> Result<Self, Error> {
-        let root_ca = Arc::new(parse_root_ca(root_ca_file)?);
+        let root_ca = Arc::new(Self::root_from_file(root_ca_file)?);
         Ok(Self {
             key: key.into(),
             cert: cert.into(),
@@ -129,6 +193,19 @@ impl ServerTlsConfigCerts {
     pub fn root_ca(&self) -> Option<&RootCa> {
         self.root_ca.as_deref()
     }
+
+    fn root_from_file(root_ca_file: &std::path::Path) -> Result<RootCa, Error> {
+        let contents = std::fs::read(root_ca_file).map_err(|e| {
+            Error::Config(
+                format!(
+                    "Cannot read TLS root CA file {}: {e}",
+                    root_ca_file.display()
+                )
+                .into(),
+            )
+        })?;
+        RootCa::from_pem(&contents)
+    }
 }
 
 /// Parse every `CERTIFICATE` PEM block of `root_ca_file` into a [`rustls::RootCertStore`].
@@ -137,72 +214,6 @@ impl ServerTlsConfigCerts {
 ///
 /// [`Error::Config`] when the file cannot be read, contains no parsable PEM certificates, or
 /// none of the contained certificates can be turned into a trust anchor.
-fn parse_root_ca(root_ca_file: &std::path::Path) -> Result<RootCa, Error> {
-    let contents = std::fs::read(root_ca_file).map_err(|e| {
-        Error::Config(
-            format!(
-                "Cannot read TLS root CA file {}: {e}",
-                root_ca_file.display()
-            )
-            .into(),
-        )
-    })?;
-    let text = String::from_utf8_lossy(&contents);
-    let mut ders: Vec<CertificateDer<'static>> = Vec::new();
-    let mut rest = &text[..];
-    while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
-        let after_begin = &rest[start..];
-        let Some(end_rel) = after_begin.find("-----END CERTIFICATE-----") else {
-            return Err(Error::Config(
-                format!(
-                    "TLS root CA file {} contains an unterminated PEM certificate",
-                    root_ca_file.display()
-                )
-                .into(),
-            ));
-        };
-        let end_abs = end_rel + "-----END CERTIFICATE-----".len();
-        let section = &after_begin[..end_abs];
-        match CertificateDer::from_pem_slice(section.as_bytes()) {
-            Ok(der) => ders.push(der),
-            Err(e) => {
-                return Err(Error::Config(
-                    format!(
-                        "Cannot parse PEM certificate in TLS root CA file {}: {e}",
-                        root_ca_file.display()
-                    )
-                    .into(),
-                ));
-            }
-        }
-        rest = &after_begin[end_abs..];
-    }
-    if ders.is_empty() {
-        return Err(Error::Config(
-            format!(
-                "TLS root CA file {} contains no PEM certificates",
-                root_ca_file.display()
-            )
-            .into(),
-        ));
-    }
-    let mut store = rustls::RootCertStore::empty();
-    let (valid, _invalid) = store.add_parsable_certificates(ders);
-    if valid == 0 {
-        return Err(Error::Config(
-            format!(
-                "TLS root CA file {} contains no parsable trust anchors",
-                root_ca_file.display()
-            )
-            .into(),
-        ));
-    }
-    Ok(RootCa {
-        pem: contents,
-        store,
-    })
-}
-
 impl ServerTlsConfig {
     #[must_use]
     pub fn danger_tls_no_verify(&self) -> bool {
@@ -341,7 +352,7 @@ impl ServerTlsConfig {
     #[must_use]
     pub fn root_ca_pem(&self) -> Option<&[u8]> {
         match self {
-            ServerTlsConfig::Specific(s) => s.root_ca().map(|rc| rc.pem()),
+            ServerTlsConfig::Specific(s) => s.root_ca().map(RootCa::pem),
             ServerTlsConfig::TlsAutoCertificates => None,
         }
     }
@@ -389,7 +400,7 @@ pub fn build_tls_config_with_root_ca(
     if tls_no_verify {
         return Ok(build_tls_config(true));
     }
-    let ca = parse_root_ca(root_ca_file)?;
+    let ca = ServerTlsConfigCerts::root_from_file(root_ca_file)?;
     Ok(build_client_config_with_store(Some(&ca.store)))
 }
 

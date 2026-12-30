@@ -1,5 +1,6 @@
 use crate::{Cache, log};
 use hiqlite::macros::{TryFromRow, params};
+use hiqlite::tls::RemoteClientTls;
 use hiqlite::{Client, Error, Node, NodeConfig, NodeMarker, NodeMembers, start_node_with_cache};
 use std::time::Duration;
 use tokio::{fs, task, time};
@@ -35,8 +36,11 @@ async fn master_slave_switch_promote_transfer_and_demote() {
     // redirected to the leader, which is the path a `Client` built against one fixed address takes
     let remote = Client::remote(
         vec![nodes()[1].addr_api.clone()],
-        combo.api,
-        false,
+        if combo.api {
+            RemoteClientTls::PublicRoots
+        } else {
+            RemoteClientTls::Plaintext
+        },
         crate::start::SECRET_API.to_string(),
         false,
         None,
