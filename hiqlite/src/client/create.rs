@@ -23,7 +23,6 @@ impl Client {
         state: Arc<AppState>,
         tls_config: Option<Arc<rustls::ClientConfig>>,
         tls_no_verify: bool,
-        _root_ca_pem: Option<Vec<u8>>,
         #[cfg(feature = "sqlite")] tx_client_db: flume::Sender<ClientStreamReq>,
         #[cfg(feature = "sqlite")] rx_client_db: flume::Receiver<ClientStreamReq>,
         tx_shutdown: watch::Sender<Option<super::ShutdownResult>>,

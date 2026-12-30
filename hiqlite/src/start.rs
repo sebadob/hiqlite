@@ -402,18 +402,12 @@ where
         }));
     }
 
-    #[cfg(any(feature = "cache", feature = "sqlite"))]
-    let root_ca_pem_api = node_config
-        .tls_api
-        .as_ref()
-        .and_then(|c| c.root_ca_pem())
-        .map(|p| p.to_vec());
     #[cfg(feature = "sqlite")]
     let member_db = {
         let st = state.clone();
         let nodes = node_config.nodes.clone();
         let node_id = node_config.node_id;
-        let root_ca_pem = root_ca_pem_api.clone();
+        let tls_config = tls_api_client_config.clone();
 
         task::spawn(Box::pin(async move {
             init::become_cluster_member(
@@ -422,8 +416,7 @@ where
                 node_id,
                 &nodes,
                 tls_api,
-                tls_no_verify_api,
-                root_ca_pem.as_deref(),
+                tls_config,
             )
             .await
         }))
@@ -434,7 +427,7 @@ where
         let st = state.clone();
         let nodes = node_config.nodes.clone();
         let node_id = node_config.node_id;
-        let root_ca_pem = root_ca_pem_api.clone();
+        let tls_config = tls_api_client_config.clone();
 
         task::spawn(Box::pin(async move {
             init::become_cluster_member(
@@ -443,8 +436,7 @@ where
                 node_id,
                 &nodes,
                 tls_api,
-                tls_no_verify_api,
-                root_ca_pem.as_deref(),
+                tls_config,
             )
             .await
         }))
@@ -467,7 +459,6 @@ where
         state,
         tls_api_client_config,
         tls_no_verify_api,
-        root_ca_pem_api.clone(),
         #[cfg(feature = "sqlite")]
         tx_client_stream,
         #[cfg(feature = "sqlite")]

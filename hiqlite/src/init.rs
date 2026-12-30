@@ -21,7 +21,7 @@ use crate::store::state_machine::memory::TypeConfigCache;
 #[cfg(feature = "cache")]
 use crate::store::state_machine::memory::state_machine::StateMachineMemory;
 
-use crate::http_client::build_http_client_with_root;
+use crate::http_client::build_http_client_config;
 #[cfg(any(feature = "cache", feature = "sqlite"))]
 use std::collections::BTreeMap;
 use std::env;
@@ -170,11 +170,9 @@ pub(crate) struct InitCheck<'a> {
     pub nodes: &'a [Node],
     pub secret_api: &'a str,
     pub tls: bool,
-    pub tls_no_verify: bool,
+    pub tls_config: Option<Arc<rustls::ClientConfig>>,
     /// [`NodeConfig::init_require_peers`]
     pub require_peers: bool,
-    /// Custom root CA PEM (if any), so membership HTTP calls verify against the same anchor.
-    pub root_ca_pem: Option<&'a [u8]>,
 }
 
 #[cfg(any(feature = "cache", feature = "sqlite"))]
@@ -184,12 +182,8 @@ impl<'a> InitCheck<'a> {
             nodes: &node_config.nodes,
             secret_api: &node_config.secret_api,
             tls: node_config.tls_api.is_some(),
-            tls_no_verify: node_config
-                .tls_api
-                .as_ref()
-                .is_some_and(|c| c.danger_tls_no_verify()),
+            tls_config: node_config.tls_api.as_ref().map(|c| c.client_config()),
             require_peers: node_config.init_require_peers,
-            root_ca_pem: node_config.tls_api.as_ref().and_then(|c| c.root_ca_pem()),
         }
     }
 }
@@ -310,19 +304,15 @@ async fn should_node_1_skip_init(
     raft_type: &RaftType,
     check: &InitCheck<'_>,
 ) -> Result<bool, Error> {
-    let InitCheck {
-        nodes,
-        secret_api,
-        tls,
-        tls_no_verify,
-        require_peers,
-        root_ca_pem,
-    } = *check;
+    let nodes = check.nodes;
+    let secret_api = check.secret_api;
+    let tls = check.tls;
+    let require_peers = check.require_peers;
     if nodes.len() < 2 {
         return Ok(false);
     }
 
-    let client = build_http_client_with_root(tls_no_verify, root_ca_pem)?;
+    let client = build_http_client_config(check.tls_config.as_ref(), false)?;
     let scheme = if tls { "https" } else { "http" };
     let remotes = nodes
         .iter()
@@ -396,7 +386,7 @@ enum SkipBecome {
 
 /// If this node is not a cluster member, it will try to become a learner and
 /// a voting member afterward.
-#[tracing::instrument(skip(state, nodes, tls, tls_no_verify))]
+#[tracing::instrument(skip(state, nodes, tls_config))]
 #[allow(clippy::too_many_arguments)]
 pub async fn become_cluster_member(
     state: Arc<AppState>,
@@ -404,8 +394,7 @@ pub async fn become_cluster_member(
     this_node: u64,
     nodes: &[Node],
     tls: bool,
-    tls_no_verify: bool,
-    root_ca_pem: Option<&[u8]>,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
 ) -> Result<(), Error> {
     if helpers::is_raft_initialized(&state, raft_type).await? {
         info!(
@@ -438,7 +427,7 @@ pub async fn become_cluster_member(
         return Ok(());
     }
 
-    let client = build_http_client_with_root(tls_no_verify, root_ca_pem)?;
+    let client = build_http_client_config(tls_config.as_ref(), false)?;
     let scheme = if tls { "https" } else { "http" };
 
     // It is possible that this node is un-initialized while still being a member on a remote
@@ -1273,9 +1262,8 @@ mod tests {
             nodes,
             secret_api: SECRET,
             tls: false,
-            tls_no_verify: false,
+            tls_config: None,
             require_peers,
-            root_ca_pem: None,
         };
         time::timeout(within, should_node_1_skip_init(&RaftType::Sqlite, &check))
             .await

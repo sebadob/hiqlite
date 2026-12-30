@@ -40,19 +40,16 @@ pub fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
 /// against passive eavesdropping; use real certificates where peer authentication matters.
 ///
 /// If you want to handle certificates yourself, your can use the `Specific` variant.
-/// A parsed custom trust anchor: the original PEM bytes (for the reqwest HTTP-client path) and
-/// the rustls root store (for the stream/API-client path). Built once at construction; malformed
-/// or empty input fails closed.
+/// A parsed custom trust anchor shared by stream and HTTP client construction.
+/// Built once at construction; malformed or empty input fails closed.
 #[derive(Clone)]
 pub struct RootCa {
-    pem: Vec<u8>,
     store: rustls::RootCertStore,
 }
 
 impl std::fmt::Debug for RootCa {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RootCa")
-            .field("pem_len", &self.pem.len())
             .field("roots", &self.store.roots.len())
             .finish()
     }
@@ -78,21 +75,12 @@ impl RootCa {
             })?;
         }
 
-        Ok(Self {
-            pem: pem.to_vec(),
-            store,
-        })
+        Ok(Self { store })
     }
     /// The parsed rustls root store, for the stream/API client config.
     #[must_use]
     pub fn store(&self) -> &rustls::RootCertStore {
         &self.store
-    }
-
-    /// Return the original PEM bytes for integrations that require PEM input.
-    #[must_use]
-    pub fn pem(&self) -> &[u8] {
-        &self.pem
     }
 }
 
@@ -128,10 +116,6 @@ impl RemoteClientTls {
     pub fn no_verify(&self) -> bool {
         matches!(self, Self::NoVerify)
     }
-}
-
-pub(crate) fn build_client_config_for_root(root: &RootCa) -> Arc<ClientConfig> {
-    build_client_config_with_store(Some(root.store()))
 }
 
 #[derive(Debug, Clone)]
@@ -187,8 +171,7 @@ impl ServerTlsConfigCerts {
         })
     }
 
-    /// The custom trust anchor, if one was configured. Used to feed the same root to the
-    /// reqwest HTTP-client path so stream and HTTP verification stay consistent.
+    /// The custom trust anchor, if one was configured.
     #[must_use]
     pub fn root_ca(&self) -> Option<&RootCa> {
         self.root_ca.as_deref()
@@ -345,16 +328,6 @@ impl ServerTlsConfig {
         RustlsConfig::from_pem(pem_cert.as_bytes().to_vec(), pem_key.as_bytes().to_vec())
             .await
             .expect("Cannot build self-signed TLS certificates")
-    }
-
-    /// The custom root CA PEM bytes when a custom trust anchor is configured (Specific variant),
-    /// else `None`. Lets the reqwest HTTP-client path reuse the same anchor as the stream path.
-    #[must_use]
-    pub fn root_ca_pem(&self) -> Option<&[u8]> {
-        match self {
-            ServerTlsConfig::Specific(s) => s.root_ca().map(RootCa::pem),
-            ServerTlsConfig::TlsAutoCertificates => None,
-        }
     }
 
     #[must_use]
@@ -654,6 +627,29 @@ mod tests {
         )
         .expect_err("PEM without a CERTIFICATE block must fail closed");
         assert!(matches!(err, Error::Config(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn pem_parser_rejects_malformed_and_mixed_certificates() {
+        let (ca_pem, _, _) = ca_and_server_pem();
+        assert!(
+            RootCa::from_pem(
+                b"-----BEGIN CERTIFICATE-----\nnot-base64\n-----END CERTIFICATE-----\n"
+            )
+            .is_err()
+        );
+
+        let mixed =
+            format!("{ca_pem}\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+        assert!(RootCa::from_pem(mixed.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn pem_parser_accepts_multiple_certificates() {
+        let (ca_pem, _, _) = ca_and_server_pem();
+        let bundle = format!("{ca_pem}\n{ca_pem}");
+        let roots = RootCa::from_pem(bundle.as_bytes()).expect("two roots must parse");
+        assert_eq!(roots.store().roots.len(), 2);
     }
 
     #[test]

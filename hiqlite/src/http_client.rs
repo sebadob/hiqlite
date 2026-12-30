@@ -1,5 +1,4 @@
 use crate::Error;
-use crate::tls::RootCa;
 use rustls::ClientConfig;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,9 +11,10 @@ pub fn build_http_client_config(
     tls_config: Option<&Arc<ClientConfig>>,
     tls_no_verify: bool,
 ) -> Result<reqwest::Client, Error> {
+    let accept_invalid_certs = tls_config.is_none() && tls_no_verify;
     let mut builder = reqwest::Client::builder()
         .http2_prior_knowledge()
-        .tls_danger_accept_invalid_certs(tls_no_verify)
+        .tls_danger_accept_invalid_certs(accept_invalid_certs)
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(30));
 
@@ -42,16 +42,4 @@ pub fn build_http_client_config(
 #[allow(dead_code)]
 pub fn build_http_client(tls_no_verify: bool) -> reqwest::Client {
     build_http_client_config(None, tls_no_verify).expect("valid HTTP client configuration")
-}
-
-/// Build an HTTP client from an in-memory custom-root bundle.
-pub fn build_http_client_with_root(
-    tls_no_verify: bool,
-    root_pem: Option<&[u8]>,
-) -> Result<reqwest::Client, Error> {
-    let tls_config = root_pem
-        .map(RootCa::from_pem)
-        .transpose()?
-        .map(|root| crate::tls::build_client_config_for_root(&root));
-    build_http_client_config(tls_config.as_ref(), tls_no_verify)
 }
