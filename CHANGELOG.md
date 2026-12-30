@@ -101,15 +101,17 @@ end of every Raft apply batch, with no timer, cron, or configuration. The databa
 trimmed as a consequence of write activity: write-heavy DELETE workloads reclaim often,
 read-heavy workloads rarely trigger it at all.
 
-An existing database that still has another auto-vacuum mode is converted once by the writer
-task on startup with a full `VACUUM`. `apply_pragmas` only sets the pragmas and never vacuums.
+The writer task enforces incremental auto-vacuum mode on the database file with a full `VACUUM`
+on every startup, whatever mode the file was in before. `apply_pragmas` only sets the pragmas
+and never vacuums.
 
-Each batch end sends a fire-and-forget check to the writer. The check reads the free page count
-(a cheap header read) and, when it exceeds 4096 pages (16MB), reclaims all free pages in one
-pass. Capping the page count per call would let the freelist grow unboundedly under high write
-traffic, where new free pages arrive faster than a fixed budget can reclaim them. The check
-never blocks the apply loop: when the writer queue is full the check is skipped and the next
-batch triggers another one.
+Each batch end sends a check to the writer and waits until it is queued. The check reads the
+free page count (a cheap header read) and, when it exceeds 4096 pages (16MB), reclaims all free
+pages in one pass. Capping the page count per call would let the freelist grow unboundedly
+under high write traffic, where new free pages arrive faster than a fixed budget can reclaim
+them. The send waits for queue space when the bounded writer queue is full on purpose: dropping
+the check instead would silently skip the reclaim under high traffic, which is exactly when
+free pages pile up fastest. The wait is short, because the writer drains its queue continuously.
 
 ```
 openraft apply() batch         state machine              writer thread
@@ -119,10 +121,10 @@ openraft apply() batch         state machine              writer thread
      │                              │    send to writer         │
      │                              │    wait for response      │
      │                              │                           │
-     │  (batch done)                │  try_send(VacuumCheck)    │
+     │  (batch done)                │  send(VacuumCheck)        │
      │                              │ ────────────────────────► │  PRAGMA freelist_count
-     │                              │  (fire-and-forget,        │  if > 4096 pages:
-     │                              │   never blocks apply)     │    incremental_vacuum(4096)
+     │                              │  (waits for queue space)  │  if > 4096 pages:
+     │                              │                           │    incremental_vacuum
      │                              │                           │
 ```
 

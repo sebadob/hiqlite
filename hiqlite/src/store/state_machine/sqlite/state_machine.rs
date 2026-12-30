@@ -1087,7 +1087,10 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
         }
 
         // End of a write chunk: all entries in this apply batch are committed. Ask the writer
-        // to reclaim free pages if the freelist has grown past the threshold.
+        // to reclaim free pages if the freelist has grown past the threshold. The send waits
+        // for queue space on the bounded channel on purpose: dropping the check when the queue
+        // is full would silently skip the reclaim under high traffic, which is exactly when
+        // free pages pile up fastest.
         let _ = self.write_tx.send_async(WriterRequest::VacuumCheck).await;
 
         Ok(())

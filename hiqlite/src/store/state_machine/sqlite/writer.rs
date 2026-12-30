@@ -164,10 +164,11 @@ pub fn spawn_writer(
         let mut sm_data = StateMachineData::default();
         let mut shutdown_ack = None;
 
-        // Convert an existing database to incremental auto-vacuum mode. Setting the pragma
-        // alone does not change an existing file - only a full VACUUM makes it take effect.
+        // Enforce incremental auto-vacuum mode on the database file. Setting the pragmas alone
+        // does not change an existing file - only a full VACUUM makes the mode take effect on
+        // disk - so this runs unconditionally at startup, whatever mode the file was in before.
         if let Err(err) = convert_to_incremental_vacuum(&conn) {
-            error!("Cannot convert database to incremental auto-vacuum: {err}");
+            error!("Cannot enforce incremental auto-vacuum on the database: {err}");
         }
 
         if do_reset_metadata && let Err(err) = conn.execute("DROP TABLE IF EXISTS _metadata", ()) {
@@ -812,9 +813,6 @@ fn vacuum_publish(
     Ok(())
 }
 
-#[cfg(feature = "s3")]
-const S3_MAX_RETRIES: u64 = 10;
-
 fn reclaim_free_pages(conn: &rusqlite::Connection) {
     let free = match conn.query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0)) {
         Ok(free) => free,
@@ -842,18 +840,14 @@ fn reclaim_free_pages(conn: &rusqlite::Connection) {
     }
 }
 
-/// Converts an existing database file to incremental auto-vacuum mode. Setting the pragma
-/// alone does not change an existing file - only a full `VACUUM` makes it take effect. The
-/// writer opens first and owns the file, so this runs on the writer thread at startup.
+/// Enforces incremental auto-vacuum mode on the database file. Setting the pragmas alone does
+/// not change an existing file - only a full `VACUUM` makes the mode take effect on disk - so
+/// this runs unconditionally at startup, whatever mode the file was in before. The writer opens
+/// first and owns the file, so this runs on the writer thread before any request is served.
 fn convert_to_incremental_vacuum(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
     conn.pragma_update(None, "page_size", 4096)?;
     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-    let page_size: i64 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
-    let auto_vacuum: i64 = conn.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
-    if page_size == 4096 && auto_vacuum == 2 {
-        return Ok(());
-    }
-    info!("VACUUMing the database to convert to incremental auto-vacuum");
+    debug!("VACUUMing the database to enforce incremental auto-vacuum");
     let start = Instant::now();
     conn.execute("VACUUM", ())?;
     info!("VACUUM finished after {} ms", start.elapsed().as_millis());
