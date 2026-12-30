@@ -105,30 +105,19 @@ fn build_bind_positions(stmt: &rusqlite::Statement, param_count: usize) -> Vec<u
     let mut next_positional = 1usize;
 
     for p in 1..=stmt_count {
-        match stmt.parameter_name(p) {
-            Some(name) => {
-                if let Some(n) = parse_dollar_param(name) {
-                    if n <= param_count {
-                        positions[n - 1] = p;
-                    }
-                } else {
-                    while next_positional <= param_count && positions[next_positional - 1] != 0 {
-                        next_positional += 1;
-                    }
-                    if next_positional <= param_count {
-                        positions[next_positional - 1] = p;
-                        next_positional += 1;
-                    }
-                }
+        if let Some(name) = stmt.parameter_name(p)
+            && let Some(n) = parse_dollar_param(name)
+        {
+            if n <= param_count {
+                positions[n - 1] = p;
             }
-            None => {
-                while next_positional <= param_count && positions[next_positional - 1] != 0 {
-                    next_positional += 1;
-                }
-                if next_positional <= param_count {
-                    positions[next_positional - 1] = p;
-                    next_positional += 1;
-                }
+        } else {
+            while next_positional <= param_count && positions[next_positional - 1] != 0 {
+                next_positional += 1;
+            }
+            if next_positional <= param_count {
+                positions[next_positional - 1] = p;
+                next_positional += 1;
             }
         }
     }

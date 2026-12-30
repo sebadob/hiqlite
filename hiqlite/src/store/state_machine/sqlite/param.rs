@@ -141,35 +141,23 @@ fn build_bind_positions(stmt: &rusqlite::Statement, param_count: usize) -> Vec<u
     let mut pos_next = 1usize;
 
     for p in 1..=stmt_count {
-        match stmt.parameter_name(p) {
-            Some(name) => {
-                if let Some(n) = parse_dollar_param(name) {
-                    // `parse_dollar_param` returns `None` for `$0`, so n >= 1 is guaranteed.
-                    // The `n <= param_count` bounds check stays: `$99` with 3 params provided
-                    // must not write out of bounds.
-                    if n <= param_count {
-                        pos[n - 1] = p;
-                    }
-                } else {
-                    // `?N`, `:foo`, `@bar`, `$name` — claim the next unassigned slot.
-                    while pos_next <= param_count && pos[pos_next - 1] != 0 {
-                        pos_next += 1;
-                    }
-                    if pos_next <= param_count {
-                        pos[pos_next - 1] = p;
-                        pos_next += 1;
-                    }
-                }
+        if let Some(name) = stmt.parameter_name(p)
+            && let Some(n) = parse_dollar_param(name)
+        {
+            // `parse_dollar_param` returns `None` for `$0`, so n >= 1 is guaranteed.
+            // The `n <= param_count` bounds check stays: `$99` with 3 params provided
+            // must not write out of bounds.
+            if n <= param_count {
+                pos[n - 1] = p;
             }
-            None => {
-                // Anonymous `?` — claim the next unassigned slot.
-                while pos_next <= param_count && pos[pos_next - 1] != 0 {
-                    pos_next += 1;
-                }
-                if pos_next <= param_count {
-                    pos[pos_next - 1] = p;
-                    pos_next += 1;
-                }
+        } else {
+            // `?N`, `:foo`, `@bar`, `$name`, or anonymous `?` — claim the next unassigned slot.
+            while pos_next <= param_count && pos[pos_next - 1] != 0 {
+                pos_next += 1;
+            }
+            if pos_next <= param_count {
+                pos[pos_next - 1] = p;
+                pos_next += 1;
             }
         }
     }

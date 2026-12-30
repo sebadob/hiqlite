@@ -1039,14 +1039,11 @@ where
                 "an external dirty marker already exists".to_string(),
             ));
         }
-        let rebuild_required = if dirty_existed {
-            !matches!(
+        let rebuild_required = dirty_existed
+            && !matches!(
                 std::fs::read(&dirty_path)?.as_slice(),
                 DIRTY_FULL | DIRTY_NORMAL
-            )
-        } else {
-            false
-        };
+            );
         if rebuild_projection {
             if !rebuild_required {
                 return Err(ExternalError::RebuildNotRequired(dirty_path));

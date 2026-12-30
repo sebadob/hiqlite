@@ -71,7 +71,7 @@ where
         read_actors,
         sql,
         hint,
-        move |conn, size_hint, sql| query_owned_local_on_conn(conn, sql, params, size_hint),
+        move |conn, size_hint, sql| query_owned_local_on_conn(conn, sql, &params, size_hint),
         ActorFailure::into_error,
     )
     .await
@@ -97,7 +97,7 @@ where
         &state.raft_db.read_actors,
         sql,
         hint,
-        move |conn, size_hint, sql| query_map_on_conn(conn, sql, params, size_hint),
+        move |conn, size_hint, sql| query_map_on_conn(conn, sql, &params, size_hint),
         ActorFailure::into_error,
     )
     .await
@@ -123,7 +123,7 @@ where
         &state.raft_db.read_actors,
         sql,
         hint,
-        move |conn, size_hint, sql| query_try_map_on_conn(conn, sql, params, size_hint),
+        move |conn, size_hint, sql| query_try_map_on_conn(conn, sql, &params, size_hint),
         ActorFailure::into_error,
     )
     .await
@@ -229,7 +229,7 @@ where
         &state.raft_db.read_actors,
         sql,
         hint,
-        move |conn, size_hint, sql| query_as_on_conn(conn, sql, params, size_hint),
+        move |conn, size_hint, sql| query_as_on_conn(conn, sql, &params, size_hint),
         ActorFailure::into_error,
     )
     .await
@@ -431,16 +431,16 @@ impl StreamMapper for Raw {
 fn query_owned_local_on_conn(
     conn: &rusqlite::Connection,
     sql: &str,
-    params: Params,
+    params: &[Param],
     size_hint: usize,
 ) -> Result<RowsOwned, Error> {
     let mut stmt = conn.prepare_cached(sql)?;
     let columns = ColumnInfo::mapping_cols_from_stmt(stmt.columns());
 
     #[cfg(debug_assertions)]
-    writer::check_stmt_params_count(&stmt, &params, sql);
+    writer::check_stmt_params_count(&stmt, params, sql);
 
-    bind_params(&mut stmt, &params)?;
+    bind_params(&mut stmt, params)?;
 
     let mut rows = stmt.raw_query();
     let mut rows_owned = Vec::with_capacity(size_hint);
@@ -462,7 +462,7 @@ fn query_owned_local_on_conn(
 fn query_map_on_conn<T>(
     conn: &rusqlite::Connection,
     sql: &str,
-    params: Params,
+    params: &[Param],
     size_hint: usize,
 ) -> Result<Vec<T>, Error>
 where
@@ -471,9 +471,9 @@ where
     let mut stmt = conn.prepare_cached(sql)?;
 
     #[cfg(debug_assertions)]
-    writer::check_stmt_params_count(&stmt, &params, sql);
+    writer::check_stmt_params_count(&stmt, params, sql);
 
-    bind_params(&mut stmt, &params)?;
+    bind_params(&mut stmt, params)?;
 
     let mapper = rows::Mapper::<T>::new();
     let setup = mapper.setup(&stmt)?;
@@ -495,7 +495,7 @@ where
 fn query_try_map_on_conn<T>(
     conn: &rusqlite::Connection,
     sql: &str,
-    params: Params,
+    params: &[Param],
     size_hint: usize,
 ) -> Result<Vec<Result<T, Error>>, Error>
 where
@@ -504,9 +504,9 @@ where
     let mut stmt = conn.prepare_cached(sql)?;
 
     #[cfg(debug_assertions)]
-    writer::check_stmt_params_count(&stmt, &params, sql);
+    writer::check_stmt_params_count(&stmt, params, sql);
 
-    bind_params(&mut stmt, &params)?;
+    bind_params(&mut stmt, params)?;
 
     let mapper = rows::MapperTry::<T>::new();
     let setup = mapper.setup(&stmt)?;
@@ -528,7 +528,7 @@ where
 fn query_as_on_conn<T>(
     conn: &rusqlite::Connection,
     sql: &str,
-    params: Params,
+    params: &[Param],
     size_hint: usize,
 ) -> Result<Vec<T>, Error>
 where
@@ -537,9 +537,9 @@ where
     let mut stmt = conn.prepare_cached(sql)?;
 
     #[cfg(debug_assertions)]
-    writer::check_stmt_params_count(&stmt, &params, sql);
+    writer::check_stmt_params_count(&stmt, params, sql);
 
-    bind_params(&mut stmt, &params)?;
+    bind_params(&mut stmt, params)?;
 
     let mut rows = serde_rusqlite::from_rows::<T>(stmt.raw_query());
     let mut res = Vec::with_capacity(size_hint);
