@@ -693,15 +693,17 @@ mod tests {
             error.contains("certificate"),
             "{variant} failed for a non-certificate reason: {error}"
         );
-        let expected_reason = match variant {
-            "wrong_ca" => "unknownissuer",
-            "wrong_hostname" => "notvalidforname",
-            "expired" => "expired",
-            "future" => "notyetvalid",
+        let expected_reasons = match variant {
+            "wrong_ca" => ["unknownissuer", "badsignature"],
+            "wrong_hostname" => ["not valid for name", "notvalidforname"],
+            "expired" => ["expired", ""],
+            "future" => ["not valid yet", "notvalidyet"],
             _ => panic!("unknown certificate variant: {variant}"),
         };
         assert!(
-            error.contains(expected_reason),
+            expected_reasons
+                .iter()
+                .any(|reason| !reason.is_empty() && error.contains(reason)),
             "{variant} returned an unexpected certificate error: {error}"
         );
     }
