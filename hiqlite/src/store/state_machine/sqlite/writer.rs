@@ -3,6 +3,7 @@ use crate::migration::Migration;
 use crate::query::rows::{ColumnInfo, RowValues, RowsOwnedChecked, ValueOwned};
 use crate::store::logs;
 use crate::store::state_machine::sqlite::TypeConfigSqlite;
+use crate::store::state_machine::sqlite::param::{bind_params, param_bind_positions};
 use crate::store::state_machine::sqlite::state_machine;
 use crate::store::state_machine::sqlite::state_machine::{
     Params, StateMachineData, StoredSnapshot,
@@ -209,25 +210,10 @@ CREATE TABLE IF NOT EXISTS _metadata
                             #[cfg(debug_assertions)]
                             check_stmt_params_count(&stmt, &q.params, &q.sql);
 
-                            // let params_len = q.params.len();
-                            let mut params_err = None;
-                            let mut idx = 1;
-                            #[allow(clippy::explicit_counter_loop)]
-                            for param in q.params {
-                                if let Err(err) = stmt.raw_bind_parameter(idx, &param) {
-                                    error!(
-                                        "Error binding param on position {} to query {}: {:?}",
-                                        idx, q.sql, err
-                                    );
-                                    params_err = Some(Error::QueryParams(err.to_string().into()));
-                                    break;
-                                }
-
-                                idx += 1;
-                            }
-
-                            if let Some(err) = params_err {
-                                q.tx.send(Err(err)).expect("oneshot tx to never be dropped");
+                            if let Err(err) = bind_params(&mut stmt, &q.params) {
+                                error!("Error binding params to query {}: {:?}", q.sql, err);
+                                q.tx.send(Err(Error::QueryParams(err.to_string().into())))
+                                    .expect("oneshot tx to never be dropped");
                                 continue;
                             }
 
@@ -260,25 +246,10 @@ CREATE TABLE IF NOT EXISTS _metadata
 
                             let columns = ColumnInfo::mapping_cols_from_stmt(stmt.columns());
 
-                            // let params_len = q.params.len();
-                            let mut params_err = None;
-                            let mut idx = 1;
-                            #[allow(clippy::explicit_counter_loop)]
-                            for param in q.params {
-                                if let Err(err) = stmt.raw_bind_parameter(idx, &param) {
-                                    error!(
-                                        "Error binding param on position {} to query {}: {:?}",
-                                        idx, q.sql, err
-                                    );
-                                    params_err = Some(Error::QueryParams(err.to_string().into()));
-                                    break;
-                                }
-
-                                idx += 1;
-                            }
-
-                            if let Some(err) = params_err {
-                                q.tx.send(Err(err)).expect("oneshot tx to never be dropped");
+                            if let Err(err) = bind_params(&mut stmt, &q.params) {
+                                error!("Error binding params to query {}: {:?}", q.sql, err);
+                                q.tx.send(Err(Error::QueryParams(err.to_string().into())))
+                                    .expect("oneshot tx to never be dropped");
                                 continue;
                             }
 
@@ -343,18 +314,18 @@ CREATE TABLE IF NOT EXISTS _metadata
                             #[cfg(debug_assertions)]
                             check_stmt_params_count(&stmt, &params, &sql);
 
-                            let mut idx = 1;
-                            #[allow(clippy::explicit_counter_loop)]
-                            for param in params {
+                            let positions = param_bind_positions(&stmt, params.len());
+                            for (i, param) in params.into_iter().enumerate() {
                                 let ctx = TransactionParamContext {
                                     txn: &txn,
                                     env: &mut txn_env,
                                 };
                                 match param.into_value_txn_ctx(ctx) {
-                                    Ok(param) => {
-                                        if let Err(err) = stmt.raw_bind_parameter(idx, param) {
+                                    Ok(value) => {
+                                        let pos = positions.as_ref().map_or(i + 1, |p| p[i]);
+                                        if let Err(err) = stmt.raw_bind_parameter(pos, value) {
                                             let err = format!(
-                                                "Error binding param on position {idx} to query \
+                                                "Error binding param on position {pos} to query \
                                                 {sql}: {err:?}"
                                             );
                                             query_err =
@@ -367,8 +338,6 @@ CREATE TABLE IF NOT EXISTS _metadata
                                         break 'outer;
                                     }
                                 }
-
-                                idx += 1;
                             }
 
                             let column_count = stmt.column_count();

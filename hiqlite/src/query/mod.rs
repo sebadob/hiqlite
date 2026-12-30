@@ -6,7 +6,7 @@ use crate::query::rows::{
 use crate::query::stream::{QueryStream, StreamVerdict};
 use crate::reader::{ActorFailure, QueryRequest, ReadPool, ReaderRequest, query_on_actor};
 use crate::store::state_machine::sqlite::TypeConfigSqlite;
-use crate::store::state_machine::sqlite::param::Param;
+use crate::store::state_machine::sqlite::param::{Param, bind_params};
 use crate::store::state_machine::sqlite::state_machine::StateMachineSqlite;
 use crate::{Error, Params};
 use openraft::Raft;
@@ -440,12 +440,7 @@ fn query_owned_local_on_conn(
     #[cfg(debug_assertions)]
     writer::check_stmt_params_count(&stmt, &params, sql);
 
-    let mut idx = 1;
-    #[allow(clippy::explicit_counter_loop)]
-    for param in params {
-        stmt.raw_bind_parameter(idx, &param)?;
-        idx += 1;
-    }
+    bind_params(&mut stmt, &params)?;
 
     let mut rows = stmt.raw_query();
     let mut rows_owned = Vec::with_capacity(size_hint);
@@ -478,12 +473,7 @@ where
     #[cfg(debug_assertions)]
     writer::check_stmt_params_count(&stmt, &params, sql);
 
-    let mut idx = 1;
-    #[allow(clippy::explicit_counter_loop)]
-    for param in params {
-        stmt.raw_bind_parameter(idx, &param)?;
-        idx += 1;
-    }
+    bind_params(&mut stmt, &params)?;
 
     let mapper = rows::Mapper::<T>::new();
     let setup = mapper.setup(&stmt)?;
@@ -516,12 +506,7 @@ where
     #[cfg(debug_assertions)]
     writer::check_stmt_params_count(&stmt, &params, sql);
 
-    let mut idx = 1;
-    #[allow(clippy::explicit_counter_loop)]
-    for param in params {
-        stmt.raw_bind_parameter(idx, &param)?;
-        idx += 1;
-    }
+    bind_params(&mut stmt, &params)?;
 
     let mapper = rows::MapperTry::<T>::new();
     let setup = mapper.setup(&stmt)?;
@@ -554,12 +539,7 @@ where
     #[cfg(debug_assertions)]
     writer::check_stmt_params_count(&stmt, &params, sql);
 
-    let mut idx = 1;
-    #[allow(clippy::explicit_counter_loop)]
-    for param in params {
-        stmt.raw_bind_parameter(idx, &param)?;
-        idx += 1;
-    }
+    bind_params(&mut stmt, &params)?;
 
     let mut rows = serde_rusqlite::from_rows::<T>(stmt.raw_query());
     let mut res = Vec::with_capacity(size_hint);
@@ -610,9 +590,7 @@ where
     #[cfg(debug_assertions)]
     writer::check_stmt_params_count(&stmt, params, sql);
 
-    for (idx, param) in params.iter().enumerate() {
-        stmt.raw_bind_parameter(idx + 1, param)?;
-    }
+    bind_params(&mut stmt, params)?;
 
     let setup = M::setup(&stmt)?;
 
