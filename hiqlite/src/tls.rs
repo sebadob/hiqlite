@@ -549,6 +549,123 @@ mod tests {
         (ca_cert.pem(), srv_cert.pem(), srv_kp.serialize_pem())
     }
 
+    fn ca_and_server_variant(variant: &str) -> (String, String, String) {
+        let ca_kp = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let ca_iss = Issuer::from_params(&ca_params, &ca_kp);
+        let ca_cert = ca_params.signed_by(&ca_kp, &ca_iss).unwrap();
+
+        let srv_kp = rcgen::KeyPair::generate().unwrap();
+        let name = if variant == "wrong_hostname" {
+            "wrong.local"
+        } else {
+            "localhost"
+        };
+        let mut srv_params = CertificateParams::new(vec![name.to_string()]).unwrap();
+        srv_params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let now = OffsetDateTime::now_utc();
+        match variant {
+            "expired" => {
+                srv_params.not_before = now - time::Duration::days(3);
+                srv_params.not_after = now - time::Duration::days(2);
+            }
+            "future" => {
+                srv_params.not_before = now + time::Duration::days(2);
+                srv_params.not_after = now + time::Duration::days(3);
+            }
+            _ => {}
+        }
+
+        let srv_cert = if variant == "wrong_ca" {
+            let wrong_ca_kp = rcgen::KeyPair::generate().unwrap();
+            let mut wrong_ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            wrong_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            wrong_ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+            let wrong_ca_iss = Issuer::from_params(&wrong_ca_params, &wrong_ca_kp);
+            srv_params.signed_by(&srv_kp, &wrong_ca_iss).unwrap()
+        } else {
+            srv_params.signed_by(&srv_kp, &ca_iss).unwrap()
+        };
+
+        (ca_cert.pem(), srv_cert.pem(), srv_kp.serialize_pem())
+    }
+
+    async fn stream_handshake_succeeds(ca_pem: &str, cert_pem: &str, key_pem: &str) -> bool {
+        let certs = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+        let server_config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(default_crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+            let _ = acceptor.accept(stream).await;
+        });
+
+        let root = RootCa::from_pem(ca_pem.as_bytes()).unwrap();
+        let stream = TcpStream::connect(address).await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            into_tls_stream(
+                "localhost",
+                stream,
+                build_client_config_with_store(Some(root.store())),
+            ),
+        )
+        .await;
+        server.abort();
+        result.is_ok_and(|result| result.is_ok())
+    }
+
+    async fn http_handshake_succeeds(ca_pem: &str, cert_pem: &str, key_pem: &str) -> bool {
+        let server_config = axum_server::tls_rustls::RustlsConfig::from_pem(
+            cert_pem.as_bytes().to_vec(),
+            key_pem.as_bytes().to_vec(),
+        )
+        .await
+        .unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = axum_server::from_tcp_rustls(listener, server_config).unwrap();
+        let task = tokio::spawn(
+            server.serve(
+                axum::Router::new()
+                    .route("/health", axum::routing::get(|| async { "ok" }))
+                    .into_make_service(),
+            ),
+        );
+        tokio::task::yield_now().await;
+
+        let root = RootCa::from_pem(ca_pem.as_bytes()).unwrap();
+        let config = build_client_config_with_store(Some(root.store()));
+        let client = crate::http_client::build_http_client_config(Some(&config), false).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            client
+                .get(format!("https://localhost:{}/health", address.port()))
+                .send(),
+        )
+        .await;
+        task.abort();
+        result.is_ok_and(|result| result.is_ok_and(|response| response.status().is_success()))
+    }
+
     #[test]
     fn custom_root_valid_builds_client_config() {
         let (ca_pem, cert_pem, key_pem) = ca_and_server_pem();
@@ -735,6 +852,36 @@ mod tests {
         task.abort();
     }
 
+    #[cfg_attr(
+        windows,
+        ignore = "the native Windows test environment forbids loopback sockets"
+    )]
+    #[tokio::test]
+    async fn custom_root_stream_loopback_handshakes_reject_invalid_leaves() {
+        for variant in ["wrong_ca", "wrong_hostname", "expired", "future"] {
+            let (ca_pem, cert_pem, key_pem) = ca_and_server_variant(variant);
+            assert!(
+                !stream_handshake_succeeds(&ca_pem, &cert_pem, &key_pem).await,
+                "stream handshake unexpectedly accepted {variant} certificate"
+            );
+        }
+    }
+
+    #[cfg_attr(
+        windows,
+        ignore = "the native Windows test environment forbids loopback sockets"
+    )]
+    #[tokio::test]
+    async fn custom_root_http_loopback_handshakes_reject_invalid_leaves() {
+        for variant in ["wrong_ca", "wrong_hostname", "expired", "future"] {
+            let (ca_pem, cert_pem, key_pem) = ca_and_server_variant(variant);
+            assert!(
+                !http_handshake_succeeds(&ca_pem, &cert_pem, &key_pem).await,
+                "HTTP handshake unexpectedly accepted {variant} certificate"
+            );
+        }
+    }
+
     #[test]
     fn build_with_root_ca_variants() {
         let (ca_pem, _, _) = ca_and_server_pem();
@@ -759,5 +906,24 @@ mod tests {
         assert!(!certs.danger_tls_no_verify);
         let _cfg = ServerTlsConfig::Specific(certs).client_config();
         let _pub_cfg = build_tls_config(false);
+    }
+
+    #[test]
+    fn conflicting_node_tls_flags_use_the_resolved_custom_root_policy() {
+        let (ca_pem, cert_pem, key_pem) = ca_and_server_pem();
+        let ca = tmp_file("conflicting-ca.pem", &ca_pem);
+        let cert = tmp_file("conflicting-cert.pem", &cert_pem);
+        let key = tmp_file("conflicting-key.pem", &key_pem);
+        let mut certs = ServerTlsConfigCerts::new_with_root(
+            key.to_str().unwrap().to_string(),
+            cert.to_str().unwrap().to_string(),
+            &ca,
+        )
+        .unwrap();
+        certs.danger_tls_no_verify = true;
+
+        let resolved = ServerTlsConfig::Specific(certs).client_config();
+        let _http = crate::http_client::build_http_client_config(Some(&resolved), true)
+            .expect("HTTP must reuse the resolved TLS policy");
     }
 }
