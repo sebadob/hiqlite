@@ -518,6 +518,7 @@ impl ServerCertVerifier for NoTlsVerifier {
 mod tests {
     use super::*;
     use rcgen::{BasicConstraints, IsCa, KeyUsagePurpose};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn tmp_file(name: &str, contents: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -650,6 +651,88 @@ mod tests {
         let bundle = format!("{ca_pem}\n{ca_pem}");
         let roots = RootCa::from_pem(bundle.as_bytes()).expect("two roots must parse");
         assert_eq!(roots.store().roots.len(), 2);
+    }
+
+    #[cfg_attr(
+        windows,
+        ignore = "the native Windows test environment forbids loopback sockets"
+    )]
+    #[tokio::test]
+    async fn custom_root_stream_loopback_handshake_succeeds() {
+        let (ca_pem, cert_pem, key_pem) = ca_and_server_pem();
+        let certs = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+        let server_config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(default_crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            let mut byte = [0_u8; 1];
+            stream.read_exact(&mut byte).await.unwrap();
+            stream.write_all(&byte).await.unwrap();
+        });
+
+        let root = RootCa::from_pem(ca_pem.as_bytes()).unwrap();
+        let client_config = build_client_config_with_store(Some(root.store()));
+        let stream = TcpStream::connect(address).await.unwrap();
+        let mut stream = into_tls_stream("localhost", stream, client_config)
+            .await
+            .unwrap();
+        stream.write_all(b"x").await.unwrap();
+        let mut byte = [0_u8; 1];
+        stream.read_exact(&mut byte).await.unwrap();
+        assert_eq!(byte, [b'x']);
+        server.await.unwrap();
+    }
+
+    #[cfg_attr(
+        windows,
+        ignore = "the native Windows test environment forbids loopback sockets"
+    )]
+    #[tokio::test]
+    async fn custom_root_http_loopback_request_succeeds() {
+        let (ca_pem, cert_pem, key_pem) = ca_and_server_pem();
+        let server_config = axum_server::tls_rustls::RustlsConfig::from_pem(
+            cert_pem.into_bytes(),
+            key_pem.into_bytes(),
+        )
+        .await
+        .unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = axum_server::from_tcp_rustls(listener, server_config).unwrap();
+        let task = tokio::spawn(
+            server.serve(
+                axum::Router::new()
+                    .route("/health", axum::routing::get(|| async { "ok" }))
+                    .into_make_service(),
+            ),
+        );
+        tokio::task::yield_now().await;
+
+        let root = RootCa::from_pem(ca_pem.as_bytes()).unwrap();
+        let config = build_client_config_with_store(Some(root.store()));
+        let client = crate::http_client::build_http_client_config(Some(&config), false).unwrap();
+        let response = client
+            .get(format!("https://localhost:{}/health", address.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), "ok");
+        task.abort();
     }
 
     #[test]
