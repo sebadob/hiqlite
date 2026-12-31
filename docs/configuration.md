@@ -173,19 +173,31 @@ does it: a file at `/run/secrets/hiqlite.toml`, a Kubernetes secret, a systemd c
 `NodeConfig::raft_config` is a `hiqlite::RaftConfig`. The defaults are tuned for a normal LAN and
 they work. Touch these only when you know which number you are chasing: heartbeat and election
 timing, snapshot policy, the maximum append-entries batch, and the cluster name. The snapshot policy
-decides when a snapshot is created; `logs_until_snapshot` caps how big the log grows in between.
-`raft_config` is a Rust field, not a key of `hiqlite.toml`: the TOML path always builds the defaults
-in `NodeConfig::default_raft_config`, so these numbers are set in code, on the `NodeConfig` you hand
-to `start_node`.
+decides when a snapshot is created. `logs_until_snapshot` caps how big the log grows in between.
 
-`election_timeout_min` and `election_timeout_max` (250 ms and 500 ms) are the two numbers behind a
-leader change. A node starts an election a random distance inside that window after its last
-successful contact with the leader, so the pair decides how fast a leader that stopped answering is
-replaced, and it is also what a loaded machine can trip: acks delayed past that window change the
-leader by themselves, with nothing wrong beyond the timing - and a node handed a vote it would
-normally refuse can then take the seat. Raise min and max together on shared, busy or far hardware,
-keeping the max above the min, which is what spreads candidates apart; a higher pair also means a
-slower takeover when a leader really dies.
+The heartbeat is the one timing value the config file exposes. `heartbeat_interval` in
+`hiqlite.toml` (overwritten by `HQL_HEARTBEAT_INTERVAL`) sets it for both Raft groups, DB and
+cache, and the election timeouts derive from it: the min is 2x the heartbeat and the max 2x the
+min. The default heartbeat is 200 ms, which puts the defaults at min 400 ms and max 800 ms. The
+interval is also the deadline of a heartbeat round trip. An answer that takes longer counts as a
+failed heartbeat and the connection to that peer is re-established. Every other `raft_config`
+number is a Rust field, not a key of `hiqlite.toml`. The TOML path builds them from
+`NodeConfig::default_raft_config`, so you set them in code, on the `NodeConfig` you hand to
+`start_node`.
+
+`election_timeout_min` and `election_timeout_max` are the two numbers behind a leader change. A
+follower that hears nothing from the leader starts an election only after the max plus a random
+distance inside the min-to-max window has passed since its last contact, so with the defaults a
+dead leader is noticed after 1.2 to 1.6 seconds, and the switchover itself completes in roughly
+two seconds on a healthy LAN. The max alone is also how long a follower
+refuses to vote for another candidate after its last contact with the leader, and that is what
+rides out a slow machine. Silence longer than the max plus the window lets a follower campaign
+and take the seat with nothing wrong beyond the timing. The width of the window spreads
+candidates apart so they do not campaign at the same moment. All three follow
+`heartbeat_interval` automatically (min 2x, max 2x the min), so raise the heartbeat on shared,
+busy or far hardware and the whole timing moves with it. A higher timing also means a slower
+takeover when a leader really dies. When you build the config in code, you can set the three
+fields independently.
 
 `api_batch_capacity` and `api_batch_linger_ms` decide how writes are collected on the leader. A
 write that arrives while a batch is being built joins it, and the batch goes to the log store in one

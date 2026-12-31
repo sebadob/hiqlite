@@ -158,6 +158,23 @@ answered after the node has restored its state from the snapshot, within ten tim
 the leader logs an error, opens a new connection and sends the snapshot again. The receiving node
 never lets such a retry write into a snapshot file it is still installing.
 
+#### Configurable `heartbeat_interval` With Derived Election Timeouts
+
+The Raft heartbeat interval is now a config file key. `heartbeat_interval` in `hiqlite.toml`
+(overwritten by `HQL_HEARTBEAT_INTERVAL`) sets it for both the DB and the cache Raft, parsed as a
+duration string like `"200ms"`. The election timeouts derive from it automatically, with
+`election_timeout_min` at 2x the heartbeat and `election_timeout_max` at 2x the min.
+
+The default heartbeat changes from 100 ms to 200 ms, and the default election timeouts from
+250/500 ms to 400/800 ms. How openraft uses them matters for the consequence: a follower campaigns
+only after the max plus a random distance inside the min-to-max window of silence since its last
+contact with the leader, and the max alone is how long it refuses to vote for another candidate
+after that contact. The default failover detection therefore moves from 750-1000 ms to 1.2-1.6
+seconds, and every timing that reads these values scales along, like the pristine node 1 startup
+wait (5 heartbeats, now 1 s). To keep a fast detection, set `heartbeat_interval = "100ms"`
+(detection 600-800 ms) or set the three `raft_config` fields directly in code, which stays
+possible for exact values like the old 100/250/500 ms.
+
 ### Bugfix
 
 #### Out-of-Order `$N` Parameters Bind by Name

@@ -406,15 +406,17 @@ Practical consequences:
    enforces the marker, because openraft gates only the automatic election with that switch. A
    leader change that must happen is `POST /cluster/transfer_leader`, asked of the node that holds
    the seat.
-5. **Failover time is the election timeout, not the API call.** `election_timeout_min` is 250 ms
-   and `election_timeout_max` is 500 ms by default, the leader lease adds on top. A node that is
-   enabled for elections takes over in well under a second, not instantly.
+5. **Failover time is the election timeout, not the API call.** The election timeouts derive from
+   the heartbeat. With the default `heartbeat_interval` of 200 ms, `election_timeout_min` is 400 ms
+   and `election_timeout_max` is 800 ms, and a follower campaigns only after the max plus a random
+   distance inside the window of silence. A node that is enabled for elections takes over in
+   roughly two seconds, not instantly.
 6. **Learners are not part of this.** A learner never wins, cannot promote itself, and `POST`
    refuses it. Use the `learner_only` marker for read replicas and for re-adding a node you wiped.
-7. **Put the geo node's latency into the tuning knobs.** The defaults (heartbeat 100 ms, election
-   250-500 ms) are tuned for a LAN, and a window that a far link can overrun switches leaders on
-   latency alone. On a geo link raise `election_timeout_min` and `election_timeout_max` well above
-   four times the round trip, keep `heartbeat_interval` below the min, and make sure one snapshot
+7. **Put the geo node's latency into the tuning knobs.** The defaults (heartbeat 200 ms, election
+   400-800 ms) are tuned for a LAN, and a round trip that eats into that timing switches leaders on
+   latency alone. On a geo link raise `heartbeat_interval` until the derived election max, which is
+   4x the heartbeat, sits well above four times the round trip, and make sure one snapshot
    chunk (`snapshot_max_chunk_size`, 4 MiB by default) fits into `install_snapshot_timeout`. The
    restore on the receiving node has ten times that.
 8. **The marker does not change what the geo node stores.** Its WAL, snapshots and state machine

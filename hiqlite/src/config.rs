@@ -39,6 +39,11 @@ pub const DEFAULT_SHUTDOWN_DELAY: Duration = Duration::from_millis(9500);
 /// leaving.
 pub const MIN_CLUSTER_SHUTDOWN_DELAY: Duration = Duration::from_secs(3);
 
+/// The default Raft heartbeat interval, and the base the default election timeouts derive from.
+/// The min election timeout is 2x this interval and the max 2x the min, see
+/// [`NodeConfig::default_raft_config`]. Applies to both Raft groups, DB and cache.
+pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(200);
+
 /// The time a graceful shutdown gets for its ordered teardown after [`NodeConfig::shutdown_delay`]:
 /// leaving the in-memory cache cluster, handing the leadership over and stopping both Raft groups.
 /// `Client::shutdown()` and `ShutdownHandle::wait()` give up after the delay plus this budget, so
@@ -72,7 +77,8 @@ pub type EncKeysArg = Option<()>;
 /// The main Node config.
 ///
 /// Most default values are good for internal, fast networks. If you have a slow or unstable
-/// network, you might want to tune the `RaftConfig`. However, you should never adjust the
+/// network, you might want to tune the `RaftConfig`, or set the `heartbeat_interval` config key,
+/// which derives the election timeouts from the heartbeat. However, you should never adjust the
 /// `max_in_snapshot_log_to_keep`, because this will play a crucial role if you need to restore
 /// from a backup in case of disaster recovery.
 // The flags are the flat `[hiqlite]` TOML keys 1:1 - `log_statements`, `cache_storage_disk`,
@@ -243,6 +249,11 @@ pub struct NodeConfig {
     pub cache_storage_disk: bool,
     /// The internal Raft config. This must be the same on each node.
     /// You will get good defaults with `NodeConfig::default_raft_config(_)`.
+    ///
+    /// The `heartbeat_interval` config key (TOML) or `HQL_HEARTBEAT_INTERVAL` (env) sets the
+    /// heartbeat on this config for both Raft groups and derives the election timeouts from it
+    /// (min 2x the interval, max 2x the min). When you build the config programmatically, set
+    /// the three fields directly.
     pub raft_config: RaftConfig,
     /// Specific TLS certificates for the Raft traffic. Overwrites `tls_auto_certificates`.
     pub tls_raft: Option<ServerTlsConfig>,
@@ -472,6 +483,12 @@ impl NodeConfig {
             .unwrap_or("100000")
             .parse::<u64>()
             .expect("Cannot parse HQL_LOGS_UNTIL_SNAPSHOT to u64");
+        let heartbeat_interval = env::var("HQL_HEARTBEAT_INTERVAL")
+            .ok()
+            .as_deref()
+            .map_or(DEFAULT_HEARTBEAT_INTERVAL, |v| {
+                parse_duration(v).expect("Cannot parse HQL_HEARTBEAT_INTERVAL as Duration")
+            });
         #[cfg(feature = "backup")]
         let backup_keep_for_local = env::var("HQL_BACKUP_KEEP_FOR_LOCAL")
             .ok()
@@ -586,7 +603,7 @@ impl NodeConfig {
                 }),
             #[cfg(feature = "cache")]
             cache_storage_disk,
-            raft_config: Self::default_raft_config(logs_keep),
+            raft_config: Self::raft_config_with_heartbeat(logs_keep, heartbeat_interval),
             tls_raft: ServerTlsConfig::from_env("RAFT").expect("Error building Raft TLS config"),
             tls_api: ServerTlsConfig::from_env("API").expect("Error building API TLS config"),
             secret_raft: env::var("HQL_SECRET_RAFT").expect("HQL_SECRET_RAFT not found"),
@@ -646,11 +663,25 @@ impl NodeConfig {
     /// Provides good defaults for a `RaftConfig` inside a fast network.
     #[must_use]
     pub fn default_raft_config(logs_until_snapshot: u64) -> RaftConfig {
+        Self::raft_config_with_heartbeat(logs_until_snapshot, DEFAULT_HEARTBEAT_INTERVAL)
+    }
+
+    /// Builds the default `RaftConfig` with a custom heartbeat interval. Both Raft groups (DB and
+    /// cache) share this config, so the value applies to each of them. The election timeouts
+    /// derive from the heartbeat: the min is 2x the interval and the max 2x the min, which keeps
+    /// openraft's required `heartbeat < min < max` ordering by construction.
+    pub(crate) fn raft_config_with_heartbeat(
+        logs_until_snapshot: u64,
+        heartbeat_interval: Duration,
+    ) -> RaftConfig {
+        // openraft takes the timing values as u64 milliseconds
+        let heartbeat_ms = heartbeat_interval.as_millis() as u64;
+        let min_ms = heartbeat_ms * 2;
         RaftConfig {
             cluster_name: "hiqlite".to_string(),
-            election_timeout_min: 250,
-            election_timeout_max: 500,
-            heartbeat_interval: 100,
+            election_timeout_min: min_ms,
+            election_timeout_max: min_ms * 2,
+            heartbeat_interval: heartbeat_ms,
             install_snapshot_timeout: 100_000,
             max_payload_entries: 128,
             // openraft wants this above `logs_until_snapshot`: a snapshot built at the policy's own
@@ -719,10 +750,10 @@ impl NodeConfig {
     /// # Errors
     ///
     /// [`Error::Config`] for an empty node list, a `node_id` below 1 or carried by no node
-    /// line, duplicate node ids, a `read_pool_size` outside `1..=MAX_READ_POOL_SIZE`, a
-    /// `backup_file_prefix` that is not a plain file name prefix, secrets shorter than 16
-    /// characters, an empty encryption key set, an `enc_key_active` that points to no key, and
-    /// a dashboard password shorter than 16 characters.
+    /// line, duplicate node ids, a `read_pool_size` outside `1..=MAX_READ_POOL_SIZE`, a zero
+    /// `heartbeat_interval`, a `backup_file_prefix` that is not a plain file name prefix, secrets
+    /// shorter than 16 characters, an empty encryption key set, an `enc_key_active` that points
+    /// to no key, and a dashboard password shorter than 16 characters.
     pub fn is_valid(&self) -> Result<(), Error> {
         if self.nodes.is_empty() {
             return Err(Error::Config("'nodes' must not be empty".into()));
@@ -773,6 +804,14 @@ impl NodeConfig {
         if self.slow_query_threshold.is_zero() {
             return Err(Error::Config(
                 "'slow_query_threshold' must be larger than zero".into(),
+            ));
+        }
+
+        // openraft rejects a zero heartbeat too, but only after its election timeout check,
+        // which would report the derived timeouts instead of the actual broken value.
+        if self.raft_config.heartbeat_interval == 0 {
+            return Err(Error::Config(
+                "'heartbeat_interval' must be larger than zero".into(),
             ));
         }
 
@@ -1221,6 +1260,46 @@ mod tests {
 
         let err = config.is_valid().unwrap_err().to_string();
         assert!(err.contains("duplicate IDs"), "{err}");
+    }
+
+    #[test]
+    fn default_raft_config_derives_election_timeouts_from_the_heartbeat() {
+        let config = NodeConfig::default_raft_config(100_000);
+        assert_eq!(config.heartbeat_interval, 200);
+        assert_eq!(config.election_timeout_min, 400);
+        assert_eq!(config.election_timeout_max, 800);
+        // the derived values must satisfy openraft's own validation
+        config
+            .clone()
+            .validate()
+            .expect("derived election timeouts must be valid");
+    }
+
+    #[test]
+    fn raft_config_with_heartbeat_derives_min_2x_and_max_2x_the_min() {
+        let config = NodeConfig::raft_config_with_heartbeat(100_000, Duration::from_millis(150));
+        assert_eq!(config.heartbeat_interval, 150);
+        assert_eq!(config.election_timeout_min, 300);
+        assert_eq!(config.election_timeout_max, 600);
+        config
+            .clone()
+            .validate()
+            .expect("derived election timeouts must be valid");
+    }
+
+    #[test]
+    fn config_rejects_a_zero_heartbeat_interval() {
+        let mut config = NodeConfig {
+            node_id: 1,
+            nodes: vec![node(1)],
+            secret_raft: "0123456789abcdef".into(),
+            secret_api: "0123456789abcdef".into(),
+            ..Default::default()
+        };
+        config.raft_config.heartbeat_interval = 0;
+
+        let err = config.is_valid().unwrap_err().to_string();
+        assert!(err.contains("heartbeat_interval"), "{err}");
     }
 
     fn marker_map(markers: &[(u64, NodeMarker)]) -> NodeMarkers {
