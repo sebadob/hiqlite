@@ -60,6 +60,9 @@ pub enum WriterRequest {
 /// space that should be reclaimed.
 const VACUUM_FREELIST_THRESHOLD: i64 = 4096;
 
+/// The `PRAGMA auto_vacuum` result value for incremental mode.
+const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+
 #[derive(Debug)]
 pub enum Query {
     Execute(SqlExecute),
@@ -164,9 +167,10 @@ pub fn spawn_writer(
         let mut sm_data = StateMachineData::default();
         let mut shutdown_ack = None;
 
-        // Enforce incremental auto-vacuum mode on the database file. Setting the pragmas alone
-        // does not change an existing file - only a full VACUUM makes the mode take effect on
-        // disk - so this runs unconditionally at startup, whatever mode the file was in before.
+        // Enforce incremental auto-vacuum mode on the database file. The function checks the
+        // file's current mode first and only runs the full VACUUM when the file does not
+        // already match - see its doc comment for why the pragma alone cannot convert an
+        // existing NONE-mode file.
         if let Err(err) = convert_to_incremental_vacuum(&conn) {
             error!("Cannot enforce incremental auto-vacuum on the database: {err}");
         }
@@ -840,11 +844,34 @@ fn reclaim_free_pages(conn: &rusqlite::Connection) {
     }
 }
 
-/// Enforces incremental auto-vacuum mode on the database file. Setting the pragmas alone does
-/// not change an existing file - only a full `VACUUM` makes the mode take effect on disk - so
-/// this runs unconditionally at startup, whatever mode the file was in before. The writer opens
-/// first and owns the file, so this runs on the writer thread before any request is served.
+/// Enforces incremental auto-vacuum mode on the database file.
+///
+/// Why the pragma alone cannot do this on an existing NONE-mode file, verified against the
+/// SQLite 3.55 source and empirically: preparing any statement reads page 1, which fixes the
+/// page size and loads the auto-vacuum flags from the file header. `PRAGMA
+/// auto_vacuum=INCREMENTAL` then only arms a per-connection `nextAutovac` value.
+/// `sqlite3BtreeSetAutoVacuum` refuses the in-memory change with `SQLITE_READONLY` because the
+/// requested on/off boolean differs from the file's, the pragma handler swallows that return
+/// code so no error surfaces, and nothing reaches the file - the armed value dies with the
+/// connection. Only a `VACUUM` on the same connection applies it: VACUUM rebuilds the file and
+/// writes the new mode into the header, in WAL mode too. Two cases need no VACUUM: on a
+/// FULL-mode file the boolean matches, so the pragma writes the incremental header cookie
+/// itself (the pointer maps already exist), and on a fresh database the mode is persisted with
+/// the first table write.
+///
+/// The check reads the file's current mode before deciding anything: the refused set leaves the
+/// in-memory flags at the file's values, so the query answers with what is on disk. A full
+/// VACUUM rewrites the entire database file, so it runs only when the file does not already
+/// match the desired layout - on every later startup the mode is on disk already and the
+/// rewrite would be pure cost while the writer queue stalls behind it. The writer owns the
+/// file, so this runs on the writer thread before any request is served.
 fn convert_to_incremental_vacuum(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
+    let auto_vacuum: i64 = conn.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+    let page_size: i64 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    if auto_vacuum == AUTO_VACUUM_INCREMENTAL && page_size == 4096 {
+        return Ok(());
+    }
+
     conn.pragma_update(None, "page_size", 4096)?;
     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     debug!("VACUUMing the database to enforce incremental auto-vacuum");
@@ -1036,6 +1063,77 @@ fn apply_migration(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A NONE-mode file must be converted by the VACUUM, and a second run on the now
+    /// incremental file must not rewrite it: the header change counter (offset 24) only moves
+    /// when something actually writes the file.
+    #[test]
+    fn incremental_vacuum_conversion_rewrites_only_when_the_file_requires_it() {
+        let path = std::env::temp_dir().join(format!("hiqlite-autovacuum-{}.db", Uuid::now_v7()));
+        let change_counter = || -> u32 {
+            let bytes = std::fs::read(&path).unwrap();
+            u32::from_be_bytes(bytes[24..28].try_into().unwrap())
+        };
+        let mode = || -> i64 {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+                .unwrap()
+        };
+
+        // an existing NONE-mode database, the shape files have before the conversion ran
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute("CREATE TABLE t (id INTEGER)", []).unwrap();
+            conn.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        }
+        assert_eq!(mode(), 0);
+
+        // first run: the file is NONE-mode, so the VACUUM must convert it
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            convert_to_incremental_vacuum(&conn).unwrap();
+        }
+        assert_eq!(mode(), AUTO_VACUUM_INCREMENTAL);
+        let after_conversion = change_counter();
+
+        // second run: the file already matches, so nothing may be rewritten
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            convert_to_incremental_vacuum(&conn).unwrap();
+        }
+        assert_eq!(change_counter(), after_conversion);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// On a fresh database the pragma alone persists the mode with the first table write, so
+    /// the startup check must see the desired mode and skip the VACUUM. This mirrors the real
+    /// startup order, where `apply_pragmas` sets the pragma before the writer thread runs.
+    #[test]
+    fn fresh_database_needs_no_vacuum_for_incremental_mode() {
+        let path =
+            std::env::temp_dir().join(format!("hiqlite-autovacuum-fresh-{}.db", Uuid::now_v7()));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "page_size", 4096).unwrap();
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                .unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+
+            // the writer thread's check sees the desired mode and returns without a VACUUM
+            convert_to_incremental_vacuum(&conn).unwrap();
+            conn.execute("CREATE TABLE t (id INTEGER)", []).unwrap();
+        }
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mode: i64 = conn
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, AUTO_VACUUM_INCREMENTAL);
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn snapshot_publication_is_atomic_and_retryable() {

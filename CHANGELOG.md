@@ -101,9 +101,9 @@ end of every Raft apply batch, with no timer, cron, or configuration. The databa
 trimmed as a consequence of write activity: write-heavy DELETE workloads reclaim often,
 read-heavy workloads rarely trigger it at all.
 
-The writer task enforces incremental auto-vacuum mode on the database file with a full `VACUUM`
-on every startup, whatever mode the file was in before. `apply_pragmas` only sets the pragmas
-and never vacuums.
+On startup the database file is checked and converted to incremental auto-vacuum mode when it is
+not in that mode yet. The conversion rewrites the file once. Later startups find the mode already
+set and skip the rewrite, so restarts stay fast regardless of database size.
 
 Each batch end sends a check to the writer and waits until it is queued. The check reads the
 free page count (a cheap header read) and, when it exceeds 4096 pages (16MB), reclaims all free

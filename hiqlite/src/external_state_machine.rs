@@ -1118,7 +1118,11 @@ where
                 })();
                 if let Err(err) = result {
                     if requires_projection_rebuild(&err) {
-                        let _ = write_dirty_marker(&preflight_dirty, DIRTY_POISONED);
+                        // The poisoned marker is the gate that makes the next startup refuse
+                        // with `RebuildRequired` until an explicit rebuild. A failed write must
+                        // propagate like the preflight error itself - swallowing it would leave
+                        // the next boot without that gate and hide the failure from the operator.
+                        write_dirty_marker(&preflight_dirty, DIRTY_POISONED)?;
                     }
                     return Err(err);
                 }
