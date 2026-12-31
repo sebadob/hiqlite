@@ -72,6 +72,11 @@ jobs:
           - os: ubuntu-latest
             container: ghcr.io/sebadob/rauthy-builder:20261123
             continue-on-error: false
+          # GitHub very often cancels MacOS pipelines automatically which makes the whole piepline
+          # fail
+          #- os: macos-latest
+          #  container: ""
+          #  continue-on-error: false
           # Advisory until Windows is proven; flip to false when green.
           - os: windows-latest
             container: ""

@@ -572,7 +572,8 @@ impl NodeConfig {
                 .parse()
                 .expect("Cannot parse HQL_LOG_SLOW_QUERIES as bool"),
             wal_sync: if let Ok(v) = env::var("HQL_LOG_SYNC") {
-                v.parse::<hiqlite_wal::LogSync>()
+                v.as_str()
+                    .parse::<hiqlite_wal::LogSync>()
                     .expect("Cannot parse HQL_LOG_SYNC as LogSync")
             } else {
                 hiqlite_wal::LogSync::IntervalMillis(200)

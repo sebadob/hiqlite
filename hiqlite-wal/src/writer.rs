@@ -53,7 +53,7 @@ pub enum LogSync {
     IntervalMillis(u64),
 }
 
-impl std::str::FromStr for LogSync {
+impl core::str::FromStr for LogSync {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
