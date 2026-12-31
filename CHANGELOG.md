@@ -4,6 +4,12 @@
 
 ### Breaking
 
+#### `LogSync` parsing uses `FromStr`
+
+Parse `LogSync` with `.parse()` instead of `LogSync::try_from(...)`. For example,
+`"immediate".parse::<LogSync>()?` replaces `LogSync::try_from("immediate")`. The accepted values
+stay the same.
+
 #### Batches apply as one transaction, and the shapes around them change
 
 `Client::batch()` runs every statement inside a single transaction: a failing statement rolls the
@@ -69,6 +75,58 @@ field after a transfer must handle the `Err`. The graceful-shutdown handover kee
 walk, because a shutdown must not stall on a handover that cannot land.
 
 ### Changes
+
+#### Backups Are Created Without Blocking Writes
+
+Creating a backup no longer blocks the database for writes. A backup now brings the node's
+snapshot up to the latest acknowledged log position first, the same incremental replay a regular
+snapshot rebuild runs, and then copies that file into the backups folder. The live database is
+not touched by a backup, so writes keep flowing while it is being created.
+
+The one exception is the very first snapshot build on a node that has no snapshot file at all
+(fresh node, or after a restore cleared the folder). That build falls back to a classic
+`VACUUM INTO` of the live database on the writer thread, but the database is tiny at that point,
+so the pause is brief. Every later backup replays incrementally off the writer task.
+
+`Client::backup()` waits for the local backup of the node that handles the request and returns its
+result, including a failure to create that local file. The local cleanup starts independently of
+the S3 push, and both continue in the background. The dedup window opens only after a local backup
+succeeds, so a failed attempt leaves an immediate retry able to re-run.
+
+#### Free Pages Are Reclaimed Automatically After Write Batches
+
+Removing the backup from the writer task also removed the only full `VACUUM` of the live
+database. Free pages now get reclaimed by an incremental vacuum that runs automatically at the
+end of every Raft apply batch, with no timer, cron, or configuration. The database stays
+trimmed as a consequence of write activity: write-heavy DELETE workloads reclaim often,
+read-heavy workloads rarely trigger it at all.
+
+On startup the database file is checked and converted to incremental auto-vacuum mode when it is
+not in that mode yet. The conversion rewrites the file once. Later startups find the mode already
+set and skip the rewrite, so restarts stay fast regardless of database size.
+
+Each batch end sends a check to the writer and waits until it is queued. The check reads the
+free page count (a cheap header read) and, when it exceeds 4096 pages (16MB), reclaims all free
+pages in one pass. Capping the page count per call would let the freelist grow unboundedly
+under high write traffic, where new free pages arrive faster than a fixed budget can reclaim
+them. The send waits for queue space when the bounded writer queue is full on purpose: dropping
+the check instead would silently skip the reclaim under high traffic, which is exactly when
+free pages pile up fastest. The wait is short, because the writer drains its queue continuously.
+
+```
+openraft apply() batch         state machine              writer thread
+     │                              │                           │
+     │  entries stream              │                           │
+     │ ──────────────────────────►  │  for each entry:          │
+     │                              │    send to writer         │
+     │                              │    wait for response      │
+     │                              │                           │
+     │  (batch done)                │  send(VacuumCheck)        │
+     │                              │ ────────────────────────► │  PRAGMA freelist_count
+     │                              │  (waits for queue space)  │  if > 4096 pages:
+     │                              │                           │    incremental_vacuum
+     │                              │                           │
+```
 
 #### jiff replaces chrono
 

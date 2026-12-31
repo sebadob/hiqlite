@@ -105,6 +105,16 @@ impl std::fmt::Display for BuildError {
     }
 }
 
+/// An `flock` lease on a snapshot file's `{name}.lock` sidecar.
+///
+/// Wraps the `std::fs::File` that `flock` requires. The inner file is never read from or
+/// written to - it exists only as a lock guard: holding it holds the lease, dropping it
+/// releases the lease. `flock` has no tokio equivalent, so the `StdFile` only ever appears
+/// inside `spawn_blocking` closures and sync functions; async code passes this guard around
+/// without ever touching the inner handle.
+#[derive(Debug)]
+pub struct SnapshotLock(StdFile);
+
 /// A snapshot file handed to openraft for streaming, together with the shared sidecar `flock` that
 /// keeps an in-place rebuild away until the handle is dropped. The lock lives on the `{name}.lock`
 /// sidecar and never on the database file itself: SQLite's own locking and `flock` contend on one
@@ -116,7 +126,7 @@ pub struct LeasedSnapshot {
     file: Pin<Box<tokio::fs::File>>,
     /// The streaming lease.  Only `publish_lease` hands a snapshot to a peer, and it always takes
     /// one; install receivers never stream back out and carry none.
-    _lock: Option<StdFile>,
+    _lock: Option<SnapshotLock>,
     /// Where these bytes live on disk, and what installing one means - see `SnapshotSource`.
     source: SnapshotSource,
 }
@@ -224,6 +234,22 @@ impl RaftSnapshotBuilder<TypeConfigSqlite> for SQLiteSnapshotBuilder {
     async fn build_snapshot(
         &mut self,
     ) -> Result<SnapshotOf<TypeConfigSqlite, Self::SnapshotData>, io::Error> {
+        // One folder mutation at a time: this lock serializes builds against snapshot installs and
+        // every other folder mutation, and it is held for the whole build because an in-place rebuild
+        // mutates the published file step by step. The guard is taken on a clone of the lock so it
+        // borrows a local, not `self`, and the build below can still take `&mut self`. Read paths stay
+        // outside this lock by design - see `get_current_snapshot` in the state machine for why.
+        let folder_lock = self.snapshot_lock.clone();
+        let _folder = folder_lock.write().await;
+        self.build_snapshot_locked().await
+    }
+}
+
+impl SQLiteSnapshotBuilder {
+    /// Builds the current snapshot while the caller holds the snapshot folder write lock.
+    async fn build_snapshot_locked(
+        &mut self,
+    ) -> Result<SnapshotOf<TypeConfigSqlite, LeasedSnapshot>, io::Error> {
         #[cfg(feature = "backup")]
         {
             // A pending restore file is debris of a restore that never completed; clearing it at
@@ -235,14 +261,6 @@ impl RaftSnapshotBuilder<TypeConfigSqlite> for SQLiteSnapshotBuilder {
         // The boundary to rebuild up to: the writer's write-acknowledged apply position. Everything
         // after it is not committed to the Raft log, so a build never reaches past it.
         let ack_meta = self.ack_boundary().await?;
-
-        // One folder mutation at a time: this lock serializes builds against snapshot installs and
-        // every other folder mutation, and it is held for the whole build because an in-place rebuild
-        // mutates the published file step by step. The guard is taken on a clone of the lock so it
-        // borrows a local, not `self`, and the build below can still take `&mut self`. Read paths stay
-        // outside this lock by design - see `get_current_snapshot` in the state machine for why.
-        let folder_lock = self.snapshot_lock.clone();
-        let _folder = folder_lock.write().await;
 
         Self::sweep(&self.path_snapshots).await;
         let latest = Self::latest_snapshot(&self.path_snapshots).await;
@@ -279,9 +297,30 @@ impl RaftSnapshotBuilder<TypeConfigSqlite> for SQLiteSnapshotBuilder {
 
         Ok(built)
     }
-}
 
-impl SQLiteSnapshotBuilder {
+    /// Builds the current snapshot and copies its database file to `dest` while holding the
+    /// snapshot folder write lock. Holding the lock until the copy is done keeps a concurrent
+    /// snapshot install from superseding the file while the backup lease still keeps it alive.
+    pub(crate) async fn copy_snapshot_for_backup(
+        &mut self,
+        dest: &str,
+    ) -> Result<String, io::Error> {
+        let folder_lock = self.snapshot_lock.clone();
+        let _folder = folder_lock.write().await;
+        let snapshot = self.build_snapshot_locked().await?;
+        let source_path = match snapshot.snapshot.source() {
+            SnapshotSource::Published(path) => path.clone(),
+            SnapshotSource::Received(_) => {
+                unreachable!("build_snapshot() never returns a received file")
+            }
+        };
+        Self::copy_snapshot_file(&source_path, dest).await?;
+        // Release the lease before the folder lock, so an install waiting on the lock can reap the
+        // superseded snapshot immediately.
+        drop(snapshot);
+        Ok(source_path)
+    }
+
     // ---- the snapshots folder: lookup, cleanup and the streaming lease ----
 
     /// Returns the file name (a UUID v7) of the node's single latest snapshot, or `None`.
@@ -488,41 +527,40 @@ impl SQLiteSnapshotBuilder {
     async fn remove_unleased_snapshot(path: &Path) -> Result<bool, io::Error> {
         let path = path.to_path_buf();
         task::spawn_blocking(move || -> Result<bool, io::Error> {
-            let lock = Self::lease_file(&path.to_string_lossy())?;
-            match lock.try_lock() {
-                Ok(()) => {
-                    std::fs::remove_file(&path)?;
-                    // Sidecars of a removed snapshot can never recover anything. They only exist after
-                    // a crash mid-build or an open in flight, so a missing one is the normal case and
-                    // one still held is raced by a later scan, not fatal here.
-                    for suffix in ["-wal", "-shm"] {
-                        let mut sidecar = path.as_os_str().to_owned();
-                        sidecar.push(suffix);
-                        match std::fs::remove_file(&sidecar) {
-                            Ok(()) => {}
-                            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                            Err(err) => warn!(
-                                "Sidecar {} of a removed snapshot stays until a later scan: {err}",
-                                sidecar.to_string_lossy()
-                            ),
-                        }
-                    }
-                    // Close our handle and release the exclusive lease before the lease file goes,
-                    // so the deletion never races the lock that guards it.
-                    drop(lock);
-                    match std::fs::remove_file(Self::lease_path(&path.to_string_lossy())) {
-                        Ok(()) => {}
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                        Err(err) => warn!(
-                            "Lease file of removed snapshot {} stays until a later scan: {err}",
-                            path.to_string_lossy()
-                        ),
-                    }
-                    Ok(true)
-                }
+            let Some(lock) = Self::try_lock_exclusive_file_blocking(&path.to_string_lossy())?
+            else {
                 // The lock would block, so a shared streaming lease holds this snapshot. Leave it.
-                Err(_) => Ok(false),
+                return Ok(false);
+            };
+
+            std::fs::remove_file(&path)?;
+            // Sidecars of a removed snapshot can never recover anything. They only exist after
+            // a crash mid-build or an open in flight, so a missing one is the normal case and
+            // one still held is raced by a later scan, not fatal here.
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = path.as_os_str().to_owned();
+                sidecar.push(suffix);
+                match std::fs::remove_file(&sidecar) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => warn!(
+                        "Sidecar {} of a removed snapshot stays until a later scan: {err}",
+                        sidecar.to_string_lossy()
+                    ),
+                }
             }
+            // Close our handle and release the exclusive lease before the lease file goes,
+            // so the deletion never races the lock that guards it.
+            drop(lock);
+            match std::fs::remove_file(Self::lease_path(&path.to_string_lossy())) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => warn!(
+                    "Lease file of removed snapshot {} stays until a later scan: {err}",
+                    path.to_string_lossy()
+                ),
+            }
+            Ok(true)
         })
         .await
         .map_err(|err| io::Error::other(format!("lock task panicked: {err}")))?
@@ -537,7 +575,7 @@ impl SQLiteSnapshotBuilder {
 
     /// Opens the sidecar lock file of a snapshot, creating it when the snapshot was published
     /// before any lease existed.
-    fn lease_file(path_snapshot: &str) -> Result<StdFile, io::Error> {
+    fn lease_file_blocking(path_snapshot: &str) -> Result<StdFile, io::Error> {
         StdFile::options()
             .create(true)
             .truncate(false)
@@ -557,7 +595,7 @@ impl SQLiteSnapshotBuilder {
     pub(crate) async fn publish_lease(path_snapshot: &str) -> Result<LeasedSnapshot, io::Error> {
         let path = path_snapshot.to_string();
         task::spawn_blocking(move || {
-            let lock = Self::lease_file(&path)?;
+            let lock = Self::lease_file_blocking(&path)?;
             lock.lock_shared()
                 .map_err(|err| io::Error::other(format!("lock snapshot lease {path}: {err}")))?;
             let file = StdFile::open(&path).map_err(|err| {
@@ -565,7 +603,7 @@ impl SQLiteSnapshotBuilder {
             })?;
             Ok::<LeasedSnapshot, io::Error>(LeasedSnapshot {
                 file: Box::pin(tokio::fs::File::from_std(file)),
-                _lock: Some(lock),
+                _lock: Some(SnapshotLock(lock)),
                 source: SnapshotSource::Published(path.clone()),
             })
         })
@@ -583,7 +621,7 @@ impl SQLiteSnapshotBuilder {
         self.write_tx
             .send_async(WriterRequest::MetadataRead(ack))
             .await
-            .expect("sql writer to always be listening");
+            .map_err(|err| io::Error::other(format!("sql writer gone: {err}")))?;
         let meta = rx
             .await
             .map_err(|err| io::Error::other(format!("boundary ack dropped: {err}")))?;
@@ -651,13 +689,20 @@ impl SQLiteSnapshotBuilder {
             .replay_window(temp_path.clone(), ack, new_name.clone())
             .await?;
 
-        // The rename publishes the copy as the node's latest snapshot in one atomic step.
-        tokio::fs::rename(&temp_path, &new_path)
-            .await
-            .map_err(|err| {
-                io::Error::other(format!("publishing fresh snapshot {new_name}: {err}"))
+        // The rename publishes the copy as the node's latest snapshot in one atomic step, and
+        // syncing the folder entry runs in the same blocking task.
+        let rename_from = temp_path.clone();
+        let rename_to = new_path.clone();
+        let snapshots_dir = self.path_snapshots.clone();
+        let publish_name = new_name.clone();
+        task::spawn_blocking(move || -> Result<(), io::Error> {
+            std::fs::rename(&rename_from, &rename_to).map_err(|err| {
+                io::Error::other(format!("publishing fresh snapshot {publish_name}: {err}"))
             })?;
-        Self::fsync_dir(&self.path_snapshots).await?;
+            Self::fsync_dir_blocking(&snapshots_dir)
+        })
+        .await
+        .map_err(|err| io::Error::other(format!("publish task panicked: {err}")))??;
 
         let lease = Self::publish_lease(&new_path).await?;
         // The new file is published, so the superseded sources can be reaped now, each one skipped
@@ -816,7 +861,7 @@ impl SQLiteSnapshotBuilder {
                 // folder entry itself does not change - the file already existed - so there is no
                 // directory to sync here.
                 drop(conn);
-                Self::sync_file_bytes(&stamp_path).map_err(|err| {
+                Self::sync_file_bytes_blocking(&stamp_path).map_err(|err| {
                     io::Error::other(format!("sync snapshot {stamp_path}: {err}"))
                 })?;
                 Ok(stamped)
@@ -889,12 +934,13 @@ impl SQLiteSnapshotBuilder {
             // gets a sync where a directory can be opened and flushed at all - Windows refuses to
             // open one through std, so there the entry durability rides on the file sync above,
             // exactly like `atomic_file_switch` and the writer's own publish path.
-            Self::sync_file_bytes(&path_for_sync)
+            Self::sync_file_bytes_blocking(&path_for_sync)
                 .map_err(|err| io::Error::other(format!("sync snapshot {path_for_sync}: {err}")))?;
             #[cfg(unix)]
             if let Some(parent) = Path::new(&path_for_sync).parent() {
                 StdFile::open(parent)?.sync_data()?;
             }
+
             Ok::<(StateMachineData, usize), BuildError>((final_meta, entry_count))
         });
 
@@ -1156,10 +1202,6 @@ impl SQLiteSnapshotBuilder {
     /// same lazy advance the live writer does. The `membership` is carried in by the caller and
     /// advanced by every membership entry in the chunk, so the next chunk continues from it.
     ///
-    /// # Panics
-    /// When `writer::migrate` validates the migration state of the base file and finds a gap or a
-    /// mismatch in `_migrations`: an inconsistency that can never happen on a healthy replay and
-    /// needs a code change or a rejoin, exactly like the panic it mirrors on the live writer.
     fn apply_chunk(
         conn: &mut rusqlite::Connection,
         entries: Vec<EntryOf<TypeConfigSqlite>>,
@@ -1198,12 +1240,11 @@ impl SQLiteSnapshotBuilder {
                     | QueryWrite::Batch(_) => {
                         // One entry, one transaction. A user query error is routine day-to-day
                         // traffic - a bad query, or a fine query meeting a DB condition it cannot
-                        // satisfy - so it must never fail the build. The live writer's rule is to
-                        // never exit on a DB operation and only ever stop on a filesystem issue,
-                        // and the replay follows it: the entry transaction rolls back whole, leaves
-                        // no trace, writes no boundary row, and the replay moves on. That holds for
-                        // every deterministic outcome - see `apply_chunk` for the transient-failure
-                        // residual and its audit trail.
+                        // satisfy - so it must never fail the build. The live writer returns every
+                        // DB error and keeps running, and the replay follows it: the entry
+                        // transaction rolls back whole, leaves no trace, writes no boundary row,
+                        // and the replay moves on. That holds for every deterministic outcome -
+                        // see `apply_chunk` for the transient-failure residual and its audit trail.
                         //
                         // The bundling is deliberate and must not be split away from the entry: on
                         // this side the entry's data and its `_metadata` boundary commit in the same
@@ -1366,6 +1407,8 @@ impl SQLiteSnapshotBuilder {
     /// would roll every such entry back whole and silently drop its rows from the snapshot. The
     /// values are discarded - the replay has no client to answer - but every row is stepped so the
     /// statement runs to completion exactly like on the live path.
+    /// A row iteration error is returned to the entry handler, which rolls back that entry and
+    /// moves on. Ignoring it would commit a boundary for a statement that did not finish.
     fn apply_execute_returning(
         txn: &Transaction<'_>,
         sql: &str,
@@ -1496,47 +1539,70 @@ impl SQLiteSnapshotBuilder {
     /// without `flock` must fail the build loudly instead of silently downgrading it to a fresh
     /// copy, which would pay double storage on every rebuild while hiding the cause. The lock
     /// lives on `{name}.lock`, so the rebuild's own SQLite writes never contend with it.
-    async fn try_lock_exclusive_file(path: &str) -> Result<Option<StdFile>, io::Error> {
+    ///
+    /// `flock` has no tokio equivalent: it needs a `std::fs::File`, and both opening the sidecar
+    /// and calling `try_lock()` are blocking syscalls. They run inside `spawn_blocking` so the
+    /// async executor is never blocked. `try_lock()` itself is `flock(LOCK_EX | LOCK_NB)` and
+    /// returns `WouldBlock` immediately, but the file open before it is a blocking syscall,
+    /// especially on Windows where the locking path differs from `flock`.
+    async fn try_lock_exclusive_file(path: &str) -> Result<Option<SnapshotLock>, io::Error> {
         let path = path.to_string();
-        task::spawn_blocking(move || {
-            let lock = Self::lease_file(&path)?;
-            match lock.try_lock() {
-                Ok(()) => Ok(Some(lock)),
-                // The lock would block, so a shared streaming lease holds this snapshot.
-                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-                Err(std::fs::TryLockError::Error(err)) => Err(io::Error::other(format!(
-                    "locking snapshot lease {path}: {err}"
-                ))),
-            }
-        })
-        .await
-        .map_err(|err| io::Error::other(format!("lock task panicked: {err}")))?
+        task::spawn_blocking(move || Self::try_lock_exclusive_file_blocking(&path))
+            .await
+            .map_err(|err| io::Error::other(format!("lock task panicked: {err}")))?
+    }
+
+    /// Sync version of [`Self::try_lock_exclusive_file`] for callers already inside a
+    /// `spawn_blocking` closure. Never call this from async context directly.
+    fn try_lock_exclusive_file_blocking(path: &str) -> Result<Option<SnapshotLock>, io::Error> {
+        let lock = Self::lease_file_blocking(path)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(SnapshotLock(lock))),
+            // The lock would block, so a shared streaming lease holds this snapshot.
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(err)) => Err(io::Error::other(format!(
+                "locking snapshot lease {path}: {err}"
+            ))),
+        }
     }
 
     /// Copies one snapshot file to another with a plain file copy. A published snapshot is closed
     /// cleanly, its WAL checkpointed and gone, so the raw bytes are already a consistent standalone
     /// database, and copying the file neither opens the source nor disturbs its concurrent readers.
-    async fn copy_snapshot_file(source: &str, dest: &str) -> Result<(), io::Error> {
+    pub(crate) async fn copy_snapshot_file(source: &str, dest: &str) -> Result<(), io::Error> {
         let source = source.to_string();
         let dest = dest.to_string();
         task::spawn_blocking(move || -> Result<(), io::Error> {
-            std::fs::copy(&source, &dest).map_err(|err| {
-                io::Error::other(format!("copy snapshot {source} to {dest}: {err}"))
-            })?;
-            // Make the copied bytes durable before the caller renames the file into place, so even
-            // an empty replay window, which skips the rebuild fsync, publishes a complete file.
-            Self::sync_file_bytes(&dest)
-                .map_err(|err| io::Error::other(format!("sync copied snapshot {dest}: {err}")))?;
-            Ok(())
+            let result = (|| -> Result<(), io::Error> {
+                // A destination can be reused after a crash. Remove its old main file and every
+                // SQLite sidecar before copying, otherwise opening the new copy can recover stale
+                // WAL frames over the new page layout.
+                super::remove_sqlite_files_blocking(Path::new(&dest), true)?;
+                std::fs::copy(&source, &dest).map_err(|err| {
+                    io::Error::other(format!("copy snapshot {source} to {dest}: {err}"))
+                })?;
+                // Make the copied bytes durable before the caller renames the file into place, so
+                // even an empty replay window, which skips the rebuild fsync, publishes a complete
+                // file.
+                Self::sync_file_bytes_blocking(&dest).map_err(|err| {
+                    io::Error::other(format!("sync copied snapshot {dest}: {err}"))
+                })?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = super::remove_sqlite_files_blocking(Path::new(&dest), true);
+            }
+            result
         })
         .await
         .map_err(|err| io::Error::other(format!("copy task panicked: {err}")))?
     }
 
-    /// Flushes a file's bytes to disk.  Windows requires a writable handle to flush a file, the same
-    /// rule `sync_file_data` in helpers and the writer's publish path follow, so the handle asks for
-    /// write access there alone and stays read-only everywhere else.
-    fn sync_file_bytes(path: &str) -> Result<(), io::Error> {
+    /// Flushes a file's bytes to disk. Blocking: call only from inside `spawn_blocking`. Windows
+    /// requires a writable handle to flush a file, the same rule `sync_file_data` in helpers and
+    /// the writer's publish path follow, so the handle asks for write access there alone and stays
+    /// read-only everywhere else.
+    pub(crate) fn sync_file_bytes_blocking(path: &str) -> Result<(), io::Error> {
         std::fs::OpenOptions::new()
             .read(true)
             .write(cfg!(windows))
@@ -1547,10 +1613,10 @@ impl SQLiteSnapshotBuilder {
     /// fsyncs a directory, so a rename or a removal inside it survives a crash. Windows cannot open
     /// a directory handle through std at all - the open would fail with access denied - so there this
     /// is a no-op and the durability of folder entries rides on the file-level syncs, exactly like
-    /// `atomic_file_switch` in helpers.
-    async fn fsync_dir(dir: &str) -> Result<(), io::Error> {
+    /// `atomic_file_switch` in helpers. Blocking: call only from inside `spawn_blocking`.
+    pub(crate) fn fsync_dir_blocking(dir: &str) -> Result<(), io::Error> {
         #[cfg(unix)]
-        fs::File::open(dir).await?.sync_data().await?;
+        StdFile::open(dir)?.sync_data()?;
         #[cfg(not(unix))]
         let _ = dir;
         Ok(())
@@ -1579,7 +1645,7 @@ mod tests {
     use openraft::impls::leader_id_adv::LeaderId;
     use openraft::type_config::alias::LogIdOf;
 
-    fn execute_entry(index: u64, sql: &str, params: Params) -> EntryOf<TypeConfigSqlite> {
+    fn entry(index: u64, query: QueryWrite) -> EntryOf<TypeConfigSqlite> {
         EntryOf::<TypeConfigSqlite> {
             log_id: LogIdOf::<TypeConfigSqlite> {
                 leader_id: LeaderId {
@@ -1588,11 +1654,78 @@ mod tests {
                 },
                 index,
             },
-            payload: EntryPayload::Normal(QueryWrite::Execute(state_machine::Query {
+            payload: EntryPayload::Normal(query),
+        }
+    }
+
+    fn execute_entry(index: u64, sql: &str, params: Params) -> EntryOf<TypeConfigSqlite> {
+        entry(
+            index,
+            QueryWrite::Execute(state_machine::Query {
                 sql: std::borrow::Cow::Owned(sql.to_string()),
                 params,
-            })),
-        }
+            }),
+        )
+    }
+
+    fn returning_entry(index: u64, sql: &str) -> EntryOf<TypeConfigSqlite> {
+        entry(
+            index,
+            QueryWrite::ExecuteReturning(state_machine::Query {
+                sql: std::borrow::Cow::Owned(sql.to_string()),
+                params: vec![],
+            }),
+        )
+    }
+
+    #[test]
+    fn returning_row_error_skips_the_boundary_and_continues() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS _metadata
+             (
+                 key  TEXT    NOT NULL
+                     CONSTRAINT _metadata_pk
+                         PRIMARY KEY,
+                 data BLOB    NOT NULL
+             )",
+        )
+        .unwrap();
+        let mut membership = StoredMembershipOf::<TypeConfigSqlite>::default();
+
+        // The third branch fails only after the first row has been returned. A swallowed row
+        // error would stamp entry 1 and commit it, while the correct path rolls it back.
+        let failing = returning_entry(
+            1,
+            "SELECT 1 AS id UNION ALL SELECT 2 AS id \
+             UNION ALL SELECT abs(-9223372036854775808) AS id",
+        );
+        SQLiteSnapshotBuilder::apply_chunk(&mut conn, vec![failing], &mut membership, "test-id")
+            .expect("a row iteration error must not fail the chunk");
+
+        let count = |conn: &rusqlite::Connection, sql: &str| -> i64 {
+            conn.query_row(sql, (), |row| row.get(0)).unwrap()
+        };
+        assert_eq!(
+            count(&conn, "SELECT count(*) FROM _metadata"),
+            0,
+            "the failed returning entry must not commit a boundary"
+        );
+
+        let healthy = execute_entry(2, "INSERT INTO t (id) VALUES (7)", vec![]);
+        SQLiteSnapshotBuilder::apply_chunk(&mut conn, vec![healthy], &mut membership, "test-id")
+            .expect("the chunk must continue after the failed entry");
+        assert_eq!(
+            count(&conn, "SELECT count(*) FROM t"),
+            1,
+            "the later healthy entry still replays"
+        );
+        assert_eq!(
+            count(&conn, "SELECT count(*) FROM _metadata"),
+            1,
+            "only the healthy entry commits a boundary"
+        );
     }
 
     /// A deferred foreign key violation is reported by SQLite at COMMIT time, not at the statement.
@@ -1698,58 +1831,78 @@ mod tests {
     #[tokio::test]
     async fn sweep_keeps_the_receive_file_and_reaps_debris() {
         let dir = std::env::temp_dir().join(format!("hiqlite-sweep-{}", Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir).await.unwrap();
         let published = Uuid::now_v7().to_string();
         let live = Uuid::now_v7().to_string();
-        std::fs::write(dir.join(SNAPSHOT_RECEIVE_FILE), b"stream head").unwrap();
-        std::fs::write(dir.join(&published), b"published snapshot").unwrap();
-        std::fs::write(dir.join("aborted-publish.tmp"), b"debris").unwrap();
+        fs::write(dir.join(SNAPSHOT_RECEIVE_FILE), b"stream head")
+            .await
+            .unwrap();
+        fs::write(dir.join(&published), b"published snapshot")
+            .await
+            .unwrap();
+        fs::write(dir.join("aborted-publish.tmp"), b"debris")
+            .await
+            .unwrap();
         // The staged copy of a crashed fresh-copy build and its sidecars: none of it ever
         // published, so all three are debris.
-        std::fs::write(dir.join(format!("{published}~")), b"staged copy").unwrap();
-        std::fs::write(dir.join(format!("{published}~-wal")), b"staged wal").unwrap();
-        std::fs::write(dir.join(format!("{published}~-shm")), b"staged shm").unwrap();
+        fs::write(dir.join(format!("{published}~")), b"staged copy")
+            .await
+            .unwrap();
+        fs::write(dir.join(format!("{published}~-wal")), b"staged wal")
+            .await
+            .unwrap();
+        fs::write(dir.join(format!("{published}~-shm")), b"staged shm")
+            .await
+            .unwrap();
         // A WAL sidecar of a live snapshot stays: opening the snapshot in read-write mode recovers
         // and deletes it, which is exactly what a crashed build needs.
-        std::fs::write(dir.join(&live), b"live snapshot").unwrap();
-        std::fs::write(dir.join(format!("{live}-wal")), b"live wal").unwrap();
+        fs::write(dir.join(&live), b"live snapshot").await.unwrap();
+        fs::write(dir.join(format!("{live}-wal")), b"live wal")
+            .await
+            .unwrap();
 
         SQLiteSnapshotBuilder::sweep(dir.to_str().unwrap()).await;
 
         assert!(
-            dir.join(SNAPSHOT_RECEIVE_FILE).exists(),
+            fs::metadata(dir.join(SNAPSHOT_RECEIVE_FILE)).await.is_ok(),
             "the receive file of a peer stream must survive the sweep"
         );
         assert!(
-            dir.join(&published).exists(),
+            fs::metadata(dir.join(&published)).await.is_ok(),
             "a UUID snapshot is not debris"
         );
         assert!(
-            !dir.join("aborted-publish.tmp").exists(),
+            fs::metadata(dir.join("aborted-publish.tmp")).await.is_err(),
             "staged debris of an aborted operation must go"
         );
         assert!(
-            !dir.join(format!("{published}~")).exists(),
+            fs::metadata(dir.join(format!("{published}~")))
+                .await
+                .is_err(),
             "the staged copy of a crashed build must go"
         );
         assert!(
-            !dir.join(format!("{published}~-wal")).exists(),
+            fs::metadata(dir.join(format!("{published}~-wal")))
+                .await
+                .is_err(),
             "the WAL sidecar of a never-published staged copy must go"
         );
         assert!(
-            !dir.join(format!("{published}~-shm")).exists(),
+            fs::metadata(dir.join(format!("{published}~-shm")))
+                .await
+                .is_err(),
             "the shm sidecar of a never-published staged copy must go"
         );
         assert!(
-            dir.join(&live).exists(),
+            fs::metadata(dir.join(&live)).await.is_ok(),
             "a live snapshot survives the sweep"
         );
         assert!(
-            dir.join(format!("{live}-wal")).exists(),
+            fs::metadata(dir.join(format!("{live}-wal"))).await.is_ok(),
             "the WAL sidecar of a live snapshot stays for crash recovery"
         );
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir).await;
     }
 
     /// The exclusive lease guard tells a held lease from a broken one: a shared streaming lease
@@ -1758,9 +1911,9 @@ mod tests {
     #[tokio::test]
     async fn exclusive_lease_guard_tells_held_from_broken() {
         let dir = std::env::temp_dir().join(format!("hiqlite-lease-{}", Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir).await.unwrap();
         let path = dir.join("snapshot").to_string_lossy().into_owned();
-        std::fs::write(&path, b"").unwrap();
+        fs::write(&path, b"").await.unwrap();
 
         // A shared lease holds the snapshot: the guard reports it as held, never as a failure.
         let lease = SQLiteSnapshotBuilder::publish_lease(&path).await.unwrap();
@@ -1772,15 +1925,17 @@ mod tests {
 
         // An unopenable lease file fails loudly instead of degrading to a fresh copy.
         let broken_path = dir.join("broken").to_string_lossy().into_owned();
-        std::fs::write(&broken_path, b"").unwrap();
-        std::fs::create_dir(SQLiteSnapshotBuilder::lease_path(&broken_path)).unwrap();
+        fs::write(&broken_path, b"").await.unwrap();
+        fs::create_dir(SQLiteSnapshotBuilder::lease_path(&broken_path))
+            .await
+            .unwrap();
         let broken = SQLiteSnapshotBuilder::try_lock_exclusive_file(&broken_path).await;
         assert!(
             broken.is_err(),
             "an unopenable lease file must fail the build: {broken:?}"
         );
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir).await;
     }
 
     /// A momentary read failure on the boundary row is not absence: it propagates so the build

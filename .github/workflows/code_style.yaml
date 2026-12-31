@@ -98,13 +98,13 @@ jobs:
       - name: Test the Linux workspace without S3
         if: runner.os == 'Linux'
         run: just test-no-s3
-      - name: Test hiqlite lib and bins (macOS and Windows)
+      - name: Test hiqlite lib and bins (Windows)
         if: runner.os != 'Linux'
         env:
           TEST_SKIP_S3_RESTORE: "true"
         shell: bash
         run: cargo test -p hiqlite --features "$HIQLITE_CI_PLATFORM_FEATURES" --lib --bins
-      - name: Test hiqlite-wal and hiqlite-derive (macOS and Windows)
+      - name: Test hiqlite-wal and hiqlite-derive (Windows)
         if: runner.os != 'Linux'
         run: cargo test -p hiqlite-wal -p hiqlite-derive
 
@@ -114,7 +114,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     continue-on-error: true

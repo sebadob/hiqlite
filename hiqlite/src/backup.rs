@@ -14,6 +14,7 @@ use std::env;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio::{fs, task, time};
 use tracing::{debug, error, info, warn};
 
@@ -351,10 +352,23 @@ pub(crate) async fn backup_local_cleanup(
         let name = entry.file_name();
         if let Some(s_orig) = name.to_str() {
             // A backup is written to a temp file named "...sqlite~" and renamed into
-            // place; a crash between the two orphans that temp file. Strip the trailing
-            // '~' so it is judged by the same age rule as its final-name counterpart:
-            // old orphans are reclaimed, while an in-progress backup (fresh ts) is kept.
-            let s = s_orig.strip_suffix('~').unwrap_or(s_orig);
+            // place. A crash between the two orphans that temp file and its SQLite sidecars.
+            // Strip the sidecar suffix and the trailing '~' so every artifact is judged by the
+            // same age rule as its final-name counterpart: old orphans are reclaimed, while an
+            // in-progress backup (fresh ts) is kept. A final backup's own sidecar is not a temp
+            // artifact and is deliberately not matched here.
+            let s = if let Some(base) = s_orig
+                .strip_suffix("-wal")
+                .or_else(|| s_orig.strip_suffix("-shm"))
+                .or_else(|| s_orig.strip_suffix("-journal"))
+            {
+                match base.strip_suffix('~') {
+                    Some(base) => base,
+                    None => s_orig,
+                }
+            } else {
+                s_orig.strip_suffix('~').unwrap_or(s_orig)
+            };
 
             // same rule as on S3: a name that is not exactly ours is never removed
             let Some(ts) = backup_ts_from_name(s, backup_file_prefix) else {
@@ -906,6 +920,8 @@ pub async fn restore_backup_finish(
     info!("restore_backup_finish task successful");
 }
 
+type BackupWaiterSlot = Option<((NodeId, i64), oneshot::Sender<Result<(), Error>>)>;
+
 /// What this node knows about its backups, for `GET /backup` and `/metrics`.
 ///
 /// Each node creates its own local backup when a backup entry is applied, and the last local
@@ -916,12 +932,46 @@ pub async fn restore_backup_finish(
 /// nodes report it, and it survives a restart.
 #[derive(Debug)]
 pub(crate) struct BackupStatus {
-    inner: std::sync::Mutex<BackupStatusInner>,
+    inner: tokio::sync::Mutex<BackupStatusInner>,
+    /// Serializes backup requests from the first Raft write until the local result arrives.
+    backup_lock: tokio::sync::Mutex<()>,
+    /// The one caller waiting for the local result of a backup attempt.
+    waiter: std::sync::Mutex<BackupWaiterSlot>,
     #[cfg(feature = "s3")]
     s3_latest_path: std::path::PathBuf,
     /// Serializes writes of `s3_latest_path`.
     #[cfg(feature = "s3")]
     persist_lock: tokio::sync::Mutex<()>,
+}
+
+/// A caller waiting for the local result of one backup attempt. Register it with
+/// [`BackupStatus::register_waiter`] before the Raft write. The apply path takes the sender and
+/// hands it to the backup task, which completes it after this node's local backup was written.
+pub(crate) struct BackupWaiter {
+    status: Arc<BackupStatus>,
+    node_id: NodeId,
+    ts: i64,
+    rx: Option<oneshot::Receiver<Result<(), Error>>>,
+}
+
+impl BackupWaiter {
+    /// Waits for the local backup result. A backup task that stops without reporting (for
+    /// example after a panic or shutdown) drops its sender, so this becomes an error instead of a
+    /// hang.
+    pub(crate) async fn wait(mut self) -> Result<(), Error> {
+        let rx = self
+            .rx
+            .take()
+            .expect("backup waiter receiver is only taken once");
+        rx.await
+            .map_err(|_| Error::Error("backup task stopped before reporting its result".into()))?
+    }
+}
+
+impl Drop for BackupWaiter {
+    fn drop(&mut self) {
+        self.status.remove_waiter(self.node_id, self.ts);
+    }
 }
 
 #[derive(Debug, Default, Clone, serde::Serialize)]
@@ -987,7 +1037,9 @@ impl BackupStatus {
         let _ = backup_path;
 
         Self {
-            inner: std::sync::Mutex::new(BackupStatusInner::default()),
+            inner: tokio::sync::Mutex::new(BackupStatusInner::default()),
+            backup_lock: tokio::sync::Mutex::new(()),
+            waiter: std::sync::Mutex::new(None),
             #[cfg(feature = "s3")]
             s3_latest_path: Path::new(backup_path).join(S3_LATEST_FILE),
             #[cfg(feature = "s3")]
@@ -1014,26 +1066,85 @@ impl BackupStatus {
                 return;
             }
         };
-        self.update(|s| s.s3_latest = Some(latest));
+        self.update(|s| s.s3_latest = Some(latest)).await;
     }
 
-    fn update<R>(&self, f: impl FnOnce(&mut BackupStatusInner) -> R) -> R {
-        // a poisoned lock only means a panic happened while recording, the data is still usable
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    async fn update<R>(&self, f: impl FnOnce(&mut BackupStatusInner) -> R) -> R {
+        let mut inner = self.inner.lock().await;
         f(&mut inner)
     }
 
-    pub(crate) fn backup_ok(&self, file: &str) {
-        self.update(|s| s.last_backup = Some(BackupEvent::now(file, None)));
+    /// Waits until no other backup request is in flight on this node. Hold the guard until the
+    /// local backup result has arrived.
+    pub(crate) async fn lock_backup(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.backup_lock.lock().await
     }
 
-    pub(crate) fn backup_failed(&self, file: &str, err: &Error) {
+    /// Registers a caller that waits for the local result of the backup `(node_id, ts)`. Call this
+    /// before the Raft write; the apply path takes the sender and the backup task completes it.
+    pub(crate) fn register_waiter(self: &Arc<Self>, node_id: NodeId, ts: i64) -> BackupWaiter {
+        let (tx, rx) = oneshot::channel();
+        let previous = self
+            .waiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(((node_id, ts), tx));
+        debug_assert!(
+            previous.is_none(),
+            "backup requests must be serialized by lock_backup"
+        );
+        BackupWaiter {
+            status: self.clone(),
+            node_id,
+            ts,
+            rx: Some(rx),
+        }
+    }
+
+    /// Takes the waiter registered for `(node_id, ts)`. The apply path calls this once per applied
+    /// backup entry, so a duplicate or a pre-check failure can complete its waiter directly.
+    pub(crate) fn take_waiter(
+        &self,
+        node_id: NodeId,
+        ts: i64,
+    ) -> Option<oneshot::Sender<Result<(), Error>>> {
+        let mut waiter = self
+            .waiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if waiter
+            .as_ref()
+            .is_some_and(|((id, timestamp), _)| *id == node_id && *timestamp == ts)
+        {
+            waiter.take().map(|(_, tx)| tx)
+        } else {
+            None
+        }
+    }
+
+    fn remove_waiter(&self, node_id: NodeId, ts: i64) {
+        let mut waiter = self
+            .waiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if waiter
+            .as_ref()
+            .is_some_and(|((id, timestamp), _)| *id == node_id && *timestamp == ts)
+        {
+            waiter.take();
+        }
+    }
+
+    pub(crate) async fn backup_ok(&self, file: &str) {
+        self.update(|s| s.last_backup = Some(BackupEvent::now(file, None)))
+            .await;
+    }
+
+    pub(crate) async fn backup_failed(&self, file: &str, err: &Error) {
         self.update(|s| {
             s.last_backup_error = Some(BackupEvent::now(file, Some(err.to_string())));
-        });
+        })
+        .await;
     }
 
     /// Records `object` as being on S3 and persists it, unless a newer backup is known already.
@@ -1044,13 +1155,15 @@ impl BackupStatus {
             ts,
             confirmed_at: Timestamp::now().as_second(),
         };
-        let is_newer = self.update(|s| {
-            if s.s3_latest.as_ref().is_some_and(|l| l.ts >= ts) {
-                return false;
-            }
-            s.s3_latest = Some(latest.clone());
-            true
-        });
+        let is_newer = self
+            .update(|s| {
+                if s.s3_latest.as_ref().is_some_and(|l| l.ts >= ts) {
+                    return false;
+                }
+                s.s3_latest = Some(latest.clone());
+                true
+            })
+            .await;
         if !is_newer {
             return;
         }
@@ -1058,7 +1171,7 @@ impl BackupStatus {
         // Two confirmations may race here. The lock keeps their writes apart, and each one writes
         // whatever is newest by the time it holds it, so an older backup never ends up on disk.
         let _guard = self.persist_lock.lock().await;
-        let Some(latest) = self.get().s3_latest else {
+        let Some(latest) = self.get().await.s3_latest else {
             return;
         };
         if let Err(err) = self.persist_s3_latest(&latest).await {
@@ -1071,10 +1184,11 @@ impl BackupStatus {
     }
 
     #[cfg(feature = "s3")]
-    pub(crate) fn s3_failed(&self, object: &str, err: &str) {
+    pub(crate) async fn s3_failed(&self, object: &str, err: &str) {
         self.update(|s| {
             s.s3_error = Some(BackupEvent::now(object, Some(err.to_string())));
-        });
+        })
+        .await;
     }
 
     /// Writes into a temp file and moves it into place, so a crash never leaves half a file.
@@ -1085,11 +1199,8 @@ impl BackupStatus {
         fs::rename(&tmp, &self.s3_latest_path).await
     }
 
-    pub(crate) fn get(&self) -> BackupStatusInner {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+    pub(crate) async fn get(&self) -> BackupStatusInner {
+        self.inner.lock().await.clone()
     }
 }
 
@@ -1131,10 +1242,12 @@ pub(crate) async fn await_s3_backup(
                 "Backup {object} did not show up on S3 within {} minutes",
                 timeout / 60
             );
-            status.s3_failed(
-                &object,
-                &format!("not found on S3 within {} minutes", timeout / 60),
-            );
+            status
+                .s3_failed(
+                    &object,
+                    &format!("not found on S3 within {} minutes", timeout / 60),
+                )
+                .await;
             return;
         }
         wait = (wait * 2).min(Duration::from_mins(5));
@@ -1147,7 +1260,7 @@ pub(crate) async fn await_s3_backup(
 /// limited to this node's backup prefix, so it never walks the rest of the bucket.
 #[cfg(feature = "s3")]
 pub(crate) async fn seed_s3_latest(s3: Arc<S3Config>, status: Arc<BackupStatus>, prefix: String) {
-    if status.get().s3_latest.is_some() {
+    if status.get().await.s3_latest.is_some() {
         return;
     }
     let list = match s3.bucket.list(&format!("{prefix}_"), None).await {
@@ -1276,6 +1389,7 @@ impl BackupInfo {
 #[cfg(test)]
 mod tests {
     use super::{backup_file_name, backup_ts_from_name, is_valid_file_prefix};
+    use tokio::fs;
 
     /// The next run after `now` for `expr`, both in UTC.
     fn next_run(expr: &str, now: &str) -> String {
@@ -1348,13 +1462,13 @@ mod tests {
     #[tokio::test]
     async fn local_restore_stages_a_separate_copy_of_a_read_only_backup() {
         let directory = std::env::temp_dir().join(uuid::Uuid::now_v7().to_string());
-        std::fs::create_dir(&directory).unwrap();
+        fs::create_dir(&directory).await.unwrap();
         let source = directory.join("backup.sqlite");
-        std::fs::write(&source, b"backup").unwrap();
-        let original = std::fs::metadata(&source).unwrap().permissions();
+        fs::write(&source, b"backup").await.unwrap();
+        let original = fs::metadata(&source).await.unwrap().permissions();
         let mut permissions = original.clone();
         permissions.set_readonly(true);
-        std::fs::set_permissions(&source, permissions).unwrap();
+        fs::set_permissions(&source, permissions).await.unwrap();
 
         let staged = super::stage_local_backup(
             source.to_str().unwrap().to_owned(),
@@ -1364,10 +1478,10 @@ mod tests {
         .unwrap();
         super::sync_file_data(&staged).await.unwrap();
         assert_ne!(std::path::Path::new(&staged), source.as_path());
-        assert_eq!(std::fs::read(staged).unwrap(), b"backup");
-        assert_eq!(std::fs::read(&source).unwrap(), b"backup");
-        std::fs::set_permissions(source, original).unwrap();
-        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(fs::read(staged).await.unwrap(), b"backup");
+        assert_eq!(fs::read(&source).await.unwrap(), b"backup");
+        fs::set_permissions(source, original).await.unwrap();
+        let _ = fs::remove_dir_all(directory).await;
     }
 
     #[tokio::test]
@@ -1403,34 +1517,77 @@ mod tests {
         use super::BackupStatus;
 
         let dir = "test_data/backup_status_s3_latest";
-        let _ = std::fs::remove_dir_all(dir);
-        std::fs::create_dir_all(dir).unwrap();
+        let _ = fs::remove_dir_all(dir).await;
+        fs::create_dir_all(dir).await.unwrap();
 
         let status = BackupStatus::new(dir);
         status.load_s3_latest().await;
-        assert!(status.get().s3_latest.is_none());
+        assert!(status.get().await.s3_latest.is_none());
 
         status.s3_confirmed("bkp_1_200.sqlite", 200).await;
         status.s3_confirmed("bkp_1_100.sqlite", 100).await;
-        assert_eq!(status.get().s3_latest.unwrap().object, "bkp_1_200.sqlite");
+        assert_eq!(
+            status.get().await.s3_latest.unwrap().object,
+            "bkp_1_200.sqlite"
+        );
 
         let restarted = BackupStatus::new(dir);
         restarted.load_s3_latest().await;
-        let latest = restarted.get().s3_latest.unwrap();
+        let latest = restarted.get().await.s3_latest.unwrap();
         assert_eq!(latest.object, "bkp_1_200.sqlite");
         assert_eq!(latest.ts, 200);
 
-        restarted.s3_failed("bkp_1_300.sqlite", "not found");
-        assert_eq!(restarted.get().s3_latest.unwrap().ts, 200);
-        assert_eq!(restarted.get().s3_error.unwrap().file, "bkp_1_300.sqlite");
+        restarted.s3_failed("bkp_1_300.sqlite", "not found").await;
+        assert_eq!(restarted.get().await.s3_latest.unwrap().ts, 200);
+        assert_eq!(
+            restarted.get().await.s3_error.unwrap().file,
+            "bkp_1_300.sqlite"
+        );
 
         // a broken file is ignored, it never stops the node from starting
-        std::fs::write(format!("{dir}/s3_latest.json"), b"{").unwrap();
+        fs::write(format!("{dir}/s3_latest.json"), b"{")
+            .await
+            .unwrap();
         let broken = BackupStatus::new(dir);
         broken.load_s3_latest().await;
-        assert!(broken.get().s3_latest.is_none());
+        assert!(broken.get().await.s3_latest.is_none());
 
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn local_cleanup_reaps_orphaned_temp_sidecars() {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.tmp")
+            .join(format!("hiqlite-backup-cleanup-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&directory).await.unwrap();
+        let base = "backup_node_1_1750000000.sqlite";
+        for suffix in ["~", "~-wal", "~-shm", "~-journal"] {
+            fs::write(directory.join(format!("{base}{suffix}")), b"stale")
+                .await
+                .unwrap();
+        }
+        // A final backup's own sidecar is not an orphaned temp artifact.
+        fs::write(directory.join(format!("{base}-wal")), b"live")
+            .await
+            .unwrap();
+
+        super::backup_local_cleanup(
+            directory.to_string_lossy().into_owned(),
+            std::time::Duration::ZERO,
+            "backup_node",
+        )
+        .await
+        .unwrap();
+
+        for suffix in ["~", "~-wal", "~-shm", "~-journal"] {
+            assert!(
+                !directory.join(format!("{base}{suffix}")).exists(),
+                "orphaned temp artifact {suffix} was not reaped"
+            );
+        }
+        assert!(directory.join(format!("{base}-wal")).exists());
+        let _ = fs::remove_dir_all(&directory).await;
     }
 
     #[test]

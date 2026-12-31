@@ -39,14 +39,16 @@ impl Client {
     /// encrypt and push it to s3 storage. This is why you will typically only see the leaders
     /// node id inside your bucket and not the other ones.
     ///
-    /// The backup will be created in the background and run on other threads. This means it will
-    /// not be finished immediately when this function returns.
+    /// The local backup of the node that handles the request is created on a background task and
+    /// this call waits for its result. The optional S3 push and the local cleanup continue in the
+    /// background. A failed local backup is recorded in the backup status and the metrics and
+    /// returned here.
     ///
     /// # Errors
     ///
-    /// [`Error::RateLimit`] when the DB request rate limit is exhausted. Then the [`Error`] of
-    /// the backup run itself: a Raft write error, [`Error::Error`] for a backup file the local
-    /// disk refuses to write, [`Error::S3`] for a failed upload, and exactly one re-send after
+    /// [`Error::RateLimit`] when the DB request rate limit is exhausted, [`Error::Error`] when the
+    /// backups directory is missing or the local backup cannot be created, a Raft write error when
+    /// the backup request cannot be committed to the log, and exactly one re-send after
     /// [`Error::LeaderChange`].
     #[cold]
     pub async fn backup(&self) -> Result<(), Error> {
@@ -93,6 +95,11 @@ impl Client {
         let ts = Timestamp::now().as_second();
 
         if let Some(state) = self.is_leader_db_with_state() {
+            let _guard = state.raft_db.backup_status.lock_backup().await;
+            let waiter = state
+                .raft_db
+                .backup_status
+                .register_waiter(current_leader, ts);
             let res = Self::client_write_local(
                 &state.raft_db.raft,
                 QueryWrite::Backup((current_leader, ts)),
@@ -100,7 +107,8 @@ impl Client {
             .await?;
             let resp: Response = res.data;
             match resp {
-                Response::Backup(res) => res,
+                Response::Backup(Ok(())) => waiter.wait().await,
+                Response::Backup(Err(err)) => Err(err),
                 _ => unreachable!(),
             }
         } else {
