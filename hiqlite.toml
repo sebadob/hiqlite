@@ -209,6 +209,19 @@ cache_storage_disk = true
 # overwritten by: HQL_LOGS_UNTIL_SNAPSHOT
 logs_until_snapshot = 100000
 
+# The Raft heartbeat interval for both the DB and the cache Raft.
+# The election timeouts derive from it automatically: the min is 2x this
+# interval and the max 2x the min. A higher value tolerates slower or
+# busier networks better, but a leader failover takes longer.
+# With the default, a leader that stops answering is detected after
+# 1.2 to 1.6 seconds of silence, and a switchover completes in
+# roughly two seconds.
+#
+# value type: duration string, e.g. "200ms"
+# default: 200ms
+# overwritten by: HQL_HEARTBEAT_INTERVAL
+heartbeat_interval = "200ms"
+
 # The `tls_auto_certificates` will generate self-signed TLS
 # certificates for internal Raft and API traffic. Clients do not
 # validate these certificates: the traffic is encrypted, but no

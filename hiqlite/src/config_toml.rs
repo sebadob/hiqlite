@@ -1,4 +1,4 @@
-use crate::config::RateLimitConfig;
+use crate::config::{DEFAULT_HEARTBEAT_INTERVAL, RateLimitConfig};
 use crate::helpers::parse_duration;
 use crate::tls::{ServerTlsConfig, ServerTlsConfigCerts};
 use crate::{Error, Node, NodeConfig, NodeMarkers, default_read_pool_size};
@@ -214,6 +214,14 @@ impl NodeConfig {
             "HQL_LOGS_UNTIL_SNAPSHOT",
         )?
         .unwrap_or(100_000);
+
+        let heartbeat_interval = t_duration(
+            &mut map,
+            t_name,
+            "heartbeat_interval",
+            "HQL_HEARTBEAT_INTERVAL",
+        )?
+        .unwrap_or(DEFAULT_HEARTBEAT_INTERVAL);
 
         let tls_auto_certificates = t_bool(
             &mut map,
@@ -493,7 +501,10 @@ impl NodeConfig {
             wal_size,
             #[cfg(feature = "cache")]
             cache_storage_disk,
-            raft_config: NodeConfig::default_raft_config(logs_until_snapshot),
+            raft_config: NodeConfig::raft_config_with_heartbeat(
+                logs_until_snapshot,
+                heartbeat_interval,
+            ),
             tls_raft,
             tls_api,
             secret_raft,
