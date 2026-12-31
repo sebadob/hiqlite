@@ -115,20 +115,44 @@ async fn set_path_access(path: &str, mode: u32) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-async fn connect_external(
-    path: String,
-    filename: String,
+/// Opens the writer connection inside a blocking task. Keeping this synchronous makes the
+/// caller's guard ownership explicit: the task cannot outlive its owner lock on cancellation.
+fn open_external_connection_blocking(
+    db_dir: &Path,
+    filename: &str,
     synchronous: &'static str,
     prepared_statement_cache_capacity: usize,
 ) -> Result<Connection, ExternalError> {
-    task::spawn_blocking(move || {
-        let conn = Connection::open(Path::new(&path).join(filename))?;
-        apply_external_write_pragmas(&conn, synchronous, prepared_statement_cache_capacity)?;
-        overwrite_non_deterministic_functions(&conn);
-        Ok::<_, rusqlite::Error>(conn)
-    })
-    .await?
-    .map_err(ExternalError::from)
+    let conn = Connection::open(db_dir.join(filename))?;
+    apply_external_write_pragmas(&conn, synchronous, prepared_statement_cache_capacity)?;
+    overwrite_non_deterministic_functions(&conn);
+    Ok(conn)
+}
+
+/// Opens one read connection inside a blocking task. `NO_MUTEX` is the promise that one thread
+/// touches one connection: the connection moves into the read actor that owns it. `URI` is what
+/// `Connection::open` passes, and it stays, so a `file:`-style path keeps parsing as a URI.
+fn open_read_connection_blocking(
+    path: &Path,
+    prepared_statement_cache_capacity: usize,
+) -> Result<Connection, ExternalError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    conn.pragma_update(None, "query_only", true)?;
+    conn.busy_timeout(Duration::from_secs(30))?;
+    conn.set_prepared_statement_cache_capacity(prepared_statement_cache_capacity);
+    // The warm-up belongs to the open: a connection only joins the pool once it has answered a
+    // query, so the first read of a caller does not pay for the first page reads of a cold file.
+    // It reads the schema because that is the first real page read a connection can make -
+    // `SELECT 1` touches no file at all.
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    Ok(conn)
 }
 
 async fn connect_read_conns_once(
@@ -143,27 +167,7 @@ async fn connect_read_conns_once(
         let path = path.clone();
         connections.push(
             task::spawn_blocking(move || {
-                // `NO_MUTEX` is the promise that one thread touches one connection: the
-                // connection moves into the read actor that owns it.  `URI` is what
-                // `Connection::open` passes, and it stays, so a `file:`-style path keeps parsing
-                // as a URI.
-                let conn = Connection::open_with_flags(
-                    path,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                        | OpenFlags::SQLITE_OPEN_URI,
-                )?;
-                conn.pragma_update(None, "query_only", true)?;
-                conn.busy_timeout(Duration::from_secs(30))?;
-                conn.set_prepared_statement_cache_capacity(prepared_statement_cache_capacity);
-                // The warm-up belongs to the open: a connection only joins the pool once it has
-                // answered a query, so the first read of a caller does not pay for the first page
-                // reads of a cold file.  It reads the schema because that is the first real page
-                // read a connection can make - `SELECT 1` touches no file at all.
-                conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
-                    row.get::<_, i64>(0)
-                })?;
-                Ok::<_, rusqlite::Error>(conn)
+                open_read_connection_blocking(&path, prepared_statement_cache_capacity)
             })
             .await??,
         );
@@ -910,14 +914,68 @@ impl InitLock {
     fn disarm(&mut self) {
         self.armed = false;
     }
+
+    /// Runs marker cleanup while the owner lock is still held. The flag is cleared even when
+    /// removal fails, matching the best-effort `Drop` behavior and preventing a second attempt
+    /// from deleting a marker another owner may have written.
+    fn cleanup(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+            self.armed = false;
+        }
+    }
 }
 
 impl Drop for InitLock {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(&self.path);
+        self.cleanup();
+    }
+}
+
+/// The owner lock and the initial-marker guard, owned by one blocking open phase or by the writer
+/// thread after a successful handoff. `Drop` cleans the marker before the owner lock is released,
+/// so a concurrent opener can never observe a marker-less projection while cleanup is still
+/// running.
+struct OpenGuards {
+    init_lock: InitLock,
+    _owner_lock: File,
+}
+
+impl OpenGuards {
+    fn new(owner_lock: File, dirty_path: PathBuf, armed: bool) -> Self {
+        Self {
+            init_lock: InitLock {
+                path: dirty_path,
+                armed,
+            },
+            _owner_lock: owner_lock,
         }
     }
+
+    fn disarm_init(&mut self) {
+        self.init_lock.disarm();
+    }
+}
+
+impl Drop for OpenGuards {
+    fn drop(&mut self) {
+        self.init_lock.cleanup();
+    }
+}
+
+struct PreparedOpen {
+    guards: OpenGuards,
+    db_existed: bool,
+}
+
+/// All resources returned by the blocking open phase. Field order is intentional: when a detached
+/// task's result is dropped after its receiver was cancelled, SQLite connections close before the
+/// owner lock and initial-marker guard are released.
+struct OpenedExternal<C> {
+    conn: Connection,
+    read_conns: Vec<Connection>,
+    state: StoredState<C>,
+    guards: OpenGuards,
 }
 
 /// Single-writer SQLite state machine driven by an existing consensus layer.
@@ -994,6 +1052,173 @@ where
         Self::open_inner(options, false, true).await
     }
 
+    /// Acquires the owner lock and prepares the initial marker in one blocking phase. The guards
+    /// stay inside this task until it returns, so cancelling the async open cannot release them
+    /// while this phase is still touching the projection.
+    fn prepare_open_blocking(
+        options: &ExternalSqliteOptions,
+        rebuild_projection: bool,
+        adopt_existing: bool,
+        base_dir: &Path,
+        db_dir: &Path,
+        dirty_path: &Path,
+    ) -> Result<PreparedOpen, ExternalError> {
+        let owner_path = base_dir.join("owner.lock");
+        let owner_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&owner_path)?;
+        match owner_lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ExternalError::Locked(owner_path));
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+        sync_file_and_parent_blocking(&owner_path)?;
+
+        let dirty_existed = std::fs::exists(dirty_path)?;
+        let rebuild_required = dirty_existed
+            && !matches!(
+                std::fs::read(dirty_path)?.as_slice(),
+                DIRTY_FULL | DIRTY_NORMAL
+            );
+
+        if adopt_existing && dirty_existed {
+            return Err(ExternalError::AdoptionNotAllowed(
+                "an external dirty marker already exists".to_string(),
+            ));
+        }
+        if rebuild_projection {
+            if !rebuild_required {
+                return Err(ExternalError::RebuildNotRequired(dirty_path.to_path_buf()));
+            }
+            remove_projection_files_blocking(db_dir, &options.filename)?;
+        } else if rebuild_required {
+            return Err(ExternalError::RebuildRequired(dirty_path.to_path_buf()));
+        }
+
+        let guards = OpenGuards::new(owner_lock, dirty_path.to_path_buf(), !dirty_existed);
+        write_dirty_marker(dirty_path, options.durability.dirty_marker())?;
+
+        let db_existed = std::fs::metadata(db_dir.join(&options.filename)).is_ok();
+        if adopt_existing && !db_existed {
+            return Err(ExternalError::AdoptionNotAllowed(
+                "the managed SQLite database does not exist".to_string(),
+            ));
+        }
+
+        Ok(PreparedOpen { guards, db_existed })
+    }
+
+    /// Runs every SQLite operation of the open in one blocking phase. `guards` is declared before
+    /// the connections on purpose: early returns drop those connections first, and a detached
+    /// successful result drops them in `OpenedExternal` field order before releasing the guards.
+    fn open_blocking(
+        prepared: PreparedOpen,
+        options: &ExternalSqliteOptions,
+        db_dir: &Path,
+        dirty_path: &Path,
+        adopt_existing: bool,
+    ) -> Result<OpenedExternal<C>, ExternalError> {
+        let PreparedOpen {
+            mut guards,
+            db_existed,
+        } = prepared;
+
+        if db_existed {
+            // The preflight opens a read-only SQLite connection and runs `quick_check` or metadata
+            // validation. The poisoned-marker write on failure is blocking std file work too.
+            let preflight_db = db_dir.join(&options.filename);
+            let preflight_result = (|| {
+                let preflight = Connection::open_with_flags(
+                    &preflight_db,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                        | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+                )?;
+                if adopt_existing {
+                    if metadata_table_exists(&preflight)? {
+                        return Err(ExternalError::AdoptionNotAllowed(
+                            "external metadata already exists".to_string(),
+                        ));
+                    }
+                    let quick_check: String =
+                        preflight.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+                    if quick_check != "ok" {
+                        return Err(ExternalError::AdoptionNotAllowed(format!(
+                            "SQLite quick_check returned {quick_check}"
+                        )));
+                    }
+                } else {
+                    require_metadata_table(&preflight)?;
+                    let state = load_state::<C>(&preflight)?;
+                    validate_configuration(&state, options, O::RECEIPT_CODEC)?;
+                    validate_receipts::<C, O>(&preflight, &state)?;
+                }
+                Ok::<(), ExternalError>(())
+            })();
+            if let Err(err) = preflight_result {
+                if requires_projection_rebuild(&err) {
+                    // Disarm from the original preflight error before any marker I/O. If only the
+                    // marker sync fails after its bytes were written, cleanup must not erase the
+                    // poison gate on the next startup.
+                    guards.disarm_init();
+                    if let Err(marker_err) = write_dirty_marker(dirty_path, DIRTY_POISONED) {
+                        return Err(ExternalError::Setup(format!(
+                            "preflight failed with {err}. Writing the poison marker also failed: \
+                             {marker_err}"
+                        )));
+                    }
+                }
+                return Err(err);
+            }
+        }
+
+        let conn = open_external_connection_blocking(
+            db_dir,
+            &options.filename,
+            options.durability.pragma_value(),
+            options.prepared_statement_cache_capacity,
+        )
+        .map_err(|err| ExternalError::Setup(err.to_string()))?;
+
+        let actual_sync: i64 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        if actual_sync != options.durability.expected_pragma_value() {
+            return Err(ExternalError::ConfigurationMismatch(format!(
+                "requested synchronous={:?}, SQLite reported {actual_sync}",
+                options.durability
+            )));
+        }
+
+        if db_existed && !adopt_existing {
+            require_metadata_table(&conn)?;
+        } else {
+            create_metadata_tables(&conn, options, O::RECEIPT_CODEC)?;
+        }
+        let state = load_state::<C>(&conn)?;
+        validate_configuration(&state, options, O::RECEIPT_CODEC)?;
+        validate_receipts::<C, O>(&conn, &state)?;
+
+        let db_path = db_dir.join(&options.filename);
+        let mut read_conns = Vec::with_capacity(options.read_pool_size);
+        for _ in 0..options.read_pool_size {
+            read_conns.push(
+                open_read_connection_blocking(&db_path, options.prepared_statement_cache_capacity)
+                    .map_err(|err| ExternalError::Pool(err.to_string()))?,
+            );
+        }
+
+        Ok(OpenedExternal {
+            conn,
+            read_conns,
+            state,
+            guards,
+        })
+    }
+
     async fn open_inner(
         options: ExternalSqliteOptions,
         rebuild_projection: bool,
@@ -1016,173 +1241,45 @@ where
             .await
             .map_err(|err| ExternalError::Setup(err.to_string()))?;
 
-        // The owner lock, dirty marker check and initial marker write are blocking std file work
-        // and `flock` syscalls with no tokio equivalent. They run inside `spawn_blocking`. The
-        // owner lock handle is `Send` and moves into the writer thread later.
-        let owner_path = base_dir.join("owner.lock");
         let dirty_path = base_dir.join("dirty");
         let active_marker = options.durability.dirty_marker();
-        let owner_path_clone = owner_path.clone();
-        let dirty_path_clone = dirty_path.clone();
-        let (owner_lock, dirty_existed, rebuild_required) = task::spawn_blocking(move || {
-            let owner_lock = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&owner_path_clone)?;
-            match owner_lock.try_lock() {
-                Ok(()) => {}
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(ExternalError::Locked(owner_path_clone));
-                }
-                Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
-            }
-            sync_file_and_parent_blocking(&owner_path_clone)?;
 
-            let dirty_existed = std::fs::exists(&dirty_path_clone)?;
-            let rebuild_required = dirty_existed
-                && !matches!(
-                    std::fs::read(&dirty_path_clone)?.as_slice(),
-                    DIRTY_FULL | DIRTY_NORMAL
-                );
-            Ok::<_, ExternalError>((owner_lock, dirty_existed, rebuild_required))
+        // Phase 1 owns the owner lock and initial-marker guard from acquisition through the
+        // initial marker write. Phase 2 takes both guards and keeps them until every SQLite
+        // connection has been set up. Dropping either async JoinHandle therefore detaches work
+        // that still owns the locks, rather than releasing them under a running SQLite task.
+        let prepare_options = options.clone();
+        let prepare_db_dir = db_dir.clone();
+        let prepare_dirty_path = dirty_path.clone();
+        let prepared = task::spawn_blocking(move || {
+            Self::prepare_open_blocking(
+                &prepare_options,
+                rebuild_projection,
+                adopt_existing,
+                &base_dir,
+                &prepare_db_dir,
+                &prepare_dirty_path,
+            )
         })
         .await??;
 
-        if adopt_existing && dirty_existed {
-            return Err(ExternalError::AdoptionNotAllowed(
-                "an external dirty marker already exists".to_string(),
-            ));
-        }
-        if rebuild_projection {
-            if !rebuild_required {
-                return Err(ExternalError::RebuildNotRequired(dirty_path));
-            }
-            remove_projection_files(&db_dir, &options.filename).await?;
-        } else if rebuild_required {
-            return Err(ExternalError::RebuildRequired(dirty_path));
-        }
-
-        let mut init_lock = InitLock {
-            path: dirty_path.clone(),
-            armed: !dirty_existed,
-        };
-        {
-            let dp = dirty_path.clone();
-            task::spawn_blocking(move || write_dirty_marker(&dp, active_marker)).await??;
-        }
-
-        let db_existed = fs::metadata(db_dir.join(&options.filename)).await.is_ok();
-        if adopt_existing && !db_existed {
-            return Err(ExternalError::AdoptionNotAllowed(
-                "the managed SQLite database does not exist".to_string(),
-            ));
-        }
-        if db_existed {
-            // The preflight opens a read-only SQLite connection and runs `quick_check` or metadata
-            // validation — all blocking rusqlite calls. The poisoned-marker write on failure is
-            // blocking std file work too. Both run inside `spawn_blocking`.
-            let preflight_db = db_dir.join(&options.filename);
-            let preflight_dirty = dirty_path.clone();
-            let preflight_adopt = adopt_existing;
-            let preflight_options = options.clone();
-            let preflight_result = task::spawn_blocking(move || {
-                let result = (|| {
-                    let preflight = Connection::open_with_flags(
-                        &preflight_db,
-                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
-                            | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-                    )?;
-                    if preflight_adopt {
-                        if metadata_table_exists(&preflight)? {
-                            return Err(ExternalError::AdoptionNotAllowed(
-                                "external metadata already exists".to_string(),
-                            ));
-                        }
-                        let quick_check: String =
-                            preflight.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-                        if quick_check != "ok" {
-                            return Err(ExternalError::AdoptionNotAllowed(format!(
-                                "SQLite quick_check returned {quick_check}"
-                            )));
-                        }
-                    } else {
-                        require_metadata_table(&preflight)?;
-                        let state = load_state::<C>(&preflight)?;
-                        validate_configuration(&state, &preflight_options, O::RECEIPT_CODEC)?;
-                        validate_receipts::<C, O>(&preflight, &state)?;
-                    }
-                    Ok::<(), ExternalError>(())
-                })();
-                if let Err(err) = result {
-                    if requires_projection_rebuild(&err) {
-                        // The poisoned marker is the gate that makes the next startup refuse
-                        // with `RebuildRequired` until an explicit rebuild. A failed write must
-                        // propagate like the preflight error itself - swallowing it would leave
-                        // the next boot without that gate and hide the failure from the operator.
-                        write_dirty_marker(&preflight_dirty, DIRTY_POISONED)?;
-                    }
-                    return Err(err);
-                }
-                Ok::<(), ExternalError>(())
-            })
-            .await?;
-            if let Err(err) = preflight_result {
-                if requires_projection_rebuild(&err) {
-                    init_lock.disarm();
-                }
-                return Err(err);
-            }
-        }
+        let open_options = options.clone();
+        let open_db_dir = db_dir.clone();
+        let open_dirty_path = dirty_path.clone();
+        let opened = task::spawn_blocking(move || {
+            Self::open_blocking(
+                prepared,
+                &open_options,
+                &open_db_dir,
+                &open_dirty_path,
+                adopt_existing,
+            )
+        })
+        .await??;
 
         let db_dir_text = db_dir.to_string_lossy().into_owned();
-        let conn = connect_external(
-            db_dir_text.clone(),
-            options.filename.clone(),
-            options.durability.pragma_value(),
-            options.prepared_statement_cache_capacity,
-        )
-        .await
-        .map_err(|err| ExternalError::Setup(err.to_string()))?;
-
-        // The pragma check, metadata table setup and state validation are blocking rusqlite calls
-        // on the fresh connection. They run inside `spawn_blocking`, which takes the connection
-        // in and hands it back for the writer thread.
-        let setup_options = options.clone();
-        let (conn, state) = task::spawn_blocking(move || {
-            let actual_sync: i64 =
-                conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
-            if actual_sync != setup_options.durability.expected_pragma_value() {
-                return Err(ExternalError::ConfigurationMismatch(format!(
-                    "requested synchronous={:?}, SQLite reported {actual_sync}",
-                    setup_options.durability
-                )));
-            }
-
-            if db_existed && !adopt_existing {
-                require_metadata_table(&conn)?;
-            } else {
-                create_metadata_tables(&conn, &setup_options, O::RECEIPT_CODEC)?;
-            }
-            let state = load_state::<C>(&conn)?;
-            validate_configuration(&state, &setup_options, O::RECEIPT_CODEC)?;
-            validate_receipts::<C, O>(&conn, &state)?;
-            Ok::<_, ExternalError>((conn, state))
-        })
-        .await??;
-
-        let conns = connect_read_conns_once(
-            &db_dir_text,
-            &options.filename,
-            options.prepared_statement_cache_capacity,
-            options.read_pool_size,
-        )
-        .await
-        .map_err(|err| ExternalError::Pool(err.to_string()))?;
         let (read_actors, _) = spawn_read_actors(
-            conns,
+            opened.read_conns,
             options.saturated_pool_threshold,
             options.slow_query_threshold,
             // A slow external read is named by [`EXTERNAL_READ_STATEMENT`], a constant, so its log
@@ -1191,15 +1288,16 @@ where
         );
 
         let db_path = db_dir.join(&options.filename);
+        // The writer disarms the initial guard when it takes ownership. There is no await between
+        // this handoff and returning the engine, so cancellation cannot split the two.
         let write_tx = spawn_external_writer::<C, O>(
-            conn,
-            state,
+            opened.conn,
+            opened.state,
             dirty_path,
             db_path,
             active_marker,
-            owner_lock,
+            opened.guards,
         );
-        init_lock.disarm();
 
         Ok(Self {
             read_actors: Arc::new(RwLock::new(Some(read_actors))),
@@ -1629,7 +1727,7 @@ fn spawn_external_writer<C, O>(
     dirty_path: PathBuf,
     db_path: PathBuf,
     active_marker: &'static [u8],
-    _owner_lock: File,
+    mut owner_guards: OpenGuards,
 ) -> flume::Sender<WriterRequest<C>>
 where
     C: Clone + Debug + Eq + ExternalCodec + Send + 'static,
@@ -1637,6 +1735,9 @@ where
 {
     let (tx, rx) = flume::bounded(1);
     thread::spawn(move || {
+        // The open future has no suspension point left at this handoff. Disarm here, inside the
+        // thread that now owns both guards, so a failed spawn still runs the armed cleanup.
+        owner_guards.disarm_init();
         let _ = ThreadPriority::Max.set_for_current();
         let mut shutdown_ack = None;
         let mut poisoned = None;
@@ -1753,7 +1854,7 @@ where
             (None, Ok(()), Ok(())) => sync_file_and_parent_blocking(&db_path)
                 .and_then(|()| remove_dirty_marker(&dirty_path)),
         };
-        drop(_owner_lock);
+        drop(owner_guards);
         if let Some(ack) = shutdown_ack {
             let _ = ack.send(exit_result);
         }
@@ -2792,10 +2893,12 @@ fn stage_snapshot(
     Ok(())
 }
 
-async fn remove_projection_files(db_dir: &Path, filename: &str) -> Result<(), ExternalError> {
+/// Blocking counterpart used by the guard-owning open phase. It removes every SQLite sidecar
+/// before a projection is explicitly rebuilt.
+fn remove_projection_files_blocking(db_dir: &Path, filename: &str) -> Result<(), ExternalError> {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let path = db_dir.join(format!("{filename}{suffix}"));
-        match fs::remove_file(path).await {
+        match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
@@ -2910,10 +3013,12 @@ mod tests {
     impl TestDir {
         fn new(name: &str) -> Self {
             let id = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "hiqlite-external-{name}-{}-{id}",
-                std::process::id()
-            ));
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../.tmp")
+                .join(format!(
+                    "hiqlite-external-{name}-{}-{id}",
+                    std::process::id()
+                ));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
@@ -3908,6 +4013,88 @@ mod tests {
                 .contains("trailing bytes")
         );
         assert!(TestOperation::decode_receipt(b"wrong-prefix").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_open_keeps_the_owner_lock_until_blocking_setup_finishes() {
+        let dir = TestDir::new("cancel-open-setup");
+        let options = options(&dir);
+        let db_dir = dir.0.join("external_state_machine/db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("external.sqlite");
+        let lock_conn = Connection::open(&db_path).unwrap();
+        lock_conn.pragma_update(None, "page_size", 4096).unwrap();
+        lock_conn
+            .pragma_update(None, "auto_vacuum", "INCREMENTAL")
+            .unwrap();
+        lock_conn
+            .pragma_update(None, "journal_mode", "WAL")
+            .unwrap();
+        lock_conn
+            .execute("CREATE TABLE adopted (id INTEGER PRIMARY KEY)", [])
+            .unwrap();
+        // WAL readers can still preflight this database, while the writer side of the open waits
+        // for this transaction. That gives the test a real blocking setup phase without a hook.
+        lock_conn.execute("BEGIN IMMEDIATE", []).unwrap();
+
+        let opening = tokio::spawn(TestEngine::adopt_existing_projection(options.clone()));
+        let dirty = dir.0.join("external_state_machine/dirty");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !dirty.exists() {
+            assert!(
+                !opening.is_finished(),
+                "the open finished before its blocking setup could be paused"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the open did not write its initial marker"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !opening.is_finished(),
+            "the SQLite write transaction did not pause the open"
+        );
+
+        opening.abort();
+        let _ = opening.await;
+        let concurrent = tokio::time::timeout(
+            Duration::from_secs(2),
+            TestEngine::adopt_existing_projection(options.clone()),
+        )
+        .await
+        .expect("the concurrent open should answer while setup is paused");
+        let concurrent_description = match &concurrent {
+            Ok(_) => "unexpected success".to_string(),
+            Err(err) => err.to_string(),
+        };
+        let concurrent_locked = matches!(concurrent, Err(ExternalError::Locked(_)));
+        assert!(dirty.exists(), "cancellation removed the initial marker");
+
+        lock_conn.execute("ROLLBACK", []).unwrap();
+        assert!(
+            concurrent_locked,
+            "a second open acquired the owner lock during detached setup: {concurrent_description}"
+        );
+
+        // The detached setup finishes, drops its connections and guards, and only then permits a
+        // fresh open. Adoption created the metadata before its result was discarded.
+        let mut reopened = None;
+        for _ in 0..100 {
+            match TestEngine::open(options.clone()).await {
+                Ok(engine) => {
+                    reopened = Some(engine);
+                    break;
+                }
+                Err(ExternalError::Locked(_)) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(err) => panic!("the detached setup did not leave a reusable projection: {err}"),
+            }
+        }
+        let reopened = reopened.expect("the owner lock was not released after setup finished");
+        reopened.shutdown().await.unwrap();
     }
 
     #[tokio::test]

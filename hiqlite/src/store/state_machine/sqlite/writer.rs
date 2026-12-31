@@ -606,6 +606,19 @@ CREATE TABLE IF NOT EXISTS _metadata
                         continue;
                     }
 
+                    // The backup API copies page 1 too, so the restored header can replace the
+                    // live database's WAL and incremental settings with older snapshot values.
+                    // Re-enforce both before serving another batch or acknowledging the install.
+                    if let Err(err) = conn
+                        .pragma_update(None, "journal_mode", "WAL")
+                        .and_then(|()| convert_to_incremental_vacuum(&conn))
+                    {
+                        error!("Error enforcing SQLite pragmas after snapshot restore: {err}");
+                        ack.send(Err(Error::Sqlite(err.to_string().into())))
+                            .expect("snapshot install listener to always exist");
+                        continue;
+                    }
+
                     if let Err(err) = conn.execute("PRAGMA optimize", []) {
                         error!("Error during 'PRAGMA optimize': {}", err);
                     }
@@ -864,11 +877,12 @@ fn reclaim_free_pages(conn: &rusqlite::Connection) {
 /// VACUUM rewrites the entire database file, so it runs only when the file does not already
 /// match the desired layout - on every later startup the mode is on disk already and the
 /// rewrite would be pure cost while the writer queue stalls behind it. The writer owns the
-/// file, so this runs on the writer thread before any request is served.
+/// file, so this runs on the writer thread before any request is served. Page size is deliberately
+/// not part of the skip check: once WAL is active SQLite cannot change it with `VACUUM`, so an
+/// incremental file with another page size must not be rewritten on every startup.
 fn convert_to_incremental_vacuum(conn: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
     let auto_vacuum: i64 = conn.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
-    let page_size: i64 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
-    if auto_vacuum == AUTO_VACUUM_INCREMENTAL && page_size == 4096 {
+    if auto_vacuum == AUTO_VACUUM_INCREMENTAL {
         return Ok(());
     }
 
@@ -1133,6 +1147,111 @@ mod tests {
         assert_eq!(mode, AUTO_VACUUM_INCREMENTAL);
         drop(conn);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn snapshot_restore_reenforces_incremental_vacuum() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.tmp")
+            .join(format!("hiqlite-restore-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live_path = dir.join("live.db");
+        let snapshot_path = dir.join("snapshot.db");
+        let lock_path = dir.join("writer.lock");
+
+        {
+            let snapshot = rusqlite::Connection::open(&snapshot_path).unwrap();
+            snapshot.pragma_update(None, "auto_vacuum", "NONE").unwrap();
+            snapshot
+                .execute(
+                    "CREATE TABLE _metadata (key TEXT PRIMARY KEY, data BLOB NOT NULL)",
+                    [],
+                )
+                .unwrap();
+            persist_metadata(&snapshot, &StateMachineData::default()).unwrap();
+            snapshot
+                .execute("CREATE TABLE items (id INTEGER)", [])
+                .unwrap();
+        }
+
+        let lock_file = std::fs::File::create(&lock_path).unwrap();
+        let conn = rusqlite::Connection::open(&live_path).unwrap();
+        let tx = spawn_writer(
+            conn,
+            8,
+            lock_path.to_string_lossy().into_owned(),
+            false,
+            false,
+            lock_file,
+        );
+        let (ack, rx) = oneshot::channel();
+        tx.send_async(WriterRequest::SnapshotApply((
+            snapshot_path.to_string_lossy().into_owned(),
+            ack,
+        )))
+        .await
+        .unwrap();
+        rx.await.unwrap().unwrap();
+
+        let (shutdown_ack, shutdown_rx) = oneshot::channel();
+        tx.send_async(WriterRequest::Shutdown(shutdown_ack))
+            .await
+            .unwrap();
+        shutdown_rx.await.unwrap().unwrap();
+
+        let conn = rusqlite::Connection::open(&live_path).unwrap();
+        let mode: i64 = conn
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, AUTO_VACUUM_INCREMENTAL);
+        let journal_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        drop(conn);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_vacuum_does_not_rewrite_other_page_sizes() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.tmp")
+            .join(format!("hiqlite-autovacuum-page-size-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("database.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "page_size", 8192).unwrap();
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                .unwrap();
+            conn.execute("CREATE TABLE t (id INTEGER)", []).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        }
+
+        let change_counter = || -> u32 {
+            let bytes = std::fs::read(&path).unwrap();
+            u32::from_be_bytes(bytes[24..28].try_into().unwrap())
+        };
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let mode: i64 = conn
+                .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+                .unwrap();
+            let page_size: i64 = conn
+                .pragma_query_value(None, "page_size", |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, AUTO_VACUUM_INCREMENTAL);
+            assert_eq!(page_size, 8192);
+        }
+        let before = change_counter();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            convert_to_incremental_vacuum(&conn).unwrap();
+        }
+        assert_eq!(change_counter(), before);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

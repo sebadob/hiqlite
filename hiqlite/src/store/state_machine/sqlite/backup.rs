@@ -164,7 +164,9 @@ impl SQLiteSnapshotBuilder {
 
             if let Err(err) = self.create_backup_inner(&path_full, &path_temp).await {
                 error!("Error creating backup: {err:?}");
-                let _ = fs::remove_file(&path_temp).await;
+                if let Err(cleanup_err) = Self::remove_backup_temp(&path_temp, true).await {
+                    error!("Error cleaning backup temp {path_temp}: {cleanup_err}");
+                }
                 backup_status.backup_failed(&file, &err).await;
                 if let Some(waiter) = waiter {
                     let _ = waiter.send(Err(Error::Error(err.to_string().into())));
@@ -240,10 +242,22 @@ impl SQLiteSnapshotBuilder {
         Ok(())
     }
 
+    /// Removes a backup temp database and its SQLite sidecars outside the async executor.
+    async fn remove_backup_temp(path: &str, include_main: bool) -> Result<(), Error> {
+        let task_path = path.to_string();
+        task::spawn_blocking(move || {
+            super::remove_sqlite_files_blocking(Path::new(&task_path), include_main)
+        })
+        .await
+        .map_err(|err| Error::Error(format!("backup temp cleanup task panicked: {err}").into()))?
+        .map_err(|err| Error::Error(format!("remove backup temp {path}: {err}").into()))
+    }
+
     /// The file-level work of `create_backup`: build the snapshot up to the latest
     /// acknowledged position, copy it into the backups folder while holding the snapshot folder
     /// lock, reset the Raft metadata inside the copy, and publish it with an atomic rename.
     async fn create_backup_inner(&mut self, path_full: &str, path_temp: &str) -> Result<(), Error> {
+        Self::remove_backup_temp(path_temp, true).await?;
         let source_path = self
             .copy_snapshot_for_backup(path_temp)
             .await
@@ -261,6 +275,11 @@ impl SQLiteSnapshotBuilder {
             let backup = rusqlite::Connection::open(&temp)?;
             writer::persist_metadata(&backup, &StateMachineData::default())?;
             backup.close().map_err(|(_, err)| err)?;
+            // Closing normally checkpoints and removes these, but never publish a temp main file
+            // while a sidecar from this open could still be present.
+            super::remove_sqlite_files_blocking(Path::new(&temp), false).map_err(|err| {
+                Error::Error(format!("remove backup temp sidecars {temp}: {err}").into())
+            })?;
 
             Self::sync_file_bytes_blocking(&temp)
                 .map_err(|err| Error::Error(format!("sync backup temp file: {err}").into()))?;
@@ -281,6 +300,59 @@ impl SQLiteSnapshotBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn backup_copy_removes_stale_sqlite_sidecars() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.tmp")
+            .join(format!("hiqlite-backup-sidecars-{}", uuid::Uuid::now_v7()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let source = dir.join("source.sqlite");
+        let temp = dir.join("backup.sqlite~");
+        {
+            let conn = rusqlite::Connection::open(&source).unwrap();
+            conn.execute(
+                "CREATE TABLE _metadata (key TEXT PRIMARY KEY, data BLOB NOT NULL)",
+                [],
+            )
+            .unwrap();
+            writer::persist_metadata(&conn, &StateMachineData::default()).unwrap();
+            conn.execute("CREATE TABLE items (id INTEGER)", []).unwrap();
+            conn.execute("INSERT INTO items VALUES (42)", []).unwrap();
+        }
+
+        tokio::fs::write(&temp, b"old main file").await.unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut path = temp.as_os_str().to_owned();
+            path.push(suffix);
+            tokio::fs::write(path, b"stale sidecar").await.unwrap();
+        }
+
+        SQLiteSnapshotBuilder::copy_snapshot_file(source.to_str().unwrap(), temp.to_str().unwrap())
+            .await
+            .unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut path = temp.as_os_str().to_owned();
+            path.push(suffix);
+            assert!(
+                !std::path::PathBuf::from(path).exists(),
+                "stale SQLite sidecar {suffix} survived the copy"
+            );
+        }
+
+        let backup = rusqlite::Connection::open(&temp).unwrap();
+        writer::persist_metadata(&backup, &StateMachineData::default()).unwrap();
+        let integrity: String = backup
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let value: i64 = backup
+            .query_row("SELECT id FROM items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, 42);
+        drop(backup);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 
     #[tokio::test]
     async fn dedup_opens_only_after_a_successful_backup() {

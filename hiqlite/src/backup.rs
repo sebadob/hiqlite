@@ -352,10 +352,23 @@ pub(crate) async fn backup_local_cleanup(
         let name = entry.file_name();
         if let Some(s_orig) = name.to_str() {
             // A backup is written to a temp file named "...sqlite~" and renamed into
-            // place; a crash between the two orphans that temp file. Strip the trailing
-            // '~' so it is judged by the same age rule as its final-name counterpart:
-            // old orphans are reclaimed, while an in-progress backup (fresh ts) is kept.
-            let s = s_orig.strip_suffix('~').unwrap_or(s_orig);
+            // place. A crash between the two orphans that temp file and its SQLite sidecars.
+            // Strip the sidecar suffix and the trailing '~' so every artifact is judged by the
+            // same age rule as its final-name counterpart: old orphans are reclaimed, while an
+            // in-progress backup (fresh ts) is kept. A final backup's own sidecar is not a temp
+            // artifact and is deliberately not matched here.
+            let s = if let Some(base) = s_orig
+                .strip_suffix("-wal")
+                .or_else(|| s_orig.strip_suffix("-shm"))
+                .or_else(|| s_orig.strip_suffix("-journal"))
+            {
+                match base.strip_suffix('~') {
+                    Some(base) => base,
+                    None => s_orig,
+                }
+            } else {
+                s_orig.strip_suffix('~').unwrap_or(s_orig)
+            };
 
             // same rule as on S3: a name that is not exactly ours is never removed
             let Some(ts) = backup_ts_from_name(s, backup_file_prefix) else {
@@ -1540,6 +1553,41 @@ mod tests {
         assert!(broken.get().await.s3_latest.is_none());
 
         let _ = fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn local_cleanup_reaps_orphaned_temp_sidecars() {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.tmp")
+            .join(format!("hiqlite-backup-cleanup-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&directory).await.unwrap();
+        let base = "backup_node_1_1750000000.sqlite";
+        for suffix in ["~", "~-wal", "~-shm", "~-journal"] {
+            fs::write(directory.join(format!("{base}{suffix}")), b"stale")
+                .await
+                .unwrap();
+        }
+        // A final backup's own sidecar is not an orphaned temp artifact.
+        fs::write(directory.join(format!("{base}-wal")), b"live")
+            .await
+            .unwrap();
+
+        super::backup_local_cleanup(
+            directory.to_string_lossy().into_owned(),
+            std::time::Duration::ZERO,
+            "backup_node",
+        )
+        .await
+        .unwrap();
+
+        for suffix in ["~", "~-wal", "~-shm", "~-journal"] {
+            assert!(
+                !directory.join(format!("{base}{suffix}")).exists(),
+                "orphaned temp artifact {suffix} was not reaped"
+            );
+        }
+        assert!(directory.join(format!("{base}-wal")).exists());
+        let _ = fs::remove_dir_all(&directory).await;
     }
 
     #[test]

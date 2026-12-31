@@ -1566,14 +1566,26 @@ impl SQLiteSnapshotBuilder {
         let source = source.to_string();
         let dest = dest.to_string();
         task::spawn_blocking(move || -> Result<(), io::Error> {
-            std::fs::copy(&source, &dest).map_err(|err| {
-                io::Error::other(format!("copy snapshot {source} to {dest}: {err}"))
-            })?;
-            // Make the copied bytes durable before the caller renames the file into place, so even
-            // an empty replay window, which skips the rebuild fsync, publishes a complete file.
-            Self::sync_file_bytes_blocking(&dest)
-                .map_err(|err| io::Error::other(format!("sync copied snapshot {dest}: {err}")))?;
-            Ok(())
+            let result = (|| -> Result<(), io::Error> {
+                // A destination can be reused after a crash. Remove its old main file and every
+                // SQLite sidecar before copying, otherwise opening the new copy can recover stale
+                // WAL frames over the new page layout.
+                super::remove_sqlite_files_blocking(Path::new(&dest), true)?;
+                std::fs::copy(&source, &dest).map_err(|err| {
+                    io::Error::other(format!("copy snapshot {source} to {dest}: {err}"))
+                })?;
+                // Make the copied bytes durable before the caller renames the file into place, so
+                // even an empty replay window, which skips the rebuild fsync, publishes a complete
+                // file.
+                Self::sync_file_bytes_blocking(&dest).map_err(|err| {
+                    io::Error::other(format!("sync copied snapshot {dest}: {err}"))
+                })?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = super::remove_sqlite_files_blocking(Path::new(&dest), true);
+            }
+            result
         })
         .await
         .map_err(|err| io::Error::other(format!("copy task panicked: {err}")))?
