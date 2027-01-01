@@ -1002,28 +1002,32 @@ fn leader_self_demotion_refused(node_id: NodeId) -> Error {
 /// The groups elect their leaders independently, so this can be only some of them. An `Err` means
 /// that it leads none, and it is the redirect of the first group when that group has a leader.
 async fn groups_we_lead(state: &Arc<AppState>) -> Result<Vec<RaftType>, Error> {
-    let mut led = Vec::new();
+    let mut groups = raft_types();
     let mut first_err = None;
 
-    for raft_type in raft_types() {
-        let res = if helpers::is_raft_stopped(state, &raft_type)
-            || !helpers::is_raft_initialized(state, &raft_type).await?
+    // `Vec::retain()` cannot await
+    let mut i = 0;
+    while i < groups.len() {
+        let raft_type = &groups[i];
+        let res = if helpers::is_raft_stopped(state, raft_type)
+            || !helpers::is_raft_initialized(state, raft_type).await?
         {
             Err(Error::Error("Raft is not initialized".into()))
         } else {
-            are_we_leader(state, &raft_type).await
+            are_we_leader(state, raft_type).await
         };
         match res {
-            Ok(()) => led.push(raft_type),
+            Ok(()) => i += 1,
             Err(err) => {
+                groups.remove(i);
                 first_err.get_or_insert(err);
             }
         }
     }
 
     match first_err {
-        Some(err) if led.is_empty() => Err(err),
-        _ => Ok(led),
+        Some(err) if groups.is_empty() => Err(err),
+        _ => Ok(groups),
     }
 }
 
