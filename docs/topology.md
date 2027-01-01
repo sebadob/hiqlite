@@ -73,7 +73,8 @@ state nobody wants to debug.
   and follow in the other.
 - Hand leadership to a node you name: `Client::transfer_leadership(node_id)` /
   `POST /cluster/transfer_leader`. This is a handover, not an election: one term, no waiting for a
-  timeout, no cluster-wide disruption.
+  timeout, no cluster-wide disruption. A node hands over the groups it leads; when the groups have
+  different leaders, a remote client asks both.
 - A handover is refused when the target is a learner, and when the target is behind the rest of the
   cluster. Make it a voter, catch it up, then hand over.
 - A graceful shutdown hands leadership away by itself. You never need to transfer leadership before
