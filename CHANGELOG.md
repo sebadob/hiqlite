@@ -4,6 +4,19 @@
 
 ### Breaking
 
+#### v0.18 Requires a Cold Restart
+
+Write and snapshot replay behavior changed, so mixed-version clusters are not supported. **A
+rolling upgrade is not possible**:
+
+1. stop the whole cluster
+2. update all nodes at once to v0.18
+3. start them again
+
+> The startup guard refuses to start if an online cluster member reports a version below v0.18.0.
+> Missing, invalid, or unreadable version information from an online member also rejects the start.
+> Members that do not answer are treated as shut down.
+
 #### `LogSync` parsing uses `FromStr`
 
 Parse `LogSync` with `.parse()` instead of `LogSync::try_from(...)`. For example,

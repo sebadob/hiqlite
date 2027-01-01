@@ -64,6 +64,16 @@ const VACUUM_FREELIST_THRESHOLD: i64 = 4096;
 /// The `PRAGMA auto_vacuum` result value for incremental mode.
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 
+/// Matches transaction control after leading whitespace and comments in one prepared statement.
+static MARKED_MIGRATION_TRANSACTION_CONTROL: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?is)^\s*(?:(?:--[^\n]*(?:\n|$)|/\*.*?\*/)\s*)*",
+            r"(?:BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b",
+        ))
+        .expect("the marked migration transaction control regex is valid")
+    });
+
 #[derive(Debug)]
 pub enum Query {
     Execute(SqlExecute),
@@ -885,6 +895,8 @@ pub(crate) fn migrate(
         migrations.iter().map(|m| format!("{}_{}", m.id, m.name))
     );
 
+    // Build the directive regex on first use and release it when this function returns.
+    let mut directive = None;
     for migration in migrations {
         if migration.id != last_applied + 1 {
             // Migrations are compile-time; a gap in the applied ids means a broken deployment.
@@ -895,8 +907,12 @@ pub(crate) fn migrate(
         }
         last_applied = migration.id;
 
-        let txn = conn.transaction()?;
-        apply_migration(txn, migration, migration_ts)?;
+        if migration.disables_foreign_keys(&mut directive) {
+            apply_migration_fk_off(conn, &migration, migration_ts)?;
+        } else {
+            let txn = conn.transaction()?;
+            apply_migration(txn, &migration, migration_ts)?;
+        }
     }
 
     Ok(())
@@ -1014,8 +1030,103 @@ fn last_applied_migration(
 #[inline]
 fn apply_migration(
     txn: rusqlite::Transaction,
-    migration: Migration,
+    migration: &Migration,
     migration_ts: i64,
+) -> Result<(), Error> {
+    execute_migration(&txn, migration, migration_ts, false)?;
+    txn.commit()?;
+    Ok(())
+}
+
+/// Rejects transaction control before the current statement executes. Earlier statements remain
+/// inside the caller's transaction and roll back on this error. SQLite's batch splitter keeps
+/// trigger bodies in their surrounding `CREATE TRIGGER`.
+fn validate_marked_migration_statement(
+    stmt: &rusqlite::Statement,
+    migration: &Migration,
+) -> Result<(), Error> {
+    let statement_sql = stmt.expanded_sql().ok_or_else(|| {
+        Error::Error(
+            format!(
+                "cannot inspect migration {} {}",
+                migration.id, migration.name
+            )
+            .into(),
+        )
+    })?;
+    if MARKED_MIGRATION_TRANSACTION_CONTROL.is_match(&statement_sql) {
+        return Err(Error::Error(
+            format!(
+                "migration {} {} contains transaction control, which is not allowed",
+                migration.id, migration.name
+            )
+            .into(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Applies one opted-in migration with foreign keys disabled outside its transaction.
+///
+/// # Panics
+///
+/// Panics when foreign keys cannot be restored, because this shared connection must not serve
+/// another write with enforcement disabled.
+fn apply_migration_fk_off(
+    conn: &mut rusqlite::Connection,
+    migration: &Migration,
+    migration_ts: i64,
+) -> Result<(), Error> {
+    let result = match disable_foreign_keys(conn) {
+        Ok(()) => apply_migration_fk_off_txn(conn, migration, migration_ts),
+        Err(err) => Err(err),
+    };
+
+    if let Err(restore_err) = set_foreign_keys(conn, true) {
+        panic!(
+            "failed to restore foreign keys after migration {} {}: {restore_err}. \
+            Migration result: {result:?}",
+            migration.id, migration.name
+        );
+    }
+
+    result
+}
+
+/// Runs the marked migration and its bookkeeping in one transaction, then checks and commits it.
+fn apply_migration_fk_off_txn(
+    conn: &mut rusqlite::Connection,
+    migration: &Migration,
+    migration_ts: i64,
+) -> Result<(), Error> {
+    let txn = conn.transaction()?;
+    let result = match execute_migration(&txn, migration, migration_ts, true) {
+        Ok(()) => check_foreign_keys(&txn),
+        Err(err) => Err(err),
+    };
+
+    if let Err(err) = result {
+        return match txn.rollback() {
+            Ok(()) => Err(err),
+            Err(rollback_err) => Err(Error::Error(
+                format!("{err}. Migration rollback also failed: {rollback_err}").into(),
+            )),
+        };
+    }
+
+    // `commit` consumes the transaction. Its drop behavior rolls back a failed commit before the
+    // error reaches this caller, so foreign keys can be restored outside a transaction here.
+    txn.commit()?;
+    Ok(())
+}
+
+/// Executes the migration SQL and its `_migrations` insert without committing the transaction.
+fn execute_migration(
+    txn: &rusqlite::Transaction,
+    migration: &Migration,
+    migration_ts: i64,
+    reject_transaction_control: bool,
 ) -> Result<(), Error> {
     info!(
         "Applying database migration {} {}",
@@ -1023,9 +1134,12 @@ fn apply_migration(
     );
 
     let sql = String::from_utf8_lossy(&migration.content);
-    let mut batch = Batch::new(&txn, &sql);
+    let mut batch = Batch::new(txn, &sql);
 
     while let Some(mut stmt) = batch.next()? {
+        if reject_transaction_control {
+            validate_marked_migration_statement(&stmt, migration)?;
+        }
         stmt.execute([])?;
     }
 
@@ -1036,16 +1150,362 @@ fn apply_migration(
         VALUES ($1, $2, $3, $4)
         ",
         )?;
-        stmt.execute((migration.id, migration.name, migration_ts, migration.hash))?;
+        stmt.execute((
+            migration.id,
+            migration.name.as_str(),
+            migration_ts,
+            migration.hash.as_str(),
+        ))?;
     }
 
-    txn.commit()?;
     Ok(())
+}
+
+/// Returns an error when `PRAGMA foreign_key_check` reports any violation in the transaction.
+fn check_foreign_keys(txn: &rusqlite::Transaction) -> Result<(), Error> {
+    let mut stmt = txn.prepare("PRAGMA foreign_key_check")?;
+    let mut rows = stmt.query([])?;
+    if rows.next()?.is_some() {
+        return Err(Error::ConstraintViolation(
+            "foreign key check failed".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Reads the connection-local foreign key setting.
+fn find_foreign_keys_enabled(conn: &rusqlite::Connection) -> Result<bool, Error> {
+    let enabled: i64 = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    Ok(enabled == 1)
+}
+
+/// Requires foreign keys to be enabled before a marked migration changes the setting.
+fn ensure_foreign_keys_enabled(conn: &rusqlite::Connection) -> Result<(), Error> {
+    if find_foreign_keys_enabled(conn)? {
+        Ok(())
+    } else {
+        Err(Error::Error(
+            "foreign keys are not enabled on the migration connection".into(),
+        ))
+    }
+}
+
+/// Verifies the initial setting and disables foreign keys before the migration transaction.
+fn disable_foreign_keys(conn: &rusqlite::Connection) -> Result<(), Error> {
+    ensure_foreign_keys_enabled(conn)?;
+    set_foreign_keys(conn, false)
+}
+
+/// Sets and verifies the connection-local foreign key setting.
+fn set_foreign_keys(conn: &rusqlite::Connection, enabled: bool) -> Result<(), Error> {
+    let value = if enabled { "ON" } else { "OFF" };
+    conn.pragma_update(None, "foreign_keys", value)?;
+    if find_foreign_keys_enabled(conn)? == enabled {
+        Ok(())
+    } else {
+        Err(Error::Error(
+            format!("PRAGMA foreign_keys = {value} did not change the setting").into(),
+        ))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_migration(id: u32, content: &str) -> Migration {
+        Migration {
+            id,
+            name: format!("migration_{id}"),
+            hash: format!("hash_{id}"),
+            content: content.as_bytes().to_vec(),
+        }
+    }
+
+    fn connection_with_references() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE child (
+                 id INTEGER PRIMARY KEY,
+                 parent_id INTEGER NOT NULL REFERENCES parent (id)
+             );
+             INSERT INTO parent (id, value) VALUES (1, 'kept');
+             INSERT INTO child (id, parent_id) VALUES (10, 1);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn migration_rows(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM _migrations", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn table_exists(conn: &rusqlite::Connection, table: &str) -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = $1",
+            [table],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+            > 0
+    }
+
+    /// A following unmarked migration must still enforce immediate foreign key violations.
+    fn assert_next_migration_uses_foreign_keys(conn: &mut rusqlite::Connection, id: u32) {
+        let invalid = test_migration(id, "INSERT INTO child (parent_id) VALUES (999)");
+        assert!(migrate(conn, vec![invalid], None).is_err());
+        assert_eq!(migration_rows(conn), i64::from(id - 1));
+
+        let valid = test_migration(id, "CREATE TABLE next_migration (id INTEGER)");
+        migrate(conn, vec![valid], None).unwrap();
+        assert!(find_foreign_keys_enabled(conn).unwrap());
+    }
+
+    #[test]
+    fn marked_migration_rebuilds_a_parent_with_referencing_rows() {
+        let mut conn = connection_with_references();
+        let migration = test_migration(
+            1,
+            "-- foreign_keys = OFF\n\
+             CREATE TABLE parent_new (id INTEGER PRIMARY KEY, value TEXT NOT NULL);\n\
+             INSERT INTO parent_new (id, value) SELECT id, value FROM parent;\n\
+             DROP TABLE parent;\n\
+             ALTER TABLE parent_new RENAME TO parent;",
+        );
+        let expected_hash = migration.hash.clone();
+        let original = migration.clone();
+
+        migrate(&mut conn, vec![migration.clone()], None).unwrap();
+        assert_eq!(migration, original);
+
+        assert!(find_foreign_keys_enabled(&conn).unwrap());
+        assert_eq!(
+            conn.query_row("SELECT value FROM parent WHERE id = 1", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap(),
+            "kept"
+        );
+        assert_eq!(
+            conn.query_row("SELECT parent_id FROM child WHERE id = 10", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT hash FROM _migrations WHERE id = 1", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap(),
+            expected_hash
+        );
+        assert_next_migration_uses_foreign_keys(&mut conn, 2);
+    }
+
+    #[test]
+    fn foreign_key_check_rolls_back_data_and_bookkeeping_then_restores() {
+        let mut conn = connection_with_references();
+        let migration = test_migration(
+            1,
+            "--foreign_keys=off\n\
+             CREATE TABLE migration_data (id INTEGER);\n\
+             INSERT INTO migration_data VALUES (1);\n\
+             DELETE FROM parent WHERE id = 1;",
+        );
+
+        let err = migrate(&mut conn, vec![migration], None).unwrap_err();
+        assert!(err.to_string().contains("foreign key check failed"));
+        assert!(!table_exists(&conn, "migration_data"));
+        assert_eq!(migration_rows(&conn), 0);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM parent", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(find_foreign_keys_enabled(&conn).unwrap());
+
+        assert_next_migration_uses_foreign_keys(&mut conn, 1);
+    }
+
+    #[test]
+    fn marked_migration_error_rolls_back_and_restores() {
+        let mut conn = connection_with_references();
+        let migration = test_migration(
+            1,
+            "-- foreign_keys = off\n\
+             CREATE TABLE migration_data (id INTEGER);\n\
+             THIS IS NOT VALID SQL;",
+        );
+
+        assert!(migrate(&mut conn, vec![migration], None).is_err());
+        assert!(!table_exists(&conn, "migration_data"));
+        assert_eq!(migration_rows(&conn), 0);
+        assert!(find_foreign_keys_enabled(&conn).unwrap());
+
+        assert_next_migration_uses_foreign_keys(&mut conn, 1);
+    }
+
+    #[test]
+    fn marked_migration_rejects_transaction_control_and_rolls_back() {
+        let statements = [
+            "BEGIN",
+            "COMMIT",
+            "commit",
+            "END",
+            "ROLLBACK",
+            "SAVEPOINT migration_sp",
+            "RELEASE migration_sp",
+        ];
+
+        for statement in statements {
+            let mut conn = connection_with_references();
+            let migration = test_migration(
+                1,
+                &format!(
+                    "-- foreign_keys = off\n\
+                     CREATE TABLE must_not_run (id INTEGER);\n\
+                     -- leading comment\n\
+                     /* block comment */\n\
+                     {statement};"
+                ),
+            );
+
+            let err = migrate(&mut conn, vec![migration], None).unwrap_err();
+            assert!(
+                err.to_string().contains("transaction control"),
+                "unexpected error for {statement}: {err}"
+            );
+            assert!(
+                !table_exists(&conn, "must_not_run"),
+                "statement: {statement}"
+            );
+            assert_eq!(migration_rows(&conn), 0, "statement: {statement}");
+            assert!(find_foreign_keys_enabled(&conn).unwrap());
+        }
+    }
+
+    #[test]
+    fn marked_migration_allows_transaction_keywords_inside_other_statements() {
+        let mut conn = connection_with_references();
+        let migration = test_migration(
+            1,
+            "-- foreign_keys = off\n\
+             -- COMMIT;\n\
+             /* ROLLBACK; */\n\
+             CREATE TABLE migration_data (value TEXT);\n\
+             CREATE TABLE trigger_log (value TEXT);\n\
+             CREATE TRIGGER migration_trigger AFTER INSERT ON migration_data\n\
+             BEGIN\n\
+               INSERT INTO trigger_log VALUES ('END');\n\
+             END;\n\
+             INSERT INTO migration_data \
+             VALUES ('BEGIN COMMIT END ROLLBACK SAVEPOINT RELEASE');",
+        );
+
+        migrate(&mut conn, vec![migration], None).unwrap();
+
+        assert_eq!(migration_rows(&conn), 1);
+        assert_eq!(
+            conn.query_row("SELECT value FROM trigger_log", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap(),
+            "END"
+        );
+        assert!(find_foreign_keys_enabled(&conn).unwrap());
+    }
+
+    #[test]
+    fn marked_migration_failed_commit_rolls_back_and_restores() {
+        let mut conn = connection_with_references();
+        create_migrations_table(&conn).unwrap();
+        let mut fail_commit = true;
+        conn.commit_hook(Some(move || std::mem::take(&mut fail_commit)))
+            .unwrap();
+        let migration = test_migration(
+            1,
+            "-- foreign_keys = off\n\
+             CREATE TABLE migration_data (id INTEGER);\n\
+             INSERT INTO migration_data VALUES (1);",
+        );
+
+        assert!(migrate(&mut conn, vec![migration], None).is_err());
+        conn.commit_hook(None::<fn() -> bool>).unwrap();
+        assert!(!table_exists(&conn, "migration_data"));
+        assert_eq!(migration_rows(&conn), 0);
+        assert!(find_foreign_keys_enabled(&conn).unwrap());
+
+        assert_next_migration_uses_foreign_keys(&mut conn, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to restore foreign keys after migration 1 migration_1")]
+    fn failed_foreign_keys_restoration_is_fatal() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let mut conn = connection_with_references();
+        conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Pragma {
+                pragma_name,
+                pragma_value: Some(value),
+            } if pragma_name.eq_ignore_ascii_case("foreign_keys")
+                && value.eq_ignore_ascii_case("on") =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+
+        let migration = test_migration(
+            1,
+            "-- foreign_keys = off\nCREATE TABLE committed_before_restore (id INTEGER)",
+        );
+        let _ = migrate(&mut conn, vec![migration], None);
+    }
+
+    #[test]
+    fn unmarked_migration_uses_no_foreign_keys_pragma() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let pragma_calls = Arc::new(AtomicUsize::new(0));
+        let calls = pragma_calls.clone();
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Pragma {
+                    pragma_name: "foreign_keys",
+                    ..
+                }
+            ) {
+                calls.fetch_add(1, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+
+        let migration = test_migration(
+            1,
+            "-- an ordinary comment\n-- foreign_keys = off\nCREATE TABLE unmarked (id INTEGER)",
+        );
+        migrate(&mut conn, vec![migration], None).unwrap();
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+
+        assert_eq!(pragma_calls.load(Ordering::Relaxed), 0);
+        assert!(table_exists(&conn, "unmarked"));
+        assert!(find_foreign_keys_enabled(&conn).unwrap());
+    }
 
     /// A NONE-mode file must be converted by the VACUUM, and a second run on the now
     /// incremental file must not rewrite it: the header change counter (offset 24) only moves
@@ -1261,7 +1721,7 @@ mod tests {
         };
 
         let txn = conn.transaction().unwrap();
-        apply_migration(txn, migration, 42).unwrap();
+        apply_migration(txn, &migration, 42).unwrap();
 
         // ts must equal the raft log id, not the wall clock
         let (id, ts): (u32, i64) = conn

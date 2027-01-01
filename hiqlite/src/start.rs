@@ -48,8 +48,8 @@ where
         .as_ref()
         .is_some_and(|c| c.danger_tls_no_verify());
 
-    if let Err(err) = crate::v0_17_cold_restart_guard::check_cold_restart(&node_config).await {
-        error!("Error during the v0.17 cold restart check for the cluster: {err:?}");
+    if let Err(err) = crate::v0_18_cold_restart_guard::check_cold_restart(&node_config).await {
+        error!("Error during the v0.18 cold restart check for the cluster: {err:?}");
         return Err(err);
     }
 

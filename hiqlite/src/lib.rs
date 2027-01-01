@@ -197,7 +197,7 @@ mod http_client;
 pub mod tls;
 
 #[cfg(any(feature = "sqlite", feature = "cache"))]
-mod v0_17_cold_restart_guard;
+mod v0_18_cold_restart_guard;
 
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 type NodeId = u64;

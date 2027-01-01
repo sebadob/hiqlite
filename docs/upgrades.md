@@ -13,10 +13,8 @@ A release that cannot be rolled says so in the `Breaking` section of the changel
 check that changes your procedure, and it is the reason the changelog is the first thing you read
 before every upgrade: what is new, what broke, what you have to do.
 
-An example of such a release is v0.17. It replaces the Raft network layer, so a node of that version
-cannot exchange cluster messages with members that run an older version. Mixing them gives you a
-cluster that cannot replicate, and an inconsistent state is what you are left with. v0.17 therefore
-needs a cold restart of the whole cluster.
+An example of such a release is v0.18. It changes write and snapshot replay behavior, so
+mixed-version clusters are not supported. v0.18 therefore needs a cold restart of the whole cluster.
 
 There is no general trick that makes a mixed-version cluster work: not a node at a time, not a
 shadow cluster, not a blue/green pair sharing the same volumes. When the changelog says cold
@@ -24,13 +22,13 @@ restart, it means every node at once.
 
 ## The guard for that migration
 
-The v0.17 migration ships a startup check, so a missed changelog entry fails loudly instead of
+The v0.18 migration ships a startup check, so a missed changelog entry fails loudly instead of
 quietly. On start, a node asks every other node in its node list for its `/version`:
 
 - A member that does not answer is treated as shut down, which is what the check expects.
-- A member that answers must already run the new version. An older version, or a member whose
-  `/version` endpoint does not exist, makes the node refuse to start with a message telling you to
-  shut the whole cluster down first.
+- A member that answers must already run the new version. An older version, missing or invalid
+  version information, or a failed version request after a successful ping makes the node refuse to
+  start with a message telling you to shut the whole cluster down first.
 - The check runs twice, with a short delay, to catch a member that comes up right after the first
   pass.
 - A single node has no peers to check, so the check is free.

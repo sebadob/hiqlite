@@ -101,6 +101,30 @@ pub struct Migration {
     pub content: Vec<u8>,
 }
 
+impl Migration {
+    /// Whether the raw content opts in to disabled foreign keys with an exact first-line marker.
+    pub(crate) fn disables_foreign_keys(&self, directive: &mut Option<regex::Regex>) -> bool {
+        let first_line = self
+            .content
+            .split(|byte| *byte == b'\n')
+            .next()
+            .unwrap_or_default();
+        let Ok(first_line) = std::str::from_utf8(first_line) else {
+            return false;
+        };
+
+        if let Some(directive) = directive {
+            return directive.is_match(first_line);
+        }
+
+        let compiled = regex::Regex::new(r"(?i)^\s*--\s*foreign_keys\s*=\s*off\s*$")
+            .expect("the foreign keys migration directive regex is valid");
+        let matched = compiled.is_match(first_line);
+        *directive = Some(compiled);
+        matched
+    }
+}
+
 /// Applied migrations to the database.
 ///
 /// Can be retrieved with `.query_map("SELECT * FROM _migrations", params!())`
@@ -122,5 +146,69 @@ impl From<&mut crate::Row<'_>> for AppliedMigration {
             ts: row.get("ts"),
             hash: row.get("hash"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Migration;
+
+    fn migration(content: &[u8]) -> Migration {
+        Migration {
+            id: 1,
+            name: "directive".to_string(),
+            hash: "unchanged-hash".to_string(),
+            content: content.to_vec(),
+        }
+    }
+
+    #[test]
+    fn foreign_keys_directive_accepts_only_the_exact_first_line_forms() {
+        let mut directive = None;
+        let accepted = [
+            "-- foreign_keys = off",
+            "-- foreign_keys = OFF",
+            "--foreign_keys=off",
+            "--   FOREIGN_KEYS   =   off",
+            " \t--\tforeign_keys\t=\toff\t \r",
+            "-- foreign_keys = off\nCREATE TABLE test (id INTEGER)",
+        ];
+        for content in accepted {
+            assert!(
+                migration(content.as_bytes()).disables_foreign_keys(&mut directive),
+                "accepted directive: {content:?}"
+            );
+        }
+
+        let rejected = [
+            "",
+            "\n-- foreign_keys = off",
+            "-- a comment\n-- foreign_keys = off",
+            "CREATE TABLE test (id INTEGER)\n-- foreign_keys = off",
+            "CREATE TABLE test (id INTEGER) -- foreign_keys = off",
+            "-- foreign_keys = off trailing",
+            "-- foreign_keys = off -- trailing",
+            "-- foreign_keys = on",
+            "-- foreign_keys off",
+            "-- foreign_keys = offful",
+        ];
+        for content in rejected {
+            assert!(
+                !migration(content.as_bytes()).disables_foreign_keys(&mut directive),
+                "rejected directive: {content:?}"
+            );
+        }
+
+        assert!(!migration(b"-- foreign_keys = off\xff").disables_foreign_keys(&mut directive));
+    }
+
+    #[test]
+    fn foreign_keys_directive_does_not_change_content_or_hash() {
+        let migration = migration(b"-- foreign_keys = off\nCREATE TABLE test (id INTEGER)");
+        let original = migration.clone();
+        let mut directive = None;
+
+        assert!(migration.disables_foreign_keys(&mut directive));
+        assert_eq!(migration, original);
     }
 }

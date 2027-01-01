@@ -330,3 +330,7 @@ client.migrate::<Migrations>().await?;
 
 Files are applied in name order, once each, and `AppliedMigration` tells you what ran.
 `Client::try_migrate` returns an error instead of panicking on a bad migration.
+
+See [Foreign keys during a migration](getting-started.md#foreign-keys-during-a-migration) for the
+optional first-line directive, its rollback and restoration guarantees, and the mixed-version
+limitation. Never edit an already applied migration file to add the directive.

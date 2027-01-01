@@ -1640,6 +1640,7 @@ impl SQLiteSnapshotBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::migration::Migration;
     use crate::store::state_machine::sqlite::param::Param;
     use openraft::EntryPayload;
     use openraft::impls::leader_id_adv::LeaderId;
@@ -1676,6 +1677,228 @@ mod tests {
                 params: vec![],
             }),
         )
+    }
+
+    fn migration(id: u32, content: &str) -> Migration {
+        Migration {
+            id,
+            name: format!("migration_{id}"),
+            hash: format!("hash_{id}"),
+            content: content.as_bytes().to_vec(),
+        }
+    }
+
+    fn connection_with_references() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE child (
+                 id INTEGER PRIMARY KEY,
+                 parent_id INTEGER NOT NULL REFERENCES parent (id)
+             );
+             INSERT INTO parent (id, value) VALUES (1, 'kept');
+             INSERT INTO child (id, parent_id) VALUES (10, 1);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn database_fingerprint(conn: &rusqlite::Connection) -> (String, String, i64, i64, i64, i64) {
+        let parent_sql = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'parent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let parent_value = conn
+            .query_row("SELECT value FROM parent WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let child_parent = conn
+            .query_row("SELECT parent_id FROM child WHERE id = 10", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let parent_rows = conn
+            .query_row("SELECT COUNT(*) FROM parent", [], |row| row.get(0))
+            .unwrap();
+        let child_rows = conn
+            .query_row("SELECT COUNT(*) FROM child", [], |row| row.get(0))
+            .unwrap();
+        let migration_rows = conn
+            .query_row("SELECT COUNT(*) FROM _migrations", [], |row| row.get(0))
+            .unwrap();
+
+        (
+            parent_sql,
+            parent_value,
+            child_parent,
+            parent_rows,
+            child_rows,
+            migration_rows,
+        )
+    }
+
+    fn assert_replay_foreign_keys_healthy(conn: &rusqlite::Connection) {
+        let enabled: i64 = conn
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert_eq!(enabled, 1);
+        let violations: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(violations, 0);
+    }
+
+    #[test]
+    fn marked_migration_replay_matches_live_execution() {
+        let mut live = connection_with_references();
+        let mut replay = connection_with_references();
+        let migration = migration(
+            1,
+            "-- foreign_keys = off\n\
+             CREATE TABLE parent_new (id INTEGER PRIMARY KEY, value TEXT NOT NULL);\n\
+             INSERT INTO parent_new (id, value) SELECT id, value FROM parent;\n\
+             DROP TABLE parent;\n\
+             ALTER TABLE parent_new RENAME TO parent;",
+        );
+        let log_entry = entry(9, QueryWrite::Migration(vec![migration.clone()]));
+        let log_id = Some(log_entry.log_id);
+
+        writer::migrate(&mut live, vec![migration], log_id).unwrap();
+        SQLiteSnapshotBuilder::apply_chunk(
+            &mut replay,
+            vec![log_entry],
+            &mut StoredMembershipOf::<TypeConfigSqlite>::default(),
+            "test-id",
+        )
+        .unwrap();
+
+        assert_eq!(database_fingerprint(&live), database_fingerprint(&replay));
+        for conn in [&live, &replay] {
+            assert_replay_foreign_keys_healthy(conn);
+            let (hash, ts): (String, i64) = conn
+                .query_row("SELECT hash, ts FROM _migrations WHERE id = 1", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(hash, "hash_1");
+            assert_eq!(ts, 9);
+        }
+    }
+
+    #[test]
+    fn marked_migration_violation_replay_matches_live_rollback() {
+        let mut live = connection_with_references();
+        let mut replay = connection_with_references();
+        let migration = migration(
+            1,
+            "-- foreign_keys = off\n\
+             CREATE TABLE migration_data (id INTEGER);\n\
+             INSERT INTO migration_data VALUES (1);\n\
+             DELETE FROM parent WHERE id = 1;",
+        );
+        let log_entry = entry(5, QueryWrite::Migration(vec![migration.clone()]));
+        let log_id = Some(log_entry.log_id);
+
+        assert!(writer::migrate(&mut live, vec![migration], log_id).is_err());
+        SQLiteSnapshotBuilder::apply_chunk(
+            &mut replay,
+            vec![log_entry],
+            &mut StoredMembershipOf::<TypeConfigSqlite>::default(),
+            "test-id",
+        )
+        .unwrap();
+
+        assert_eq!(database_fingerprint(&live), database_fingerprint(&replay));
+        for conn in [&live, &replay] {
+            let data_tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master \
+                     WHERE type = 'table' AND name = 'migration_data'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(data_tables, 0);
+            assert_replay_foreign_keys_healthy(conn);
+        }
+    }
+
+    #[test]
+    fn marked_migration_transaction_control_replay_matches_live_rollback() {
+        let mut live = connection_with_references();
+        let mut replay = connection_with_references();
+        let migration = migration(
+            1,
+            "-- foreign_keys = off\n\
+             CREATE TABLE migration_data (id INTEGER);\n\
+             COMMIT;\n\
+             THIS IS NOT VALID SQL;",
+        );
+        let log_entry = entry(6, QueryWrite::Migration(vec![migration.clone()]));
+        let log_id = Some(log_entry.log_id);
+
+        let err = writer::migrate(&mut live, vec![migration], log_id).unwrap_err();
+        assert!(err.to_string().contains("transaction control"));
+        SQLiteSnapshotBuilder::apply_chunk(
+            &mut replay,
+            vec![log_entry],
+            &mut StoredMembershipOf::<TypeConfigSqlite>::default(),
+            "test-id",
+        )
+        .unwrap();
+
+        assert_eq!(database_fingerprint(&live), database_fingerprint(&replay));
+        for conn in [&live, &replay] {
+            let data_tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master \
+                     WHERE type = 'table' AND name = 'migration_data'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(data_tables, 0);
+            let migration_rows: i64 = conn
+                .query_row("SELECT COUNT(*) FROM _migrations", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(migration_rows, 0);
+            assert_replay_foreign_keys_healthy(conn);
+        }
+    }
+
+    #[test]
+    fn unmarked_migration_replay_keeps_the_previous_failure_behavior() {
+        let mut live = connection_with_references();
+        let mut replay = connection_with_references();
+        let migration = migration(
+            1,
+            "CREATE TABLE parent_new (id INTEGER PRIMARY KEY, value TEXT NOT NULL);\n\
+             INSERT INTO parent_new (id, value) SELECT id, value FROM parent;\n\
+             DROP TABLE parent;\n\
+             ALTER TABLE parent_new RENAME TO parent;",
+        );
+        let log_entry = entry(3, QueryWrite::Migration(vec![migration.clone()]));
+        let log_id = Some(log_entry.log_id);
+
+        assert!(writer::migrate(&mut live, vec![migration], log_id).is_err());
+        SQLiteSnapshotBuilder::apply_chunk(
+            &mut replay,
+            vec![log_entry],
+            &mut StoredMembershipOf::<TypeConfigSqlite>::default(),
+            "test-id",
+        )
+        .unwrap();
+
+        assert_eq!(database_fingerprint(&live), database_fingerprint(&replay));
+        assert_replay_foreign_keys_healthy(&live);
+        assert_replay_foreign_keys_healthy(&replay);
     }
 
     #[test]

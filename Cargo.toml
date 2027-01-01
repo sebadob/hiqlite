@@ -101,6 +101,7 @@ reqwest = { version = "0.13.4", default-features = false, features = [
   "json",
   "rustls-no-provider",
 ] }
+regex = "1.13.2"
 rusqlite = { version = "0.44", features = ["bundled"] }
 rust-embed = { version = "8.5.0", features = [] }
 rustc-hash = "2.1.3"
