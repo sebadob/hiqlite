@@ -271,16 +271,17 @@ node in the same way, so sqlite and cache keep the same voters.
 
 The leaders are a different matter: the sqlite and the cache group elect theirs independently, so
 after a crash, or already after the start, they can be on different nodes. That is by design and
-nothing to repair. `promote` and `DELETE` need one node that leads every group and are refused until
-then. `transfer_leader` works per group: a node hands over the groups it leads and leaves the others
-alone, and only a node that leads no group refuses the call. To bring both groups to one node, send
-it to both leaders, which is what a remote client does for you.
+nothing to repair. `promote`, `DELETE` and `transfer_leader` work per group: a node changes the
+groups it leads and leaves the others alone, and only a node that leads no group refuses the call.
+To change both groups, send the call to both leaders, which is what a remote client does for you.
+Until the second leader was asked, a node can be a voter in one group and a learner in the other, so
+check the `voters` in the answer. Repeating a call is safe.
 
 | Method + Path                   | Body                                           | What it does                                     |
 | ------------------------------- | ---------------------------------------------- | ------------------------------------------------ |
 | `GET /cluster/membership`       | -                                              | voters, learners, leader and state of each group |
-| `POST /cluster/promote`         | `{"node_id": <id>}`                            | learner becomes a voter in every group           |
-| `DELETE /cluster/membership`    | `{"node_id": <id>, "stay_as_learner": <bool>}` | voter drops to learner, or leaves entirely       |
+| `POST /cluster/promote`         | `{"node_id": <id>}`                            | learner -> voter in every group this node leads  |
+| `DELETE /cluster/membership`    | `{"node_id": <id>, "stay_as_learner": <bool>}` | voter -> learner or removed, in the same groups  |
 | `POST /cluster/transfer_leader` | `{"node_id": <id>}`                            | hands every group this node leads to that node   |
 
 ```bash
@@ -343,8 +344,9 @@ client.transfer_leadership(2).await?;             // node 2 becomes the leader
 
 `MembersState` and `NodeMembers` are re-exported at the crate root. A remote client sends the three
 calls to the leader address it knows and follows a redirect, an embedded client runs them on its own
-node and fails with the redirect payload when its node is not the leader. For a transfer, leading
-one of the groups is enough.
+node and fails with the redirect payload when its node leads no group. When the groups have different
+leaders, a remote client asks both, and the state of each group in the answer comes from the node that
+changed it. An embedded client only changes the groups its own node leads.
 
 Three things are worth knowing before you use them:
 
@@ -353,13 +355,13 @@ Three things are worth knowing before you use them:
   timeouts. A learner can never accept a transfer, so `transfer_leader` refuses one outright, and a
   target whose log is behind or that is unreachable never takes over - the call then answers an
   `Err` instead of returning a leadership that never moved.
-- **Demoting the leader is the switchover, and a leader cannot demote itself to a learner.**
+- **Demoting the leader is the switchover, and a leader cannot be demoted to a learner.**
   `DELETE` with `stay_as_learner: false` on the current leader takes it out of the cluster, and
   openraft's step-down hands the leadership to the most up-to-date remaining voter: no election
   timeout, and the leader grants the target its vote, the same target rule as the shutdown handover
-  (section 7). `stay_as_learner: true` on
-  the leader is refused, because a leader that stays in the membership as a learner keeps leading,
-  and openraft cannot complete the two-step change in that shape. Dropping a leader to a learner is
+  (section 7). `stay_as_learner: true` on a node that leads any group is refused, because a leader
+  that stays in the membership as a learner keeps leading, and openraft cannot complete the two-step
+  change in that shape. Dropping a leader to a learner is
   what a master-slave flip wants, so do it in the order the playbooks show: `transfer_leader` to
   the node that shall lead, then `DELETE` from that node.
 - **The promote window has no redundancy.** 2 voters need 2 of 2 acks: in the window between
@@ -430,8 +432,8 @@ Practical consequences:
 8. **The marker does not change what the geo node stores.** Its WAL, snapshots and state machine
    are identical to any other voter's, so disk sizing, backup and restore behave the same
    everywhere.
-9. **A leader cannot demote itself to a learner.** It keeps leading in that shape and openraft
-   cannot finish the change, so `DELETE` with `stay_as_learner: true` on the current leader is
+9. **A leader cannot be demoted to a learner.** It keeps leading in that shape and openraft cannot
+   finish the change, so `DELETE` with `stay_as_learner: true` for a node that leads any group is
    refused. Hand the leadership to the node that shall lead, then demote from that node (section 6,
    and the master-slave playbook in section 9).
 

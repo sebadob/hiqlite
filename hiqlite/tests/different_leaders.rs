@@ -1,5 +1,5 @@
-//! The sqlite and the cache group elect their leaders independently, so `transfer_leader` must work
-//! while they have different ones.
+//! The sqlite and the cache group elect their leaders independently, so `transfer_leader`, `promote`
+//! and `demote` must work while they have different ones.
 #![cfg(all(feature = "sqlite", feature = "cache", feature = "macros"))]
 
 use hiqlite::{Client, Node, NodeConfig, start_node_with_cache};
@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::{fs, task, time};
 
 const SECRET: &str = "SuperSecureSecret1337";
-const DATA_DIR: &str = "tests/data_test_transfer_different_leaders";
+const DATA_DIR: &str = "tests/data_test_different_leaders";
 
 #[derive(Debug, hiqlite::macros::CacheVariants)]
 #[allow(dead_code)]
@@ -43,7 +43,7 @@ fn config(node_id: u64) -> NodeConfig {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn transfer_leader_works_while_the_groups_have_different_leaders() {
+async fn membership_control_works_while_the_groups_have_different_leaders() {
     let _ = fs::remove_dir_all(DATA_DIR).await;
 
     let handles = (1..=3)
@@ -97,10 +97,97 @@ async fn transfer_leader_works_while_the_groups_have_different_leaders() {
     assert_eq!(members.cache.leader, Some(target), "{members:?}");
     wait_for_leaders(&clients, |s, c| s == target && c == target).await;
 
+    promote_and_demote(&clients, &remote, target).await;
+
     for client in clients {
         let _ = time::timeout(Duration::from_secs(30), client.shutdown()).await;
     }
     let _ = fs::remove_dir_all(DATA_DIR).await;
+}
+
+/// Expects that `cache` leads both groups.
+async fn promote_and_demote(clients: &[Client], remote: &Client, cache: u64) {
+    let client = |id: u64| &clients[id as usize - 1];
+    let sqlite = move_sqlite_away_from(clients, cache).await;
+    let other = 6 - cache - sqlite;
+    let all = [1, 2, 3].as_slice();
+    let mut leaders = [cache, sqlite];
+    leaders.sort_unstable();
+    let leaders = leaders.as_slice();
+
+    // a node that leads no group cannot change anything
+    let err = client(other).promote_node(other).await.unwrap_err();
+    assert!(err.is_forward_to_leader().is_some(), "{err:?}");
+    let err = client(other).demote_node(other, true).await.unwrap_err();
+    assert!(err.is_forward_to_leader().is_some(), "{err:?}");
+
+    // each leader only changes its own group
+    client(sqlite).demote_node(other, true).await.unwrap();
+    wait_for_members(client(sqlite), leaders, &[other], all, &[]).await;
+    wait_for_members(client(cache), leaders, &[other], all, &[]).await;
+    client(cache).demote_node(other, true).await.unwrap();
+    wait_for_members(client(sqlite), leaders, &[other], leaders, &[other]).await;
+    client(cache).promote_node(other).await.unwrap();
+    wait_for_members(client(sqlite), leaders, &[other], all, &[]).await;
+
+    // One call of a remote client changes both groups, also when one of them is done already. This
+    // one may still take `cache` for the sqlite leader.
+    let members = remote.promote_node(other).await.unwrap();
+    assert_eq!(members.sqlite.voters, all, "{members:?}");
+    assert_eq!(members.cache.voters, all, "{members:?}");
+    wait_for_members(client(other), all, &[], all, &[]).await;
+
+    let members = remote.demote_node(other, true).await.unwrap();
+    assert_eq!(members.sqlite.learners, [other], "{members:?}");
+    assert_eq!(members.cache.learners, [other], "{members:?}");
+    wait_for_members(client(other), leaders, &[other], leaders, &[other]).await;
+
+    remote.promote_node(other).await.unwrap();
+    wait_for_members(client(other), all, &[], all, &[]).await;
+
+    // A leader cannot become a learner. Nobody may start with the group it does not lead, because
+    // the other one could not follow.
+    client(sqlite).demote_node(cache, true).await.unwrap_err();
+    client(cache).demote_node(cache, true).await.unwrap_err();
+    remote.demote_node(cache, true).await.unwrap_err();
+    for client in clients {
+        wait_for_members(client, all, &[], all, &[]).await;
+    }
+
+    // a node that leads only one of the groups leaves both
+    let mut remaining = [sqlite, other];
+    remaining.sort_unstable();
+    let members = remote.demote_node(cache, false).await.unwrap();
+    assert_eq!(members.sqlite.voters, remaining, "{members:?}");
+    assert_eq!(members.cache.voters, remaining, "{members:?}");
+    for id in remaining {
+        wait_for_members(client(id), &remaining, &[], &remaining, &[]).await;
+    }
+}
+
+/// Wait until the node of the given client sees exactly these members in the groups.
+async fn wait_for_members(
+    client: &Client,
+    sqlite_voters: &[u64],
+    sqlite_learners: &[u64],
+    cache_voters: &[u64],
+    cache_learners: &[u64],
+) {
+    let mut seen = None;
+    for _ in 0..40 {
+        let members = client.cluster_membership().await.unwrap();
+        let state = members.into_values().next().unwrap();
+        if state.sqlite.voters == sqlite_voters
+            && state.sqlite.learners == sqlite_learners
+            && state.cache.voters == cache_voters
+            && state.cache.learners == cache_learners
+        {
+            return;
+        }
+        seen = Some(state);
+        time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("the groups did not get the expected members: {seen:?}");
 }
 
 /// Make another node the leader of the sqlite group only, and return its id.

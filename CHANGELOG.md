@@ -94,6 +94,13 @@ with an `Err`. A remote client asks both leaders, so one call still brings all g
 An embedded client only moves the groups of its own node: check the leader of each group in the
 answer.
 
+`promote_node()`, `demote_node()` and their endpoints `POST /cluster/promote` and
+`DELETE /cluster/membership` work the same way now. A remote client asks both leaders, and the state
+of each group in its answer comes from the node that changed it. An embedded client, or a direct
+request, only changes the groups of that node, so a success does not always mean that every group has
+changed: check the `voters` of each group in the answer, and ask the other leader as well. Demoting a
+node to a learner is refused while it leads any group.
+
 ### Changes
 
 #### Backups Are Created Without Blocking Writes
