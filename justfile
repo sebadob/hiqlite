@@ -179,7 +179,7 @@ test test="":
     #!/usr/bin/env bash
     set -euxo pipefail
     clear
-    # The v0.17 cold restart guard is off for tests. It checks other nodes on startup, and our
+    # The v0.18 cold restart guard is off for tests. It checks other nodes on startup, and our
     # tests spin up whole clusters inside a single process all the time.
     HQL_DISABLE_COLD_RESTART_GUARD="true" cargo test --features full,counters,external-state-machine,server,prepare-no-panic,__test-double-snapshots {{ test }}
 

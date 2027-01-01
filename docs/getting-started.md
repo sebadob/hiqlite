@@ -135,6 +135,42 @@ client.migrate::<Migrations>().await?;
 
 `Client::try_migrate` returns an error instead of panicking on an invalid migration.
 
+### Foreign keys during a migration
+
+SQLite cannot change `PRAGMA foreign_keys` inside a transaction. A migration that rebuilds a
+parent table while other tables reference it can opt in to disabled foreign keys for that one
+migration. The directive must be the entire first line:
+
+```sql
+-- foreign_keys = off
+```
+
+The accepted syntax is exactly `(?i)^\s*--\s*foreign_keys\s*=\s*off\s*$` on the first line. Case
+and whitespace variants such as `--foreign_keys=off` and `--   FOREIGN_KEYS   =   off` are
+accepted. A leading blank line, a marker on a later line, an inline marker, or trailing content
+after `off` does not opt in. The migration then follows the normal foreign-keys-on path.
+
+The marker remains in the file as a harmless SQL comment and remains part of the content hash. The
+option applies independently to each marked migration. Hiqlite disables foreign keys before the
+migration transaction and runs `PRAGMA foreign_key_check` immediately before commit. The migration
+SQL and its `_migrations` insert commit together. A migration error, a foreign key violation, or a
+failed commit rolls back both.
+
+Marked migrations must not contain top-level `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, or
+`RELEASE` statements. Hiqlite rejects the statement and rolls back the migration.
+
+Hiqlite restores and verifies foreign keys after every marked migration on success and error paths.
+Another migration in the same run starts only after this verification succeeds. If re-enabling
+foreign keys fails, Hiqlite treats the failure as fatal instead of allowing further writes without
+enforcement.
+
+Mixed-version clusters are not supported. Upgrade all members together before using this directive.
+Unmarked migrations keep their existing behavior during live migration and snapshot replay. Marked
+entries produce identical results during live execution and snapshot replay.
+
+**Never edit an already applied migration file to add this directive.** Doing so changes its hash
+and invalidates the applied migration history. Add a new migration file instead.
+
 ## A three-node cluster on one machine
 
 ```bash
