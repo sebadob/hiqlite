@@ -43,9 +43,9 @@ and for a supervised re-join of a node that lost its data.
   `GET /cluster/membership/{raft_type}` reads one group, and `POST /cluster/membership/{raft_type}`
   writes a membership you have to repair by hand.
 
-A leader that is still a member cannot demote itself to a learner: it would keep leading a group it
-no longer votes in. That call is refused. Hand the leadership over first, then demote the old leader
-from the node that took it.
+A node that leads any group cannot be demoted to a learner: it would keep leading a group it no longer
+votes in. That call is refused. Hand the leadership over first, then demote the old leader from the
+node that took it.
 
 ## Read the cluster
 
@@ -62,10 +62,11 @@ curl -H "$AUTH" http://10.0.0.1:8200/cluster/election
   voters, the learners, the log position.
 - `Client::cluster_election_state` shows which nodes may nominate themselves.
 
-Cluster control acts on all Raft groups of a node at once: the database group and every cache
-group. When you promote, demote, hand over leadership, or change the election state of a node, it
-applies to all of them. That is deliberate: a node is one unit, and a split between its groups is a
-state nobody wants to debug.
+Cluster control is meant for all Raft groups of a node: the database group and the cache group. When
+you promote, demote, or hand over leadership, the node you ask changes every group it leads. The
+groups can have different leaders; a remote client then asks both, and with an embedded client or
+`curl` you ask both yourself. Do not stop halfway: a node should be a voter or a learner in all
+groups.
 
 ## Leadership
 

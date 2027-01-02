@@ -366,7 +366,7 @@ pub async fn leave_cluster_exec(
     info!("{:?} Node {:?}", raft_type, payload);
 
     if payload.node_id == state.id && payload.stay_as_learner {
-        return Err(leader_self_demotion_refused(state.id));
+        return Err(leader_demotion_refused(state.id));
     }
 
     let lock = state.raft_lock.lock().await;
@@ -770,7 +770,12 @@ pub struct NodeReq {
 
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 impl MembersState {
-    /// The id of the node this state comes from - every group reports the same one.
+    /// The id of the node this state comes from.
+    ///
+    /// Every group reports the same one, except in the answer of a remote client's
+    /// [`promote_node`](crate::Client::promote_node), [`demote_node`](crate::Client::demote_node) or
+    /// [`transfer_leadership`](crate::Client::transfer_leadership) when the groups have different
+    /// leaders. Each group then comes from the node that changed it.
     #[must_use]
     pub fn node_id(&self) -> NodeId {
         #[cfg(feature = "sqlite")]
@@ -816,38 +821,26 @@ pub(crate) fn members_state(state: &Arc<AppState>) -> Result<MembersState, Error
     })
 }
 
-/// Every group must be up and leading by this node before any membership change of ours runs.
-/// A change that only some groups committed would leave a node voter in one and learner in the
-/// other, which is exactly the half state the master-slave playbooks must never end up in.
-async fn require_we_lead_all_groups(state: &Arc<AppState>) -> Result<(), Error> {
-    for raft_type in raft_types() {
-        if helpers::is_raft_stopped(state, &raft_type)
-            || !helpers::is_raft_initialized(state, &raft_type).await?
-        {
-            return Err(Error::Error("Raft is not initialized".into()));
-        }
-        are_we_leader(state, &raft_type).await?;
-    }
-
-    Ok(())
-}
-
-/// The local counterpart of `POST /cluster/promote`: make a learner a voter in every group.
+/// The local counterpart of `POST /cluster/promote`: make a learner a voter in every group this
+/// node leads.
+///
+/// Different leaders per group are normal, so a group that another node leads is left alone, and
+/// its leader must be asked as well. Only a node that leads no group at all refuses the call.
 pub(crate) async fn local_promote(
     state: &Arc<AppState>,
     node_id: NodeId,
 ) -> Result<MembersState, Error> {
-    require_we_lead_all_groups(state).await?;
+    groups_we_lead(state).await?;
 
     let lock = state.raft_lock.lock().await;
     // see `leave_cluster_exec`: the check in front of the lock can be stale
-    require_we_lead_all_groups(state).await?;
+    let groups = groups_we_lead(state).await?;
 
-    // All groups are checked before the first change runs, so one group that does not know the
+    // All our groups are checked before the first change runs, so one group that does not know the
     // node cannot leave the other groups already changed. This runs under the lock, so no
     // concurrent change can move the membership between the check and the change.
     let mut targets = Vec::new();
-    for raft_type in raft_types() {
+    for raft_type in groups {
         let view = helpers::get_raft_view(state, &raft_type)?;
         let is_voter = view.membership.voter_ids().any(|id| id == node_id);
         let is_member = view.membership.nodes().any(|(id, _)| *id == node_id);
@@ -892,18 +885,24 @@ pub(crate) async fn local_promote(
 }
 
 /// The local counterpart of `DELETE /cluster/membership`: take a voter out of the voter set of
-/// every group, optionally keeping it as a learner.
+/// every group this node leads, optionally keeping it as a learner.
+///
+/// Like `local_promote()`, it leaves a group that another node leads alone.
 ///
 /// Demoting the leader with `stay_as_learner = false` is the switchover: openraft's step-down
-/// watcher hands the leadership to the most up-to-date remaining voter. A leader that would
-/// demote itself to a learner is refused, because it keeps leading in that shape and the
-/// membership change cannot complete.
+/// watcher hands the leadership to the most up-to-date remaining voter. Demoting the leader of any
+/// group to a learner is refused, because it keeps leading in that shape and the membership change
+/// cannot complete.
 pub(crate) async fn local_demote(
     state: &Arc<AppState>,
     node_id: NodeId,
     stay_as_learner: bool,
 ) -> Result<MembersState, Error> {
-    require_we_lead_all_groups(state).await?;
+    groups_we_lead(state).await?;
+
+    let lock = state.raft_lock.lock().await;
+    // see `leave_cluster_exec`: the check in front of the lock can be stale
+    let groups = groups_we_lead(state).await?;
 
     let self_removal = node_id == state.id;
 
@@ -912,15 +911,18 @@ pub(crate) async fn local_demote(
     // membership no longer contains it at all, and a Leader that is not in the joint config's
     // quota cannot finalize the two-step change. The cluster would sit on the joint config
     // forever. Moving the leadership first and demoting from the new leader is the way to do it.
-    if self_removal && stay_as_learner {
-        return Err(leader_self_demotion_refused(state.id));
+    //
+    // This looks at the groups we do not lead as well: their leader would refuse to become a
+    // learner, and the node would end up as a learner in our groups and a voter in the others.
+    if stay_as_learner {
+        for raft_type in raft_types() {
+            if helpers::get_raft_view(state, &raft_type)?.leader_id == Some(node_id) {
+                return Err(leader_demotion_refused(node_id));
+            }
+        }
     }
 
-    let lock = state.raft_lock.lock().await;
-    // see `leave_cluster_exec`: the check in front of the lock can be stale
-    require_we_lead_all_groups(state).await?;
-
-    for raft_type in raft_types() {
+    for raft_type in groups {
         let view = helpers::get_raft_view(state, &raft_type)?;
         let is_voter = view.membership.voter_ids().any(|id| id == node_id);
         let is_member = view.membership.nodes().any(|(id, _)| *id == node_id);
@@ -980,18 +982,18 @@ pub(crate) async fn local_demote(
     members_state(state)
 }
 
-/// The error for a leader that would demote itself to a learner.
+/// The error for a leader that would be demoted to a learner.
 ///
 /// It keeps leading in that shape: openraft's step-down watcher steps a Leader down only when the
 /// committed membership no longer contains it at all, so it would go on approving membership
 /// changes from outside the voter set.
-fn leader_self_demotion_refused(node_id: NodeId) -> Error {
+fn leader_demotion_refused(node_id: NodeId) -> Error {
     Error::Error(
         format!(
-            "Node {node_id} is the leader: demoting itself to a Learner is refused, because it \
-             would keep leading and the membership change could not complete. Move the \
-             leadership to another voter first (`POST /cluster/transfer_leader`) and then demote \
-             node {node_id} from that node."
+            "Node {node_id} is a leader: demoting it to a Learner is refused, because it would \
+             keep leading and the membership change could not complete. Move the leadership to \
+             another voter first (`POST /cluster/transfer_leader`) and then demote node {node_id} \
+             from that node."
         )
         .into(),
     )
@@ -1117,7 +1119,7 @@ pub(crate) async fn get_members(state: AppStateExt, headers: HeaderMap) -> Resul
     fmt_ok(&headers, members_state(&state)?)
 }
 
-/// Make a learner a voter in every group: `POST /cluster/promote`.
+/// Make a learner a voter in every group this node leads: `POST /cluster/promote`.
 #[tracing::instrument(skip_all)]
 pub(crate) async fn post_promote(
     state: AppStateExt,
@@ -1131,7 +1133,7 @@ pub(crate) async fn post_promote(
     fmt_ok(&headers, local_promote(&state, req.node_id).await?)
 }
 
-/// Take a voter out of the voter set of every group: `DELETE /cluster/membership`.
+/// Take a voter out of the voter set of every group this node leads: `DELETE /cluster/membership`.
 #[tracing::instrument(skip_all)]
 pub(crate) async fn delete_members(
     state: AppStateExt,

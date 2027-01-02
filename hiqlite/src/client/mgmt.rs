@@ -19,7 +19,7 @@ use tokio::time;
 use tracing::{debug, error, info};
 
 use crate::network::management::{
-    self, ClusterLeaveReq, ElectionReq, ElectionState, MembersState, NodeReq,
+    self, ClusterLeaveReq, ElectionReq, ElectionState, MembersState, NodeMembers, NodeReq,
 };
 #[cfg(feature = "cache")]
 use crate::store::state_machine::memory::TypeConfigCache;
@@ -45,12 +45,6 @@ const CLUSTER_SYNC_ALLOWED_DIFF: u64 = 100;
 /// the group gets this window to elect before the handover and the shutdown start.
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 const LEADER_VOTE_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
-
-/// The group whose leader gets a request that needs one node to lead every group.
-#[cfg(feature = "sqlite")]
-const DEFAULT_GROUP: RaftType = RaftType::Sqlite;
-#[cfg(all(feature = "cache", not(feature = "sqlite")))]
-const DEFAULT_GROUP: RaftType = RaftType::Cache;
 
 impl Client {
     /// Get cluster metrics for the database Raft.
@@ -293,27 +287,33 @@ impl Client {
 
     /// Make a learner a voter in every Raft group of the cluster.
     ///
-    /// The node must already be a learner - this only moves it into the voter set. It runs on the
-    /// node that leads the cluster: a remote client sends it to its known leader and follows a
-    /// leader redirect, an embedded client runs it locally and fails with the redirect payload when
-    /// its own node is not the leader.
+    /// The node must already be a learner - this only moves it into the voter set.
+    ///
+    /// The Raft groups elect their leaders independently, so they can have different ones. A remote
+    /// client asks each leader until the node is a voter in all groups. An embedded client can only
+    /// change the groups its own node leads and leaves the others as they are: the answer names the
+    /// leader and the voters of each group. It is refused only when its node leads no group at all.
+    /// Repeating the call is safe: a group that has the node as a voter already stays as it is.
     ///
     /// # Errors
     ///
     /// The [`Error`] of the change: on an embedded client a [`Error::ClientWriteErrorDb`] style
-    /// redirect when its own node is not the leader, on a remote client [`Error::Token`] when
-    /// the client has no API secret, [`Error::Connect`] when the node does not answer,
-    /// [`Error::Bincode`] for an answer that cannot be deserialized, and the [`Error`] the node
-    /// reports back, and [`Error::Connect`] when the leader keeps changing during all three
-    /// attempts.
+    /// redirect when its own node leads no group, on a remote client [`Error::Token`] when the
+    /// client has no API secret, [`Error::Connect`] when the node does not answer,
+    /// [`Error::Bincode`] for an answer that cannot be deserialized, the [`Error`] the node reports
+    /// back, and [`Error::Connect`] when the leader keeps changing during all attempts. After an
+    /// `Err`, one of the groups can be changed already.
     pub async fn promote_node(&self, node_id: NodeId) -> Result<MembersState, Error> {
         if let Some(state) = &self.inner.state {
             return management::local_promote(state, node_id).await;
         }
 
         let body = serialize(&NodeReq { node_id })?;
-        self.leader_request(&DEFAULT_GROUP, Method::POST, "/cluster/promote", body)
-            .await
+        // Only the leader of a group is sure to know its current voters.
+        self.group_leaders_request(Method::POST, "/cluster/promote", body, |group| {
+            group.leader == Some(group.node_id) && group.voters.contains(&node_id)
+        })
+        .await
     }
 
     /// Take a voter out of the voter set of every Raft group of the cluster.
@@ -323,19 +323,23 @@ impl Client {
     /// hands the leadership to the most up-to-date remaining voter, so demoting the leader this way
     /// is the switchover.
     ///
-    /// A leader that would demote itself to a learner is refused: it keeps leading, and openraft
+    /// Demoting a node that leads any group to a learner is refused: it keeps leading, and openraft
     /// cannot complete the change. Hand the leadership over with
     /// [`transfer_leadership`](Self::transfer_leadership) first and run this call on the node that
     /// took it.
     ///
+    /// When the groups have different leaders, it works like [`promote_node`](Self::promote_node):
+    /// a remote client asks each leader, an embedded client only changes the groups its own node
+    /// leads, and repeating the call is safe.
+    ///
     /// # Errors
     ///
     /// The [`Error`] of the change: on an embedded client a [`Error::ClientWriteErrorDb`] style
-    /// redirect when its own node is not the leader, on a remote client [`Error::Token`] when
-    /// the client has no API secret, [`Error::Connect`] when the node does not answer,
-    /// [`Error::Bincode`] for an answer that cannot be deserialized, and the [`Error`] the node
-    /// reports back, and [`Error::Connect`] when the leader keeps changing during all three
-    /// attempts.
+    /// redirect when its own node leads no group, on a remote client [`Error::Token`] when the
+    /// client has no API secret, [`Error::Connect`] when the node does not answer,
+    /// [`Error::Bincode`] for an answer that cannot be deserialized, the [`Error`] the node reports
+    /// back, and [`Error::Connect`] when the leader keeps changing during all attempts. After an
+    /// `Err`, one of the groups can be changed already.
     pub async fn demote_node(
         &self,
         node_id: NodeId,
@@ -349,8 +353,14 @@ impl Client {
             node_id,
             stay_as_learner,
         })?;
-        self.leader_request(&DEFAULT_GROUP, Method::DELETE, "/cluster/membership", body)
-            .await
+        // Only the leader of a group is sure to know its current members, or the node itself after
+        // it took itself out and stopped leading.
+        self.group_leaders_request(Method::DELETE, "/cluster/membership", body, |group| {
+            (group.leader == Some(group.node_id) || group.node_id == node_id)
+                && !group.voters.contains(&node_id)
+                && (stay_as_learner || !group.learners.contains(&node_id))
+        })
+        .await
     }
 
     /// Hand the leadership of every Raft group to a specific node.
@@ -379,39 +389,74 @@ impl Client {
             return management::local_transfer_leader(state, node_id).await;
         }
 
-        let path = "/cluster/transfer_leader";
         let body = serialize(&NodeReq { node_id })?;
+        self.group_leaders_request(Method::POST, "/cluster/transfer_leader", body, |group| {
+            group.leader == Some(node_id)
+        })
+        .await
+    }
 
-        #[cfg(all(feature = "sqlite", feature = "cache"))]
-        {
-            // Every node that leads any group accepts the call, so a success alone does not say
-            // that the group we asked for has moved. The answer does.
-            let mut group = RaftType::Sqlite;
-            for _ in 0..4 {
-                let members = self
-                    .leader_request(&group, Method::POST, path, body.clone())
-                    .await?;
-                let next = if members.sqlite.leader != Some(node_id) {
-                    RaftType::Sqlite
-                } else if members.cache.leader != Some(node_id) {
-                    RaftType::Cache
-                } else {
-                    return Ok(members);
-                };
-                if next == group {
-                    // the node we took for the leader of this group only leads the other one
-                    let _ =
-                        time::timeout(LEADER_LOOKUP_TIMEOUT, self.find_set_active_leader()).await;
-                }
-                group = next;
+    /// Send a `/cluster` request to the leader of each group until `is_done` accepts the state of
+    /// all groups.
+    ///
+    /// Every node that leads any group accepts such a request and only changes its own groups, so a
+    /// success alone does not say that the group we asked for has changed. The answer does.
+    #[cfg(all(feature = "sqlite", feature = "cache"))]
+    async fn group_leaders_request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+        is_done: impl Fn(&NodeMembers) -> bool,
+    ) -> Result<MembersState, Error> {
+        let mut group = RaftType::Sqlite;
+        let mut sqlite = None;
+        let mut cache = None;
+
+        for _ in 0..4 {
+            let members = self
+                .leader_request(&group, method.clone(), path, body.clone())
+                .await?;
+            // Keep what is done: the next node may not have heard yet about the other group, and it
+            // never will if it just left that group.
+            sqlite = Some(members.sqlite).filter(&is_done).or(sqlite);
+            cache = Some(members.cache).filter(&is_done).or(cache);
+
+            (sqlite, cache) = match (sqlite, cache) {
+                (Some(sqlite), Some(cache)) => return Ok(MembersState { sqlite, cache }),
+                open => open,
+            };
+            let next = if sqlite.is_none() {
+                RaftType::Sqlite
+            } else {
+                RaftType::Cache
+            };
+            if next == group {
+                // the node we took for the leader of this group only leads the other one
+                let _ = time::timeout(LEADER_LOOKUP_TIMEOUT, self.find_set_active_leader()).await;
             }
-            Err(Error::Connect(
-                "The cluster leader kept changing during the leadership transfer".into(),
-            ))
+            group = next;
         }
-        #[cfg(not(all(feature = "sqlite", feature = "cache")))]
-        self.leader_request(&DEFAULT_GROUP, Method::POST, path, body)
-            .await
+
+        Err(Error::Connect(
+            "The cluster leader kept changing during the membership request".into(),
+        ))
+    }
+
+    /// With a single group, its leader changes everything there is.
+    #[cfg(not(all(feature = "sqlite", feature = "cache")))]
+    async fn group_leaders_request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+        _is_done: impl Fn(&NodeMembers) -> bool,
+    ) -> Result<MembersState, Error> {
+        #[cfg(feature = "sqlite")]
+        let group = RaftType::Sqlite;
+        #[cfg(not(feature = "sqlite"))]
+        let group = RaftType::Cache;
+        self.leader_request(&group, method, path, body).await
     }
 
     /// Send a `/cluster` request to the node that leads the given group, following one leader
