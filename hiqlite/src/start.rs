@@ -407,6 +407,7 @@ where
         let st = state.clone();
         let nodes = node_config.nodes.clone();
         let node_id = node_config.node_id;
+        let tls_config = tls_api_client_config.clone();
 
         task::spawn(Box::pin(async move {
             init::become_cluster_member(
@@ -415,7 +416,7 @@ where
                 node_id,
                 &nodes,
                 tls_api,
-                tls_no_verify_api,
+                tls_config,
             )
             .await
         }))
@@ -426,6 +427,7 @@ where
         let st = state.clone();
         let nodes = node_config.nodes.clone();
         let node_id = node_config.node_id;
+        let tls_config = tls_api_client_config.clone();
 
         task::spawn(Box::pin(async move {
             init::become_cluster_member(
@@ -434,7 +436,7 @@ where
                 node_id,
                 &nodes,
                 tls_api,
-                tls_no_verify_api,
+                tls_config,
             )
             .await
         }))

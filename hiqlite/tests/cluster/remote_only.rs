@@ -2,6 +2,7 @@ use crate::execute_query::TestData;
 use crate::start::SECRET_API;
 use crate::{Cache, check, log, start};
 use hiqlite::macros::params;
+use hiqlite::tls::RemoteClientTls;
 use hiqlite::{Client, Error, Lock};
 use jiff::Timestamp;
 use std::time::Duration;
@@ -17,8 +18,11 @@ pub async fn test_remote_only_client(tls_api: bool) -> Result<(), Error> {
 
     let client_1 = Client::remote(
         nodes.clone(),
-        tls_api,
-        true,
+        if !tls_api {
+            RemoteClientTls::Plaintext
+        } else {
+            RemoteClientTls::NoVerify
+        },
         SECRET_API.to_string(),
         false,
         None,
@@ -33,8 +37,11 @@ pub async fn test_remote_only_client(tls_api: bool) -> Result<(), Error> {
 
     let client_2 = Client::remote(
         nodes,
-        tls_api,
-        true,
+        if !tls_api {
+            RemoteClientTls::Plaintext
+        } else {
+            RemoteClientTls::NoVerify
+        },
         SECRET_API.to_string(),
         false,
         None,

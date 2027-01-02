@@ -23,10 +23,9 @@ pub async fn start_proxy(config: Config) -> Result<(), Error> {
     }
 
     let tls_client_config = config.tls_config.as_ref().map(|c| c.client_config());
-
-    let client = Client::remote(
+    let client = Client::remote_with_tls_config(
         config.nodes,
-        tls_client_config.is_some(),
+        tls_client_config,
         config
             .tls_config
             .as_ref()

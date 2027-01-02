@@ -1133,7 +1133,10 @@ impl Client {
             .as_ref()
             .expect("get_metrics_local should only be called with local state");
 
-        let client = crate::http_client::build_http_client(self.inner.tls_no_verify);
+        let client = crate::http_client::build_http_client_config(
+            self.inner.tls_config.as_ref(),
+            self.inner.tls_no_verify,
+        )?;
         let res = client
             .get(url)
             .bearer_auth(&state.secret_api)
@@ -1179,6 +1182,8 @@ impl Client {
             let with_tls = self.inner.tls_config.is_some();
             #[cfg(feature = "cache")]
             let tls_no_verify = self.inner.tls_no_verify;
+            #[cfg(feature = "cache")]
+            let tls_config = self.inner.tls_config.clone();
             let shutdown = tokio::spawn(async move {
                 Self::shutdown_execute(
                     &state,
@@ -1186,6 +1191,8 @@ impl Client {
                     with_tls,
                     #[cfg(feature = "cache")]
                     tls_no_verify,
+                    #[cfg(feature = "cache")]
+                    tls_config,
                 )
                 .await
             });
@@ -1225,6 +1232,7 @@ impl Client {
         state: &Arc<AppState>,
         #[cfg(feature = "cache")] with_tls: bool,
         #[cfg(feature = "cache")] tls_no_verify: bool,
+        #[cfg(feature = "cache")] tls_config: Option<Arc<rustls::ClientConfig>>,
     ) -> Result<(), Error> {
         info!("Starting Node shutdown");
 
@@ -1284,7 +1292,11 @@ impl Client {
                 // before doing a shutdown.
                 info!("Leaving in-memory-only cache cluster");
 
-                let client = crate::http_client::build_http_client(tls_no_verify);
+                let client = crate::http_client::build_http_client_config(
+                    tls_config.as_ref(),
+                    tls_no_verify,
+                )
+                .expect("valid configured HTTP client");
                 let scheme = if with_tls { "https" } else { "http" };
 
                 if metrics.current_leader == Some(state.id) {

@@ -1,8 +1,9 @@
 use crate::app_state::{AppState, RaftType};
 use crate::client::DbClient;
 use crate::config::RateLimitConfig;
-use crate::http_client::build_http_client;
+use crate::http_client::build_http_client_config;
 use crate::{Client, Error, tls};
+use rustls::ClientConfig;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 use tokio::sync::{RwLock, watch};
@@ -133,8 +134,7 @@ impl Client {
     #[allow(clippy::too_many_arguments)]
     pub async fn remote(
         nodes: Vec<String>,
-        tls: bool,
-        tls_no_verify: bool,
+        tls: tls::RemoteClientTls,
         api_secret: String,
         with_proxy: bool,
         #[cfg(feature = "cache")] rate_limit_cache: Option<RateLimitConfig>,
@@ -146,12 +146,31 @@ impl Client {
             ));
         }
 
-        let tls_config = if tls {
-            Some(tls::build_tls_config(tls_no_verify))
-        } else {
-            None
-        };
+        let tls_config = tls.client_config();
+        Self::remote_with_tls_config(
+            nodes,
+            tls_config,
+            tls.no_verify(),
+            api_secret,
+            with_proxy,
+            #[cfg(feature = "cache")]
+            rate_limit_cache,
+            #[cfg(feature = "sqlite")]
+            rate_limit_db,
+        )
+        .await
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn remote_with_tls_config(
+        nodes: Vec<String>,
+        tls_config: Option<Arc<ClientConfig>>,
+        tls_no_verify: bool,
+        api_secret: String,
+        with_proxy: bool,
+        #[cfg(feature = "cache")] rate_limit_cache: Option<RateLimitConfig>,
+        #[cfg(feature = "sqlite")] rate_limit_db: Option<RateLimitConfig>,
+    ) -> Result<Self, Error> {
         // we just use this as a placeholder to be able to initialize the remote note
         let node_id = 0;
         let node_addr = nodes[0].clone();
@@ -195,7 +214,10 @@ impl Client {
             #[cfg(feature = "cache")]
             leader_lookup_cache: AtomicBool::new(false),
             nodes,
-            client: Some(build_http_client(tls_no_verify)),
+            client: Some(build_http_client_config(
+                tls_config.as_ref(),
+                tls_no_verify,
+            )?),
             #[cfg(feature = "cache")]
             tx_client_cache,
             #[cfg(feature = "sqlite")]

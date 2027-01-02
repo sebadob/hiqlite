@@ -1,5 +1,6 @@
 use clap::Parser;
 use hiqlite::macros::{embed::*, CacheVariants};
+use hiqlite::tls::RemoteClientTls;
 use hiqlite::{start_node_with_cache, Client, Error, Node, NodeConfig, RateLimitConfig};
 use std::fmt::{Debug, Display};
 use std::time::Duration;
@@ -257,8 +258,13 @@ async fn main() -> Result<(), Error> {
 
         let client = Client::remote(
             opts.nodes,
-            opts.tls,
-            opts.tls_no_verify,
+            if !opts.tls {
+                RemoteClientTls::Plaintext
+            } else if opts.tls_no_verify {
+                RemoteClientTls::NoVerify
+            } else {
+                RemoteClientTls::PublicRoots
+            },
             opts.api_secret,
             true,
             rate_limit_cache,
